@@ -23,10 +23,11 @@ export default defineAddon({
     { path: 'models', crumb: 'Models', Component: ModelsPage },
     { path: 'placement', crumb: 'Placement', fullWidth: true, Component: PlacementPage },
     { path: 'usage', crumb: 'Usage', Component: UsagePage },
-    // roles keep other users off these pages, including by a typed URL; the backend still
-    // enforces admin on every call.
-    { path: 'playground', crumb: 'Playground', roles: ['Admin'], Component: PlaygroundPage },
-    { path: 'keys', crumb: 'API keys', roles: ['Admin'], Component: KeysPage },
+    // Playground and API keys are open to every user because the grant list is dynamic and a
+    // nav item cannot be hidden per user; the pages show an empty state to users without access
+    // and the backend enforces it on every call. Only Settings is gated by role.
+    { path: 'playground', crumb: 'Playground', Component: PlaygroundPage },
+    { path: 'keys', crumb: 'API keys', Component: KeysPage },
     { path: 'settings', crumb: 'Settings', roles: ['Admin'], Component: SettingsPage },
   ],
   contributions: {
@@ -41,8 +42,8 @@ export default defineAddon({
           { id: 'models', label: 'Models', path: 'models' },
           { id: 'placement', label: 'Placement', path: 'placement' },
           { id: 'usage', label: 'Usage', path: 'usage' },
-          { id: 'playground', label: 'Playground', path: 'playground', roles: ['Admin'] },
-          { id: 'keys', label: 'API keys', path: 'keys', roles: ['Admin'] },
+          { id: 'playground', label: 'Playground', path: 'playground' },
+          { id: 'keys', label: 'API keys', path: 'keys' },
           { id: 'settings', label: 'Settings', path: 'settings', roles: ['Admin'] },
         ],
       },

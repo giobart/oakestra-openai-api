@@ -37,9 +37,12 @@ func (g *Gateway) Handler() http.Handler {
 
 // ServeChat handles a chat completion like POST /v1/chat/completions, minus
 // the API key check. The admin playground uses it after authenticating the
-// dashboard user itself.
+// dashboard user itself and naming them with WithUser, so the usage is
+// recorded under them and their quota applies.
 func (g *Gateway) ServeChat(w http.ResponseWriter, r *http.Request) {
-	r = r.Clone(context.WithValue(r.Context(), callerKey{}, caller{source: SourcePlayground}))
+	cl, _ := r.Context().Value(playgroundUserKey{}).(Caller)
+	cl.KeyID = ""
+	r = r.Clone(context.WithValue(r.Context(), callerKey{}, caller{source: SourcePlayground, Caller: cl}))
 	r.URL.Path, r.URL.RawPath, r.URL.RawQuery = "/v1/chat/completions", "", ""
 	// Start from empty headers so the dashboard token and cookies never reach
 	// an engine.
@@ -47,21 +50,28 @@ func (g *Gateway) ServeChat(w http.ResponseWriter, r *http.Request) {
 	g.serveProxy(w, r, "chat.completions")
 }
 
+type playgroundUserKey struct{}
+
+// WithUser returns ctx naming the playground user for ServeChat.
+func WithUser(ctx context.Context, username string, admin bool) context.Context {
+	return context.WithValue(ctx, playgroundUserKey{}, Caller{Username: username, Admin: admin})
+}
+
 type callerKey struct{}
 
-// caller is who sent a request, for the usage record.
+// caller is who sent a request, for the quota check and the usage record.
 type caller struct {
 	source string
-	keyID  string
+	Caller
 }
 
 func (g *Gateway) requireKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scheme, secret, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		secret = strings.TrimSpace(secret)
-		var keyID string
+		var c Caller
 		if ok && strings.EqualFold(scheme, "Bearer") && secret != "" {
-			keyID, ok = g.opts.Auth.Authenticate(r.Context(), secret)
+			c, ok = g.opts.Auth.Authenticate(r.Context(), secret)
 		} else {
 			ok = false
 		}
@@ -70,14 +80,52 @@ func (g *Gateway) requireKey(next http.Handler) http.Handler {
 				"Incorrect API key provided. Send a valid key as 'Authorization: Bearer <key>'.")
 			return
 		}
-		ctx := context.WithValue(r.Context(), callerKey{}, caller{source: SourceAPIKey, keyID: keyID})
+		ctx := context.WithValue(r.Context(), callerKey{}, caller{source: SourceAPIKey, Caller: c})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// quotaLeft reports whether cl may start a request, and answers 429 when not.
+// The check is soft: tokens are known only once a request finishes and are
+// written about a second later, so the request that crosses the limit, and
+// any running beside it, still complete. A failed lookup lets the request
+// through, because quotas are accounting and must not take the API down.
+func (g *Gateway) quotaLeft(w http.ResponseWriter, r *http.Request, cl caller) bool {
+	if cl.Username == "" || g.opts.Quota == nil || g.opts.Used == nil {
+		return true
+	}
+	ctx := r.Context()
+	q, limited, err := g.opts.Quota.Quota(ctx, cl.Username, cl.Admin)
+	if err != nil {
+		g.log.WarnContext(ctx, "quota lookup failed; not enforcing", "err", err)
+		return true
+	}
+	if !limited {
+		return true
+	}
+	used, err := g.opts.Used.UsedTokens(ctx, cl.Username, q.Window)
+	if err != nil {
+		g.log.WarnContext(ctx, "token usage lookup failed; not enforcing the quota", "err", err)
+		return true
+	}
+	if used < q.Tokens {
+		return true
+	}
+	writeError(w, http.StatusTooManyRequests, typeInsufficientQuota, codeInsufficientQuota, "",
+		fmt.Sprintf("token quota of %d per %s used up; try again later or ask an administrator", q.Tokens, q.WindowName))
+	return false
 }
 
 func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string) {
 	ctx := r.Context()
 	start := time.Now()
+	cl, _ := ctx.Value(callerKey{}).(caller)
+	if cl.source == "" {
+		cl.source = SourceAPIKey
+	}
+	if !g.quotaLeft(w, r, cl) {
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.opts.MaxBodyBytes))
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -102,11 +150,7 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 	// Requests rejected before this point never reach a model and are not
 	// recorded; neither are unknown models, which would fill the Usage page
 	// with typos.
-	cl, _ := ctx.Value(callerKey{}).(caller)
-	if cl.source == "" {
-		cl.source = SourceAPIKey
-	}
-	u := Usage{Time: start, Source: cl.source, APIKeyID: cl.keyID, Endpoint: api, Model: model}
+	u := Usage{Time: start, Source: cl.source, APIKeyID: cl.KeyID, Username: cl.Username, Endpoint: api, Model: model}
 	record := func(status int) {
 		u.Status = status
 		u.Duration = time.Since(start)

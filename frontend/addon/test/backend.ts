@@ -46,8 +46,18 @@ export function createBackend(routes: Record<string, Handler>) {
 
 export const created = (body: unknown) => json(body, 201);
 
-export const adminMe: Me = { name: 'admin', roles: ['Admin'], admin: true };
-export const userMe: Me = { name: 'viewer', roles: [], admin: false };
+const unlimited = { tokens: null, window: '30d', used: 0 } as const;
+
+export const adminMe: Me = { name: 'admin', roles: ['Admin'], admin: true, can_use: true, quota: unlimited };
+export const userMe: Me = { name: 'viewer', roles: [], admin: false, can_use: false, quota: unlimited };
+/** A non-admin the admin has let in, with a 1000 token limit. */
+export const memberMe: Me = {
+  name: 'viewer',
+  roles: [],
+  admin: false,
+  can_use: true,
+  quota: { tokens: 1000, window: '30d', used: 250 },
+};
 
 export const model: Model = {
   id: 'm1',
@@ -92,7 +102,7 @@ export const deployment: Deployment = {
   updated_at: 1,
 };
 
-export const key: Key = { id: 'k1', name: 'editor', prefix: 'sk-abc', created_at: 1, last_used_at: null };
+export const key: Key = { id: 'k1', name: 'editor', prefix: 'sk-abc', owner: '', created_at: 1, last_used_at: null };
 
 const HOUR = 3_600_000;
 

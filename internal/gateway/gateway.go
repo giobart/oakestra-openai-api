@@ -40,9 +40,41 @@ type Endpoint struct {
 	EngineKey string
 }
 
-// Authenticator checks an API key secret and returns the key's id.
+// Caller is who sent a request: the API key and its owner, or the
+// playground user.
+type Caller struct {
+	// KeyID is empty for the playground.
+	KeyID string
+	// Username is the key's owner or the playground user. "" marks a key
+	// without an owner, which is never quota-limited.
+	Username string
+	// Admin marks an admin (for a key: an owner who was one when creating
+	// it). It only changes which quota applies.
+	Admin bool
+}
+
+// Authenticator checks an API key secret and returns who it belongs to.
 type Authenticator interface {
-	Authenticate(ctx context.Context, secret string) (keyID string, ok bool)
+	Authenticate(ctx context.Context, secret string) (c Caller, ok bool)
+}
+
+// Quota is a user's token limit over a rolling window.
+type Quota struct {
+	Tokens int64
+	Window time.Duration
+	// WindowName is how the window is shown to the client, for example 30d.
+	WindowName string
+}
+
+// QuotaSource returns the token limit of a user. limited is false for an
+// unlimited user.
+type QuotaSource interface {
+	Quota(ctx context.Context, username string, admin bool) (q Quota, limited bool, err error)
+}
+
+// TokenCounter returns how many tokens a user spent in the last window.
+type TokenCounter interface {
+	UsedTokens(ctx context.Context, username string, window time.Duration) (int64, error)
 }
 
 // Options configures a Gateway.
@@ -68,6 +100,10 @@ type Options struct {
 	RankTimeout time.Duration
 	// Usage receives one record per finished request. Nil discards them.
 	Usage UsageRecorder
+	// Quota and Used enforce token quotas before a request is proxied. Both
+	// are needed; without them nothing is limited.
+	Quota QuotaSource
+	Used  TokenCounter
 }
 
 // Gateway serves the /v1 API.

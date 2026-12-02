@@ -16,6 +16,7 @@ const (
 	GroupAPIKey = "api_key"
 	GroupModel  = "model"
 	GroupNode   = "node"
+	GroupUser   = "user"
 )
 
 // usageTopGroups is how many groups get their own series; the rest fold
@@ -37,6 +38,7 @@ var groupExprs = map[string]string{
 	GroupAPIKey: "api_key_id",
 	GroupModel:  "COALESCE(NULLIF(served_model, ''), model)",
 	GroupNode:   "CASE WHEN node_name <> '' THEN cluster_name || '/' || node_name ELSE '' END",
+	GroupUser:   "username",
 }
 
 // UsageQuery selects what Aggregate sums.
@@ -49,6 +51,9 @@ type UsageQuery struct {
 	GroupBy string
 	// APIKeyID, when set, restricts the rows to one key.
 	APIKeyID string
+	// Username, when not nil, restricts the rows to one user. A pointer,
+	// because "" is a real value (keys without an owner).
+	Username *string
 }
 
 // UsageGroup is the totals of one group. Key is empty for rows with no
@@ -104,6 +109,10 @@ func (s *UsageStore) Aggregate(ctx context.Context, q UsageQuery) (UsageReport, 
 	if q.APIKeyID != "" {
 		where += ` AND api_key_id = ?`
 		args = append(args, q.APIKeyID)
+	}
+	if q.Username != nil {
+		where += ` AND username = ?`
+		args = append(args, *q.Username)
 	}
 
 	// Integer division on unix ms gives the bucket index; rows are inside

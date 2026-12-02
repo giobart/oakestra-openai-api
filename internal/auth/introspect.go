@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -155,6 +156,54 @@ func (i *Introspector) fetch(ctx context.Context, token, sub string) (User, erro
 	return newUser(body.Name, body.Roles), nil
 }
 
+// DirectoryUser is one dashboard user as the system manager lists them.
+type DirectoryUser struct {
+	Name  string   `json:"name"`
+	Roles []string `json:"roles"`
+}
+
+// Directory lists the dashboard users from GET {authURL}/users/, asked with
+// the caller's own token: the system manager answers only for admins. The
+// answer is an array of user documents; fields other than name and roles
+// (ids, email, the password hash) are ignored and never leave this method.
+// Roles live in organization memberships on newer system managers, so a user
+// without a roles field gets an empty list.
+func (i *Introspector) Directory(ctx context.Context, token string) ([]DirectoryUser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, i.authURL+"/users/", http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	resp, err := i.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("auth: list users: %w", errors.Unwrap(err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("auth: list users: system manager answered %d", resp.StatusCode)
+	}
+	var body []struct {
+		Name  string            `json:"name"`
+		Roles []json.RawMessage `json:"roles"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&body); err != nil {
+		return nil, fmt.Errorf("auth: list users: %w", err)
+	}
+	out := make([]DirectoryUser, 0, len(body))
+	seen := map[string]bool{}
+	for _, b := range body {
+		if b.Name == "" || seen[b.Name] {
+			continue
+		}
+		seen[b.Name] = true
+		u := newUser(b.Name, b.Roles)
+		out = append(out, DirectoryUser{Name: u.Name, Roles: u.Roles})
+	}
+	slices.SortFunc(out, func(a, b DirectoryUser) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
+}
+
 // newUser builds a User from the response's roles. The system manager stores
 // plain strings (["Admin"]); other shapes, such as objects with a name, are
 // accepted too and anything unrecognised is ignored.
@@ -268,6 +317,10 @@ func RequireAdmin(next http.Handler) http.Handler {
 		}
 	})
 }
+
+// BearerToken returns the request's bearer token, for handlers that call
+// the system manager on the user's behalf.
+func BearerToken(r *http.Request) (string, bool) { return bearer(r) }
 
 func bearer(r *http.Request) (string, bool) {
 	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")

@@ -46,6 +46,8 @@ type env struct {
 	usage   *gateway.UsageStore
 	handler http.Handler
 	token   string
+	opts    Options
+	users   map[string]auth.User
 }
 
 // testStrategy is registered once for the whole test binary, so settings
@@ -104,8 +106,9 @@ func newEnv(t *testing.T, user *auth.User) *env {
 	}
 
 	e := &env{t: t, db: db, gw: &recordingGateway{}, usage: gateway.NewUsageStore(db, nil)}
+	access := auth.NewAccess(db)
 	opts := Options{
-		DB: db, Deploy: m, Keys: auth.NewKeys(db), Gateway: e.gw, Usage: e.usage,
+		DB: db, Deploy: m, Keys: auth.NewKeys(db, access), Access: access, Gateway: e.gw, Usage: e.usage,
 		Scheduler: SchedulerSetting{Strategy: scheduler.LeastInflight, Config: json.RawMessage("null")},
 		Chat: func(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSON(w, http.StatusOK, map[string]string{"answered_by": "chat"})
@@ -115,20 +118,52 @@ func newEnv(t *testing.T, user *auth.User) *env {
 		Logger: slog.New(slog.DiscardHandler),
 	}
 	if user != nil {
+		e.users = map[string]auth.User{user.Name: *user}
 		sm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/user/"+user.Name {
+			if r.URL.Path == "/api/users/" {
+				// Like the system manager: whole user documents, admins only.
+				if e.token != jwt("root") {
+					http.Error(w, `{"message":"forbidden"}`, http.StatusForbidden)
+					return
+				}
+				var out []map[string]any
+				for _, u := range e.users {
+					out = append(out, map[string]any{"_id": "x", "name": u.Name, "roles": u.Roles, "password": "hash"})
+				}
+				_ = json.NewEncoder(w).Encode(out)
+				return
+			}
+			u, ok := e.users[strings.TrimPrefix(r.URL.Path, "/api/user/")]
+			if !ok || r.Header.Get("Authorization") != "Bearer "+jwt(u.Name) {
 				http.NotFound(w, r)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"name": user.Name, "roles": user.Roles})
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": u.Name, "roles": u.Roles})
 		}))
 		t.Cleanup(sm.Close)
 		opts.AuthMode = config.AdminAuthIntrospect
 		opts.Introspector = auth.NewIntrospector(sm.URL+"/api", nil)
 		e.token = jwt(user.Name)
 	}
+	e.opts = opts
 	e.handler = New(opts).Handler()
 	return e
+}
+
+// addUser lets the fake system manager vouch for one more user. Call it
+// before the requests start; the map is not locked.
+func (e *env) addUser(u auth.User) { e.users[u.Name] = u }
+
+// as switches the caller to a user known to the fake system manager.
+func (e *env) as(name string) *env {
+	e.token = jwt(name)
+	return e
+}
+
+// rebuild serves the API again with changed options.
+func (e *env) rebuild(change func(*Options)) {
+	change(&e.opts)
+	e.handler = New(e.opts).Handler()
 }
 
 func jwt(sub string) string {
@@ -373,14 +408,22 @@ func TestAdminGate(t *testing.T) {
 		{http.MethodDelete, "/deployments/d_1", ""},
 		{http.MethodPost, "/deployments/d_1/retry", ""},
 		{http.MethodPost, "/keys", `{"name":"k"}`},
-		{http.MethodDelete, "/keys/k_1", ""},
 		{http.MethodPut, "/settings", `{"scheduler":{"strategy":"least-inflight","config":null}}`},
 		{http.MethodPost, "/playground/chat/completions", `{"model":"auto","messages":[]}`},
+		{http.MethodGet, "/access", ""},
+		{http.MethodPut, "/access", `{"policy":"everyone"}`},
+		{http.MethodGet, "/access/directory", ""},
+		{http.MethodPut, "/access/users/alice", `{"granted":true,"quota_override":false,"token_quota":null}`},
+		{http.MethodDelete, "/access/users/alice", ""},
 	} {
 		if body := e.want(e.do(c.method, c.path, c.body), http.StatusForbidden); errCode(body) != "forbidden" {
 			t.Errorf("%s %s = %v", c.method, c.path, body)
 		}
 	}
+
+	// Keys are per user: revoking one that is not yours looks like a
+	// missing key.
+	e.want(e.do(http.MethodDelete, "/keys/k_1", ""), http.StatusNotFound)
 
 	e.token = ""
 	if body := e.want(e.do(http.MethodGet, "/me", ""), http.StatusUnauthorized); errCode(body) != "unauthorized" {

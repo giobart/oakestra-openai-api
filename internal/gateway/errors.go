@@ -16,9 +16,12 @@ const (
 	codeInvalidJSON      = "invalid_json"
 	codeMissingParameter = "missing_required_parameter"
 	codeInternal         = "internal_error"
-	typeInvalidRequest   = "invalid_request_error"
-	typeAuthentication   = "authentication_error"
-	typeServer           = "server_error"
+	// The quota error uses the same string as type and code, as OpenAI does.
+	codeInsufficientQuota = "insufficient_quota"
+	typeInsufficientQuota = "insufficient_quota"
+	typeInvalidRequest    = "invalid_request_error"
+	typeAuthentication    = "authentication_error"
+	typeServer            = "server_error"
 )
 
 type apiError struct {

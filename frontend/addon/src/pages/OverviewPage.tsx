@@ -21,7 +21,7 @@ import { ArrowRightIcon, LightbulbIcon } from 'lucide-react';
 import { lazy, Suspense } from 'react';
 import { Link } from 'react-router';
 
-import { useIsAdmin, useOverview, useUsage } from '../api';
+import { useCanUse, useIsAdmin, useOverview, useUsage } from '../api';
 import { formatCount } from '../lib';
 import type { Overview } from '../types';
 
@@ -123,7 +123,7 @@ interface NextStep {
 }
 
 /** The first thing missing before a request can succeed; null once the basics are in place. */
-function nextStep(data: Overview, admin: boolean, path: (...s: string[]) => string): NextStep | null {
+function nextStep(data: Overview, canUse: boolean, path: (...s: string[]) => string): NextStep | null {
   if (data.models === 0) {
     return {
       title: 'Add your first model',
@@ -140,7 +140,7 @@ function nextStep(data: Overview, admin: boolean, path: (...s: string[]) => stri
       action: 'Go to Placement',
     };
   }
-  if (data.keys === 0 && admin) {
+  if (data.keys === 0 && canUse) {
     return {
       title: 'Create an API key',
       text: 'Clients authenticate to the endpoint with a bearer key.',
@@ -204,10 +204,11 @@ const statLink = (to: string | undefined) => (to ? <Link to={to} /> : undefined)
 export function OverviewPage() {
   const overview = useOverview();
   const admin = useIsAdmin();
+  const canUse = useCanUse();
   const path = useAddonPath();
   const data = overview.data;
   const loading = !data;
-  const step = data ? nextStep(data, admin, path) : null;
+  const step = data ? nextStep(data, canUse, path) : null;
   const { deployments } = data ?? { deployments: { ready: 0, total: 0 } };
 
   return (
@@ -253,8 +254,8 @@ export function OverviewPage() {
         >
           {statLink(path('placement'))}
         </StatCard>
-        <StatCard label="API keys" value={data?.keys} loading={loading} asChild={admin}>
-          {statLink(admin ? path('keys') : undefined)}
+        <StatCard label="API keys" value={data?.keys} loading={loading} asChild={canUse}>
+          {statLink(canUse ? path('keys') : undefined)}
         </StatCard>
         <StatCard
           label="Oakestra"

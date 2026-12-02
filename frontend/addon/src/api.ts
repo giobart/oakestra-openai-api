@@ -10,9 +10,14 @@ import { useMemo } from 'react';
 import { ADDON_ID } from 'virtual:oakestra-addon';
 
 import type {
+  AccessSettings,
+  AccessSettingsInput,
+  AccessUser,
+  AccessUserInput,
   ChatRequest,
   CreatedKey,
   Deployment,
+  Directory,
   ErrorBody,
   Key,
   Me,
@@ -126,6 +131,19 @@ export function createClient(api: AddonApi) {
     settings: (signal?: AbortSignal) => request<Settings>(api, '/v1/settings', { signal }),
     saveSettings: (scheduler: Settings['scheduler']) =>
       request<Settings>(api, '/v1/settings', jsonBody('PUT', { scheduler })),
+    access: (signal?: AbortSignal) => request<AccessSettings>(api, '/v1/access', { signal }),
+    saveAccess: (input: AccessSettingsInput) =>
+      request<AccessSettings>(api, '/v1/access', jsonBody('PUT', input)),
+    saveAccessUser: (username: string, input: AccessUserInput) =>
+      request<AccessUser>(
+        api,
+        `/v1/access/users/${encodeURIComponent(username)}`,
+        jsonBody('PUT', input),
+      ),
+    deleteAccessUser: (username: string) =>
+      request<void>(api, `/v1/access/users/${encodeURIComponent(username)}`, { method: 'DELETE' }),
+    directory: (signal?: AbortSignal) =>
+      request<Directory>(api, '/v1/access/directory', { signal }),
     chat: (body: ChatRequest, signal?: AbortSignal) => chat(api, body, signal),
     usage: (filter: UsageFilter, signal?: AbortSignal) => {
       const params = new URLSearchParams({ range: filter.range, group_by: filter.groupBy });
@@ -164,6 +182,18 @@ export const useMe = () => {
  * with a 403.
  */
 export const useIsAdmin = (): boolean => useMe().data?.admin ?? false;
+
+/**
+ * Whether the caller may use the playground and own keys. False until /me has answered, so
+ * controls stay hidden rather than showing and failing with a 403.
+ */
+export const useCanUse = (): boolean => useMe().data?.can_use ?? false;
+
+/** The quota used figure moves with every request, so callers refresh it after one finishes. */
+export function useRefreshMe() {
+  const queryClient = useQueryClient();
+  return () => queryClient.invalidateQueries({ queryKey: key('me') });
+}
 
 export const useOverview = () => {
   const client = useClient();
@@ -209,6 +239,21 @@ export const useSettings = () => {
   return useQuery(
     queryOptions({ queryKey: key('settings'), queryFn: ({ signal }) => client.settings(signal) }),
   );
+};
+
+export const useAccess = () => {
+  const client = useClient();
+  return useQuery({ queryKey: key('access'), queryFn: ({ signal }) => client.access(signal) });
+};
+
+export const useDirectory = (enabled: boolean) => {
+  const client = useClient();
+  return useQuery({
+    queryKey: key('access', 'directory'),
+    queryFn: ({ signal }) => client.directory(signal),
+    enabled,
+    staleTime: 60_000,
+  });
 };
 
 export const useUsage = (filter: UsageFilter) => {
@@ -317,3 +362,78 @@ export const useSaveSettings = () =>
     invalidate: ['settings', 'overview'],
     success: () => 'Settings saved',
   });
+
+// Access changes alter /me (can_use, quota) and which keys are valid, so those refresh too.
+const ACCESS_INVALIDATE = ['access', 'me', 'keys', 'overview'];
+
+export const useSaveAccess = () =>
+  useApiMutation(
+    (c, v: AccessSettingsInput) => c.saveAccess(v),
+    {
+      errorMessage: 'Could not save the access settings',
+      invalidate: ACCESS_INVALIDATE,
+      success: (_, v) => (v.default_quota ? 'Default limit saved' : 'Access policy saved'),
+    },
+  );
+
+export const useSaveAccessUser = () =>
+  useApiMutation(
+    (c, v: { username: string; input: AccessUserInput }) => c.saveAccessUser(v.username, v.input),
+    {
+      errorMessage: 'Could not save the user',
+      invalidate: ACCESS_INVALIDATE,
+      success: (user) => `User ${user.username} saved`,
+    },
+  );
+
+export const useDeleteAccessUser = () =>
+  useApiMutation((c, username: string) => c.deleteAccessUser(username), {
+    errorMessage: 'Could not remove the user',
+    invalidate: ACCESS_INVALIDATE,
+    success: (_, username) => `User ${username} removed`,
+  });
+
+export interface SavedUser {
+  username: string;
+  /** The backend's message when this user could not be saved. */
+  error: string | null;
+}
+
+/**
+ * Saves several users at once and reports each outcome, so a dialog can keep the failures on
+ * screen. One toast and one refetch for the batch instead of one per user.
+ */
+export function useSaveAccessUsers() {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const notify = useNotify();
+  return useMutation({
+    mutationFn: async (entries: { username: string; input: AccessUserInput }[]) => {
+      const results = await Promise.allSettled(
+        entries.map((e) => client.saveAccessUser(e.username, e.input)),
+      );
+      return entries.map<SavedUser>((entry, i) => {
+        const result = results[i];
+        return {
+          username: entry.username,
+          error:
+            result?.status === 'rejected'
+              ? result.reason instanceof Error
+                ? result.reason.message
+                : 'Unknown error'
+              : null,
+        };
+      });
+    },
+    // Failures are listed in the dialog, per user.
+    meta: { silent: true },
+    onSuccess: async (results) => {
+      const saved = results.filter((r) => r.error === null).length;
+      if (saved === 0) return;
+      await Promise.all(
+        ACCESS_INVALIDATE.map((part) => queryClient.invalidateQueries({ queryKey: key(part) })),
+      );
+      notify.success(saved === 1 ? 'User saved' : `${saved} users saved`);
+    },
+  });
+}

@@ -1,9 +1,12 @@
 // Package api serves the admin REST API under /admin/v1, which the addon UI
 // reaches through its nginx. Every route needs an authenticated dashboard
-// user; every mutation needs an admin, and so does the playground, which
-// hands chat completions to the gateway without an API key. GET /usage
-// buckets the gateway's usage records for the Usage page and names the API
-// keys in them.
+// user and every mutation needs an admin, with two exceptions for users who
+// have access (auth.Access): the playground, which hands chat completions to
+// the gateway without an API key under the user's name and quota, and the
+// user's own API keys. Non-admins see and revoke only their own keys and see
+// only their own usage. GET /usage buckets the gateway's usage records for
+// the Usage page and names the API keys in them. /access is where admins set
+// the access policy, the default quota and per-user grants.
 package api
 
 import (
@@ -16,6 +19,7 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/auth"
 	"github.com/robertjndw/oakestra-openai-api/internal/config"
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
+	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
@@ -38,10 +42,14 @@ type Options struct {
 	DB     *store.DB
 	Deploy *deploy.Manager
 	Keys   *auth.Keys
+	// Access decides who may use the playground and own keys, and their
+	// quotas. Required.
+	Access *auth.Access
 	// Gateway gets the new strategy when the settings change.
 	Gateway StrategySetter
-	// Chat serves the playground's chat completions. Only admins reach it.
-	// If nil, the route is not registered.
+	// Chat serves the playground's chat completions. Only users with access
+	// reach it, and the request context names them (gateway.WithUser). If
+	// nil, the route is not registered.
 	Chat http.HandlerFunc
 	// Usage serves the Usage page. If nil, the route is not registered.
 	Usage UsageReader
@@ -106,9 +114,11 @@ func (a *API) Handler() http.Handler {
 	write("DELETE "+Prefix+"/deployments/{id}", a.deleteDeployment)
 	write("POST "+Prefix+"/deployments/{id}/retry", a.retryDeployment)
 
+	// Keys are per user: the handlers scope them to the caller unless the
+	// caller is an admin.
 	read("GET "+Prefix+"/keys", a.listKeys)
-	write("POST "+Prefix+"/keys", a.createKey)
-	write("DELETE "+Prefix+"/keys/{id}", a.deleteKey)
+	mux.Handle("POST "+Prefix+"/keys", a.opts.Access.RequireAccess(http.HandlerFunc(a.createKey)))
+	read("DELETE "+Prefix+"/keys/{id}", a.deleteKey)
 
 	if a.opts.Usage != nil {
 		read("GET "+Prefix+"/usage", a.usage)
@@ -117,10 +127,17 @@ func (a *API) Handler() http.Handler {
 	read("GET "+Prefix+"/settings", a.getSettings)
 	write("PUT "+Prefix+"/settings", a.putSettings)
 
-	// Admin only even though nothing is written: it runs inference without an
-	// API key.
+	// Admin only, reads included: they reveal other users' grants and usage.
+	write("GET "+Prefix+"/access", a.getAccess)
+	write("PUT "+Prefix+"/access", a.putAccess)
+	write("GET "+Prefix+"/access/directory", a.directory)
+	write("PUT "+Prefix+"/access/users/{username}", a.putAccessUser)
+	write("DELETE "+Prefix+"/access/users/{username}", a.deleteAccessUser)
+
+	// It runs inference without an API key, so it needs access like a key
+	// does, and the user's quota applies.
 	if a.opts.Chat != nil {
-		write("POST "+Prefix+"/playground/chat/completions", a.opts.Chat)
+		mux.Handle("POST "+Prefix+"/playground/chat/completions", a.opts.Access.RequireAccess(http.HandlerFunc(a.playground)))
 	}
 
 	// The catch-all also takes requests whose path exists with another
@@ -131,12 +148,9 @@ func (a *API) Handler() http.Handler {
 	return auth.Require(a.opts.AuthMode, a.opts.Introspector)(mux)
 }
 
-func (a *API) me(w http.ResponseWriter, r *http.Request) {
+func (a *API) playground(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFrom(r.Context())
-	if u.Roles == nil {
-		u.Roles = []string{}
-	}
-	httpx.WriteJSON(w, http.StatusOK, u)
+	a.opts.Chat(w, r.WithContext(gateway.WithUser(r.Context(), u.Name, u.Admin)))
 }
 
 type oakestraStatus struct {
@@ -303,7 +317,14 @@ func (a *API) retryDeployment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) listKeys(w http.ResponseWriter, r *http.Request) {
-	keys, err := a.opts.Keys.List(r.Context())
+	u, _ := auth.UserFrom(r.Context())
+	var keys []auth.Key
+	var err error
+	if u.Admin {
+		keys, err = a.opts.Keys.List(r.Context())
+	} else {
+		keys, err = a.opts.Keys.ListOwned(r.Context(), u.Name)
+	}
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -319,7 +340,8 @@ func (a *API) createKey(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
-	key, secret, err := a.opts.Keys.Create(r.Context(), in.Name)
+	u, _ := auth.UserFrom(r.Context())
+	key, secret, err := a.opts.Keys.Create(r.Context(), in.Name, u.Name, u.Admin)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -328,7 +350,14 @@ func (a *API) createKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) deleteKey(w http.ResponseWriter, r *http.Request) {
-	if err := a.opts.Keys.Revoke(r.Context(), r.PathValue("id")); err != nil {
+	u, _ := auth.UserFrom(r.Context())
+	var err error
+	if u.Admin {
+		err = a.opts.Keys.Revoke(r.Context(), r.PathValue("id"))
+	} else {
+		err = a.opts.Keys.RevokeOwned(r.Context(), r.PathValue("id"), u.Name)
+	}
+	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
 	}

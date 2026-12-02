@@ -39,7 +39,15 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router';
 
-import { useClient, useDeployments, useModels, useOverview } from '../api';
+import {
+  BackendError,
+  useClient,
+  useDeployments,
+  useModels,
+  useOverview,
+  useRefreshMe,
+} from '../api';
+import { AccessGate, QuotaSummary } from '../components/access';
 import { readChatResponse, readChatStream } from '../chat-stream';
 import {
   Bubble,
@@ -124,6 +132,14 @@ function curlFor(publicUrl: string, req: ChatRequest): string {
   -H "Authorization: Bearer <YOUR_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '${body}'`;
+}
+
+/** The gateway's quota message names the limit and window; the prefix says what happened. */
+function describeError(err: unknown): string {
+  if (err instanceof BackendError && err.status === 429 && err.code === 'insufficient_quota') {
+    return `Your token quota is used up. ${err.message}`;
+  }
+  return err instanceof Error ? err.message : String(err);
 }
 
 const formatDuration = (ms: number): string =>
@@ -337,6 +353,15 @@ function Welcome({ onPick }: { onPick: (text: string) => void }) {
 }
 
 export function PlaygroundPage() {
+  return (
+    <AccessGate>
+      <PlaygroundContent />
+    </AccessGate>
+  );
+}
+
+function PlaygroundContent() {
+  const refreshMe = useRefreshMe();
   const client = useClient();
   const path = useAddonPath();
   const overview = useOverview();
@@ -409,11 +434,12 @@ export function PlaygroundPage() {
       update(reply.id, () =>
         controller.signal.aborted
           ? { stopped: true }
-          : { error: err instanceof Error ? err.message : String(err) },
+          : { error: describeError(err) },
       );
     } finally {
       if (abort.current === controller) abort.current = null;
       setBusy(false);
+      void refreshMe();
     }
   }
 
@@ -445,6 +471,8 @@ export function PlaygroundPage() {
           </>
         }
       />
+
+      <QuotaSummary />
 
       {error ? (
         <QueryErrorAlert title="Could not load the models" error={error} onRetry={refetch} />

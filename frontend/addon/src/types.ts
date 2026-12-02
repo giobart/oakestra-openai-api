@@ -4,6 +4,62 @@ export interface Me {
   name: string;
   roles: string[];
   admin: boolean;
+  /** Whether the caller may use the playground and own API keys. */
+  can_use: boolean;
+  quota: Quota;
+}
+
+export type QuotaWindow = '1d' | '7d' | '30d';
+
+/** `tokens` is null when unlimited; `used` is reported either way. */
+export interface Quota {
+  tokens: number | null;
+  window: QuotaWindow;
+  used: number;
+}
+
+export type AccessPolicy = 'admins' | 'granted' | 'everyone';
+
+export interface DefaultQuota {
+  tokens: number | null;
+  window: QuotaWindow;
+}
+
+export interface AccessUser {
+  username: string;
+  granted: boolean;
+  quota_override: boolean;
+  token_quota: number | null;
+  used_tokens: number;
+  keys: number;
+  /** 0 for a user who only owns keys and has no row yet. */
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AccessSettings {
+  policy: AccessPolicy;
+  default_quota: DefaultQuota;
+  policies: AccessPolicy[];
+  windows: QuotaWindow[];
+  users: AccessUser[];
+}
+
+/** PUT /access: policy is required, a missing default_quota keeps the current one. */
+export interface AccessSettingsInput {
+  policy?: AccessPolicy;
+  default_quota?: DefaultQuota;
+}
+
+export interface AccessUserInput {
+  granted: boolean;
+  quota_override: boolean;
+  token_quota: number | null;
+}
+
+export interface Directory {
+  available: boolean;
+  users: { name: string; roles: string[] }[];
 }
 
 export interface Overview {
@@ -91,6 +147,8 @@ export interface Key {
   id: string;
   name: string;
   prefix: string;
+  /** Empty for keys that predate ownership; those are managed by admins. */
+  owner: string;
   created_at: number;
   last_used_at: number | null;
 }
@@ -132,7 +190,7 @@ export interface ChatUsage {
 }
 
 export type UsageRange = '24h' | '7d' | '30d';
-export type UsageGroupBy = 'source' | 'api_key' | 'model' | 'node';
+export type UsageGroupBy = 'source' | 'api_key' | 'model' | 'node' | 'user';
 
 export interface UsageTotals {
   requests: number;

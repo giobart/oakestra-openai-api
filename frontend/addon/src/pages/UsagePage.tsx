@@ -23,7 +23,7 @@ import { ActivityIcon, XIcon } from 'lucide-react';
 import { useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router';
 
-import { useIsAdmin, useKeys, useUsage } from '../api';
+import { useCanUse, useIsAdmin, useKeys, useUsage } from '../api';
 import { GROUP_NAMES, UsageChart, type UsageMetric } from '../components/usage-chart';
 import {
   seriesBg,
@@ -41,6 +41,7 @@ const GROUPS: readonly { value: UsageGroupBy; label: string }[] = [
   { value: 'api_key', label: 'API key' },
   { value: 'model', label: 'Model' },
   { value: 'node', label: 'Node' },
+  { value: 'user', label: 'User' },
 ];
 const METRICS: readonly { value: UsageMetric; label: string }[] = [
   { value: 'tokens', label: 'Tokens' },
@@ -54,12 +55,14 @@ const isMetric = (v: string): v is UsageMetric => METRICS.some((m) => m.value ==
 export function UsagePage() {
   const path = useAddonPath();
   const admin = useIsAdmin();
+  const canUse = useCanUse();
   const [rangeParam, setRange] = useSearchParam('range', '24h');
   const [groupParam, setGroupBy] = useSearchParam('group_by', 'source');
   const [metricParam, setMetric] = useSearchParam('metric', 'tokens');
   const [apiKeyId, setApiKeyId] = useSearchParam('api_key_id');
   const range = isRange(rangeParam) ? rangeParam : '24h';
-  const groupBy = isGroupBy(groupParam) ? groupParam : 'source';
+  // Per-user grouping is an admin view; the backend scopes everyone else to their own rows.
+  const groupBy = isGroupBy(groupParam) && (admin || groupParam !== 'user') ? groupParam : 'source';
   const metric = isMetric(metricParam) ? metricParam : 'tokens';
 
   const usage = useUsage({ range, groupBy, apiKeyId });
@@ -71,7 +74,11 @@ export function UsagePage() {
     <div className="oai:space-y-6">
       <PageHeader
         title="Usage"
-        description="Requests and tokens served by the endpoint, per key, model or node."
+        description={
+          admin
+            ? 'Requests and tokens served by the endpoint, per key, model, node or user.'
+            : 'Your requests and tokens, per key or model.'
+        }
         actions={
           <div className="oai:flex oai:flex-wrap oai:items-center oai:gap-2">
             <ToggleGroup
@@ -93,7 +100,7 @@ export function UsagePage() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {GROUPS.map((group) => (
+                {GROUPS.filter((group) => admin || group.value !== 'user').map((group) => (
                   <SelectItem key={group.value} value={group.value}>
                     Group by {GROUP_NAMES[group.value]}
                   </SelectItem>
@@ -134,10 +141,14 @@ export function UsagePage() {
           description={
             apiKeyId
               ? `This key sent nothing in the last ${range}.`
-              : `Requests show up here once a client calls the endpoint or someone uses the Playground. Nothing arrived in the last ${range}.`
+              : `${
+                  admin
+                    ? 'Requests show up here once a client calls the endpoint or someone uses the Playground.'
+                    : 'Your requests show up here once a client calls the endpoint with one of your keys or you use the Playground.'
+                } Nothing arrived in the last ${range}.`
           }
           action={
-            admin && !apiKeyId ? (
+            canUse && !apiKeyId ? (
               <Button asChild variant="outline">
                 <Link to={path('playground')}>Open the Playground</Link>
               </Button>

@@ -121,7 +121,8 @@ Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`:
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 401 | `invalid_api_key` | missing, wrong or revoked key |
+| 401 | `invalid_api_key` | missing, wrong or revoked key, or its owner no longer has access |
+| 429 | `insufficient_quota` | the key owner's token quota for the window is used up |
 | 400 | `invalid_json` | body is not a JSON object |
 | 400 | `missing_required_parameter` | no `model` |
 | 413 | `request_too_large` | body over `OOA_MAX_BODY_BYTES` |
@@ -132,22 +133,50 @@ Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`:
 
 ### Playground
 
-The addon's Playground page lets admins chat with any ready model or `auto`. Requests go to
-`POST /admin/v1/playground/chat/completions`, which uses the same gateway routing as
-`/v1/chat/completions` but needs no API key. Each reply shows latency and token counts. "Copy"
-puts the conversation on the clipboard as a curl command for the public endpoint.
+The addon's Playground page lets users with access (see below) chat with any ready model or
+`auto`. Requests go to `POST /admin/v1/playground/chat/completions`, which uses the same gateway
+routing as `/v1/chat/completions` but needs no API key. Its usage counts against the user's
+limit. Each reply shows latency and token counts. "Copy" puts the conversation on the clipboard as
+a curl command for the public endpoint.
 
 ### Usage
 
 The Usage page shows requests, tokens, error rate and average time to first token for the last 24
-hours, 7 days or 30 days, grouped by source (API keys or Playground), API key, model or node. Click a
-key in the table to filter the page to that key.
+hours, 7 days or 30 days, grouped by source (API keys or Playground), API key, model, node or user.
+Click a key in the table to filter the page to that key. Users who are not admins only ever see
+their own requests.
 
 The gateway records one row per request that named a known model (unknown models and malformed
 requests are not counted) and keeps them for 31 days. Token counts come from the engine's `usage`
 object. For streamed chat and text completions the gateway sets `stream_options.include_usage` and strips
 the extra usage chunk again unless the client asked for it. Requests a scheduler strategy sends to a
 decision model are not recorded.
+
+### Access and quotas
+
+Admins can always use the Playground and create API keys. For everyone else, the policy on the
+Settings page decides:
+
+| Policy | UI label | Who has access |
+|---|---|---|
+| `admins` (default) | Administrators only | admins |
+| `granted` | Selected users | admins and the users switched on in the Users table |
+| `everyone` | All dashboard users | every dashboard user |
+
+A key belongs to the user who created it. Users see and revoke their own keys, admins see all of
+them. Keys from before this feature have no owner, count as admin-managed, and are never limited.
+If a user loses access their keys answer 401, but they are not revoked: give access back and they
+work again.
+
+Limits count prompt plus completion tokens over a rolling window of 1, 7 or 30 days, which is the
+same for everyone. The default limit applies to every user who is not an admin. Any user, admins
+included, can be given their own limit or set to unlimited. Over the limit, keys and the
+Playground get 429 `insufficient_quota` until older usage drops out of the window. The check runs
+before a request starts, so the request that crosses the limit still finishes, and the usage it
+sees can lag a few seconds.
+
+When the admin's token may read the system manager's user list (`GET {OOA_AUTH_URL}/users/`),
+users are picked from it. Otherwise type the user names.
 
 ## Models page
 
@@ -391,7 +420,7 @@ internal/oakestra     the only package that builds Oakestra requests (+ oakestra
 internal/deploy       models, deployments, lifecycle loop, node listing, engine argv
 internal/scheduler    Strategy interface, registry, least-inflight (stdlib only)
 internal/gateway      /v1 proxy, endpoint table, in-flight counters, OpenAI errors
-internal/auth         API keys (hashed), dashboard token introspection
+internal/auth         API keys (hashed), access policy, grants and quotas, dashboard token introspection
 internal/api          admin REST handlers
 frontend/addon        dashboard UI addon (Module Federation remote, nginx container)
 deploy/               register-addon.py, env.example, smoke.sh

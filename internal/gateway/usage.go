@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,9 @@ type Usage struct {
 	Time     time.Time
 	Source   string
 	APIKeyID string
+	// Username is the key's owner or the playground user; "" for a key
+	// without an owner.
+	Username string
 	// Endpoint is the OpenAI API name, for example chat.completions.
 	Endpoint string
 	// Model is the name the client asked for, "auto" included.
@@ -68,14 +72,36 @@ type UsageStore struct {
 	dropped atomic.Int64
 	log     *slog.Logger
 	now     func() time.Time
+
+	usedMu sync.Mutex
+	used   map[usedKey]usedEntry
 }
+
+type usedKey struct {
+	username string
+	window   time.Duration
+}
+
+type usedEntry struct {
+	tokens  int64
+	expires time.Time
+}
+
+// usedTTL is how long a user's token sum is reused. The quota check runs on
+// every request, and a SUM over a month of rows each time would be the
+// gateway's most expensive query; the quota is soft anyway, and rows arrive
+// up to a second late.
+const usedTTL = 5 * time.Second
+
+// maxUsedEntries bounds the sum cache; past it, the cache starts over.
+const maxUsedEntries = 4096
 
 // NewUsageStore returns a store; call Run to start writing.
 func NewUsageStore(db *store.DB, logger *slog.Logger) *UsageStore {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &UsageStore{db: db, ch: make(chan Usage, 4096), log: logger, now: time.Now}
+	return &UsageStore{db: db, ch: make(chan Usage, 4096), log: logger, now: time.Now, used: map[usedKey]usedEntry{}}
 }
 
 // RecordUsage implements UsageRecorder.
@@ -150,15 +176,15 @@ func (s *UsageStore) prune(ctx context.Context) {
 func (s *UsageStore) insert(ctx context.Context, batch []Usage) error {
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
 		stmt, err := tx.PrepareContext(ctx, `INSERT INTO usage
-			(time, source, api_key_id, endpoint, model, served_model, deployment_id, cluster_name, node_name,
-			 status, prompt_tokens, completion_tokens, ttft_ms, duration_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			(time, source, api_key_id, username, endpoint, model, served_model, deployment_id, cluster_name,
+			 node_name, status, prompt_tokens, completion_tokens, ttft_ms, duration_ms)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		if err != nil {
 			return fmt.Errorf("gateway: prepare usage insert: %w", err)
 		}
 		defer func() { _ = stmt.Close() }()
 		for _, u := range batch {
-			if _, err := stmt.ExecContext(ctx, store.Millis(u.Time), u.Source, u.APIKeyID, u.Endpoint, u.Model,
+			if _, err := stmt.ExecContext(ctx, store.Millis(u.Time), u.Source, u.APIKeyID, u.Username, u.Endpoint, u.Model,
 				u.ServedModel, u.DeploymentID, u.Cluster, u.Node, u.Status, u.PromptTokens, u.CompletionTokens,
 				u.TTFT.Milliseconds(), u.Duration.Milliseconds()); err != nil {
 				return fmt.Errorf("gateway: insert usage: %w", err)
@@ -166,4 +192,58 @@ func (s *UsageStore) insert(ctx context.Context, batch []Usage) error {
 		}
 		return nil
 	})
+}
+
+// UsedTokens returns the prompt plus completion tokens username spent in the
+// last window. Sums are cached for usedTTL per user and window.
+func (s *UsageStore) UsedTokens(ctx context.Context, username string, window time.Duration) (int64, error) {
+	now := s.now()
+	k := usedKey{username, window}
+	s.usedMu.Lock()
+	e, ok := s.used[k]
+	s.usedMu.Unlock()
+	if ok && now.Before(e.expires) {
+		return e.tokens, nil
+	}
+	var n int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage WHERE username = ? AND time >= ?`,
+		username, store.Millis(now.Add(-window))).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("gateway: sum user tokens: %w", err)
+	}
+	s.usedMu.Lock()
+	if len(s.used) >= maxUsedEntries {
+		clear(s.used)
+	}
+	s.used[k] = usedEntry{tokens: n, expires: now.Add(usedTTL)}
+	s.usedMu.Unlock()
+	return n, nil
+}
+
+// UsedTokensByUser returns the tokens every user spent in the last window,
+// uncached, for the access administration page. Rows without a user are
+// left out.
+func (s *UsageStore) UsedTokensByUser(ctx context.Context, window time.Duration) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT username, SUM(prompt_tokens + completion_tokens) FROM usage
+		 WHERE username <> '' AND time >= ? GROUP BY username`,
+		store.Millis(s.now().Add(-window)))
+	if err != nil {
+		return nil, fmt.Errorf("gateway: sum tokens by user: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]int64{}
+	for rows.Next() {
+		var user string
+		var n int64
+		if err := rows.Scan(&user, &n); err != nil {
+			return nil, fmt.Errorf("gateway: sum tokens by user: %w", err)
+		}
+		out[user] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("gateway: sum tokens by user: %w", err)
+	}
+	return out, nil
 }

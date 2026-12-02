@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/auth"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 )
@@ -13,6 +14,8 @@ import (
 // UsageReader sums recorded gateway usage.
 type UsageReader interface {
 	Aggregate(ctx context.Context, q gateway.UsageQuery) (gateway.UsageReport, error)
+	UsedTokens(ctx context.Context, username string, window time.Duration) (int64, error)
+	UsedTokensByUser(ctx context.Context, window time.Duration) (map[string]int64, error)
 }
 
 // usageRanges maps the range parameter to a window and bucket width. The
@@ -28,6 +31,7 @@ var usageGroups = map[string]bool{
 	gateway.GroupAPIKey: true,
 	gateway.GroupModel:  true,
 	gateway.GroupNode:   true,
+	gateway.GroupUser:   true,
 }
 
 type usageTotals struct {
@@ -80,15 +84,20 @@ func (a *API) usage(w http.ResponseWriter, r *http.Request) {
 		groupBy = gateway.GroupSource
 	}
 	if !usageGroups[groupBy] {
-		httpx.WriteError(w, r, httpx.BadRequest("group_by must be source, api_key, model or node"))
+		httpx.WriteError(w, r, httpx.BadRequest("group_by must be source, api_key, model, node or user"))
 		return
 	}
 	// The window ends at the close of the current bucket so the newest,
 	// partial bucket is shown rather than cut off.
 	to := time.Now().UTC().Truncate(rg.bucket).Add(rg.bucket)
-	rep, err := a.opts.Usage.Aggregate(r.Context(), gateway.UsageQuery{
+	q := gateway.UsageQuery{
 		From: to.Add(-rg.window), To: to, Bucket: rg.bucket, GroupBy: groupBy, APIKeyID: qv.Get("api_key_id"),
-	})
+	}
+	// Non-admins see only their own requests, whatever they ask for.
+	if u, _ := auth.UserFrom(r.Context()); !u.Admin {
+		q.Username = &u.Name
+	}
+	rep, err := a.opts.Usage.Aggregate(r.Context(), q)
 	if errors.Is(err, gateway.ErrBadUsageQuery) {
 		httpx.WriteError(w, r, httpx.BadRequest("%s", err.Error()))
 		return
@@ -151,6 +160,8 @@ func (a *API) usageLabels(ctx context.Context, groupBy string, groups []gateway.
 		labels[""] = "Playground"
 	case gateway.GroupNode:
 		labels[""] = "No engine"
+	case gateway.GroupUser:
+		labels[""] = "(none)"
 	}
 	return labels
 }

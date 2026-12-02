@@ -12,6 +12,7 @@ import { CheckIcon } from 'lucide-react';
 import { useState } from 'react';
 
 import { useSaveSettings, useSettings } from '../api';
+import { AccessSection } from './access/AccessSection';
 
 /** Mirrors the strategies registered in internal/scheduler; unknown names get a generic line. */
 const STRATEGY_DESCRIPTIONS: Record<string, string> = {
@@ -36,7 +37,7 @@ export function SettingsPage() {
     <div className="oai:space-y-6">
       <PageHeader
         title="Settings"
-        description="Control how requests for the model auto are spread across your deployments."
+        description="Control who may use the endpoint and how requests for the model auto are spread across your deployments."
       />
       {settings.isError ? (
         <QueryErrorAlert
@@ -118,6 +119,7 @@ export function SettingsPage() {
           </SectionCard>
         </form>
       )}
+      <AccessSection />
     </div>
   );
 }

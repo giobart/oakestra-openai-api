@@ -17,6 +17,14 @@ const (
 	// SettingOakestraAppID (string) caches the Oakestra application id of
 	// OOA_APP_NAME so restarts do not need to look it up by name.
 	SettingOakestraAppID = "oakestra_app_id"
+	// SettingAccessPolicy (string: "admins", "granted" or "everyone") decides
+	// which dashboard users may use the playground and their own API keys.
+	// Unset means "admins".
+	SettingAccessPolicy = "access_policy"
+	// SettingQuotaDefault ({tokens, window}) is the token quota of users
+	// without an override; tokens null means unlimited. The window applies to
+	// every user. Unset means unlimited over 30d.
+	SettingQuotaDefault = "quota_default"
 )
 
 // GetSetting decodes the JSON value stored under key into dst. It reports

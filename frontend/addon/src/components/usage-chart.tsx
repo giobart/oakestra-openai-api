@@ -26,6 +26,7 @@ export const GROUP_NAMES: Record<UsageGroupBy, string> = {
   api_key: 'API key',
   model: 'model',
   node: 'node',
+  user: 'user',
 };
 
 const dayHour = new Intl.DateTimeFormat(undefined, {

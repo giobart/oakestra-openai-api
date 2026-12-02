@@ -10,6 +10,7 @@ import {
   created,
   deployment,
   key,
+  memberMe,
   model,
   node,
   usageReport,
@@ -17,7 +18,7 @@ import {
 } from '../../test/backend';
 import { readChatStream } from '../chat-stream';
 import { assign, capacity, dropBlocker, EMPTY_PLAN, prune, slotsOn } from '../placement-plan';
-import type { Deployment, Model } from '../types';
+import type { AccessSettings, AccessUser, Deployment, Directory, Model } from '../types';
 import { KeysPage } from './KeysPage';
 import { ModelsPage } from './ModelsPage';
 import { OverviewPage } from './OverviewPage';
@@ -414,6 +415,327 @@ describe('KeysPage revoke', () => {
   });
 });
 
+describe('access', () => {
+  it('shows an empty state instead of the keys page without access', async () => {
+    const { addonFetch, calls } = createBackend({ 'GET /v1/me': () => userMe });
+    render(<KeysPage />, addonFetch);
+    expect(await screen.findByText(/You do not have access to this feature/)).toBeTruthy();
+    expect(calls.some((c) => c.path === '/v1/keys')).toBe(false);
+  });
+
+  it('shows an empty state instead of the playground without access', async () => {
+    const { addonFetch } = createBackend({ 'GET /v1/me': () => userMe });
+    render(<PlaygroundPage />, addonFetch);
+    expect(await screen.findByText(/You do not have access to this feature/)).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Message' })).toBeNull();
+  });
+
+  it('lets a member create a key and shows their quota', async () => {
+    let keys = [{ ...key, owner: 'viewer' }];
+    const { addonFetch, calls } = createBackend({
+      'GET /v1/me': () => memberMe,
+      'GET /v1/keys': () => ({ keys }),
+      'POST /v1/keys': () => {
+        keys = [...keys, { ...key, id: 'k2', name: 'ci', owner: 'viewer' }];
+        return created({ key: keys[1], secret: 'sk-secret-value' });
+      },
+    });
+    render(<KeysPage />, addonFetch);
+    expect(await screen.findByText('editor')).toBeTruthy();
+    expect((await screen.findByTestId('quota-summary')).textContent).toContain('250 of 1K');
+    expect(screen.queryByRole('columnheader', { name: 'Owner' })).toBeNull();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /create key/i }));
+    await user.type(screen.getByLabelText('Name'), 'ci');
+    await user.click(screen.getByRole('button', { name: 'Create key' }));
+    expect((await screen.findByTestId('key-secret')).textContent).toBe('sk-secret-value');
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/keys')).toBe(true);
+  });
+
+  it('shows the owner column to admins', async () => {
+    const { addonFetch } = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/keys': () => ({ keys: [key, { ...key, id: 'k2', name: 'ci', owner: 'alice' }] }),
+    });
+    render(<KeysPage />, addonFetch);
+    expect(await screen.findByRole('columnheader', { name: 'Owner' })).toBeTruthy();
+    expect(screen.getByText('admin-managed')).toBeTruthy();
+    expect(screen.getByText('alice')).toBeTruthy();
+  });
+
+  it('explains an exhausted quota in the playground', async () => {
+    const { addonFetch } = createBackend({
+      'GET /v1/me': () => memberMe,
+      'GET /v1/overview': () => overviewBody,
+      'GET /v1/models': () => ({ models: [model] }),
+      'GET /v1/deployments': () => ({ deployments: [{ ...deployment, state: 'ready', error: '' }] }),
+      'POST /v1/playground/chat/completions': () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              type: 'insufficient_quota',
+              code: 'insufficient_quota',
+              message: 'token quota of 1000 per 30d used up; try again later or ask an administrator',
+            },
+          }),
+          { status: 429 },
+        ),
+    });
+    render(<PlaygroundPage />, addonFetch);
+    await userEvent.setup().type(await screen.findByRole('textbox', { name: 'Message' }), 'Hi{Enter}');
+    expect((await screen.findByRole('alert')).textContent).toContain('Your token quota is used up');
+  });
+});
+
+const accessUser = (username: string, overrides: Partial<AccessUser> = {}): AccessUser => ({
+  username,
+  granted: false,
+  quota_override: false,
+  token_quota: null,
+  used_tokens: 0,
+  keys: 0,
+  created_at: 1,
+  updated_at: 1,
+  ...overrides,
+});
+
+const accessSettings = (overrides: Partial<AccessSettings> = {}): AccessSettings => ({
+  policy: 'granted',
+  default_quota: { tokens: 1_000_000, window: '30d' },
+  policies: ['admins', 'granted', 'everyone'],
+  windows: ['1d', '7d', '30d'],
+  users: [],
+  ...overrides,
+});
+
+/** An admin's Settings page with the given access state; `routes` adds or overrides handlers. */
+function renderAccess(
+  access: AccessSettings,
+  directory: Directory = { available: false, users: [] },
+  routes: Parameters<typeof createBackend>[0] = {},
+) {
+  const backend = createBackend({
+    'GET /v1/me': () => adminMe,
+    'GET /v1/settings': () => ({
+      scheduler: { strategy: 'least-inflight', config: null },
+      strategies: ['least-inflight'],
+    }),
+    'GET /v1/access': () => access,
+    'GET /v1/access/directory': () => directory,
+    'PUT /v1/access': () => access,
+    ...routes,
+  });
+  render(<SettingsPage />, backend.addonFetch);
+  return backend;
+}
+
+const putsTo = (backend: ReturnType<typeof createBackend>, path: string) =>
+  backend.calls.filter((c) => c.method === 'PUT' && c.path === path);
+
+describe('SettingsPage access', () => {
+  it('confirms a narrowing policy change and names who loses access', async () => {
+    const backend = renderAccess(
+      accessSettings({
+        policy: 'everyone',
+        users: [
+          accessUser('bob', { keys: 2 }),
+          accessUser('carol', { granted: true, keys: 1 }),
+          accessUser('admin', { keys: 4 }),
+        ],
+      }),
+      {
+        available: true,
+        users: [
+          { name: 'admin', roles: ['Admin'] },
+          { name: 'alice', roles: ['Application_Provider'] },
+          { name: 'bob', roles: [] },
+          { name: 'carol', roles: [] },
+        ],
+      },
+    );
+    const user = userEvent.setup();
+    // Under "everyone" the directory user without a row is listed too.
+    expect(await screen.findByTestId('access-row-alice')).toBeTruthy();
+    await user.click(screen.getByRole('radio', { name: 'Selected users' }));
+
+    const dialog = await screen.findByRole('alertdialog');
+    // alice and bob lose access; carol is granted and admin is an administrator.
+    expect(dialog.textContent).toContain('2 users will lose access: alice and bob.');
+    expect(dialog.textContent).toContain('Their 2 API keys stop working until access is restored.');
+    expect(putsTo(backend, '/v1/access')).toHaveLength(0);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Restrict access' }));
+    await waitFor(() => expect(putsTo(backend, '/v1/access')).toHaveLength(1));
+    expect(putsTo(backend, '/v1/access')[0]?.body).toEqual({ policy: 'granted' });
+  });
+
+  it('widens the policy right away, without asking', async () => {
+    const backend = renderAccess(accessSettings({ policy: 'admins' }));
+    await userEvent.setup().click(await screen.findByRole('radio', { name: 'All dashboard users' }));
+    await waitFor(() => expect(putsTo(backend, '/v1/access')).toHaveLength(1));
+    expect(putsTo(backend, '/v1/access')[0]?.body).toEqual({ policy: 'everyone' });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('saves a default limit typed as shorthand', async () => {
+    const backend = renderAccess(accessSettings({ default_quota: { tokens: null, window: '30d' } }));
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('radio', { name: 'Limited' }));
+    const tokens = screen.getByRole('textbox', { name: 'Tokens per user' });
+    await user.type(tokens, '1.5M');
+    expect(screen.getByText('1.5M tokens, about 50K per day')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '1,000,000 tokens' }));
+    expect((tokens as HTMLInputElement).value).toBe('1,000,000');
+    await user.clear(tokens);
+    await user.type(tokens, '1500000');
+    expect((tokens as HTMLInputElement).value).toBe('1,500,000');
+    await user.click(screen.getByRole('button', { name: 'Save default limit' }));
+    await waitFor(() => expect(putsTo(backend, '/v1/access')).toHaveLength(1));
+    expect(putsTo(backend, '/v1/access')[0]?.body).toEqual({
+      default_quota: { tokens: 1_500_000, window: '30d' },
+    });
+  });
+
+  it('edits a user limit in place', async () => {
+    const access = accessSettings({ users: [accessUser('bob', { granted: true, used_tokens: 900_000 })] });
+    const backend = renderAccess(access, undefined, {
+      'PUT /v1/access/users/bob': () => access.users[0],
+    });
+    const user = userEvent.setup();
+    const cell = await screen.findByRole('button', { name: 'Limit for bob: Default (1M)' });
+    // 90% of the default limit is past the warning mark.
+    expect(screen.getByRole('progressbar', { name: 'bob used 90% of their limit' })).toBeTruthy();
+    await user.click(cell);
+    await user.click(await screen.findByRole('radio', { name: 'Custom' }));
+    await user.type(screen.getByRole('textbox', { name: 'Tokens' }), '2m');
+    expect(screen.getByText('2M tokens, about 66.7K per day')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Save limit' }));
+    await waitFor(() => expect(putsTo(backend, '/v1/access/users/bob')).toHaveLength(1));
+    expect(putsTo(backend, '/v1/access/users/bob')[0]?.body).toEqual({
+      granted: true,
+      quota_override: true,
+      token_quota: 2_000_000,
+    });
+  });
+
+  it('switches access for a user under Selected users', async () => {
+    const backend = renderAccess(accessSettings({ users: [accessUser('alice')] }), undefined, {
+      'PUT /v1/access/users/alice': () => accessUser('alice', { granted: true }),
+    });
+    await userEvent.setup().click(await screen.findByRole('switch', { name: 'Access for alice' }));
+    await waitFor(() => expect(putsTo(backend, '/v1/access/users/alice')).toHaveLength(1));
+    expect(putsTo(backend, '/v1/access/users/alice')[0]?.body).toEqual({
+      granted: true,
+      quota_override: false,
+      token_quota: null,
+    });
+  });
+
+  it('adds several directory users with one limit and reports the one that failed', async () => {
+    const backend = renderAccess(
+      accessSettings({ users: [accessUser('bob', { granted: true })] }),
+      {
+        available: true,
+        users: [
+          { name: 'admin', roles: ['Admin'] },
+          { name: 'bob', roles: [] },
+          { name: 'carol', roles: ['Application_Provider'] },
+          { name: 'dave', roles: [] },
+        ],
+      },
+      {
+        'PUT /v1/access/users/carol': () => accessUser('carol', { granted: true }),
+        'PUT /v1/access/users/dave': () =>
+          new Response(JSON.stringify({ error: { code: 'invalid', message: 'database is locked' } }), {
+            status: 422,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      },
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Add users' }));
+    const dialog = await screen.findByRole('dialog');
+    const admin = within(dialog).getByRole('option', { name: /admin/ });
+    expect(admin.textContent).toContain('Already has access');
+    expect(admin.getAttribute('aria-disabled')).toBe('true');
+    expect(within(dialog).getByRole('option', { name: /bob/ }).textContent).toContain('Already listed');
+
+    await user.click(within(dialog).getByRole('option', { name: /carol/ }));
+    await user.click(within(dialog).getByRole('option', { name: /dave/ }));
+    await user.click(within(dialog).getByRole('radio', { name: 'Unlimited' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Add 2 users' }));
+
+    await waitFor(() => expect(within(dialog).getByText('Could not save dave')).toBeTruthy());
+    expect(within(dialog).getByText(/database is locked/)).toBeTruthy();
+    for (const name of ['carol', 'dave']) {
+      expect(putsTo(backend, `/v1/access/users/${name}`)[0]?.body).toEqual({
+        granted: true,
+        quota_override: true,
+        token_quota: null,
+      });
+    }
+    // Only the failure stays selected, ready for a retry.
+    expect(within(dialog).getByRole('button', { name: 'Add 1 user' })).toBeTruthy();
+  });
+
+  it('takes typed usernames when the directory is unavailable', async () => {
+    const saved = (call: { path: string }) => accessUser(call.path.split('/').pop() ?? '');
+    const backend = renderAccess(accessSettings({ policy: 'everyone' }), undefined, {
+      'PUT /v1/access/users/erin': saved,
+      'PUT /v1/access/users/frank': saved,
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Set user limits' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByRole('textbox', { name: 'Usernames' }), 'erin, frank{Enter}erin');
+    await user.click(within(dialog).getByRole('radio', { name: 'Custom' }));
+    await user.type(within(dialog).getByRole('textbox', { name: 'Tokens' }), '500k');
+    await user.click(within(dialog).getByRole('button', { name: 'Set limit for 2 users' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(putsTo(backend, '/v1/access/users/erin')[0]?.body).toEqual({
+      granted: false,
+      quota_override: true,
+      token_quota: 500_000,
+    });
+    expect(putsTo(backend, '/v1/access/users/frank')).toHaveLength(1);
+  });
+
+  it('marks administrators and explains rows that cannot be removed', async () => {
+    renderAccess(
+      accessSettings({
+        users: [accessUser('admin'), accessUser('ghost', { keys: 3, created_at: 0, updated_at: 0 })],
+      }),
+      { available: true, users: [{ name: 'admin', roles: ['Admin'] }] },
+    );
+    const adminRow = await screen.findByTestId('access-row-admin');
+    expect(within(adminRow).getByText('Admin')).toBeTruthy();
+    expect(within(adminRow).queryByRole('switch')).toBeNull();
+    const remove = within(screen.getByTestId('access-row-ghost')).getByRole('button', {
+      name: 'Remove ghost',
+    });
+    expect(remove.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.focus(remove);
+    expect((await screen.findAllByText(/They are listed because they own API keys/)).length).toBeGreaterThan(0);
+  });
+
+  it('sorts users by usage', async () => {
+    renderAccess(
+      accessSettings({
+        users: [
+          accessUser('amy', { used_tokens: 10 }),
+          accessUser('ben', { used_tokens: 5_000 }),
+          accessUser('cat', { used_tokens: 300 }),
+        ],
+      }),
+    );
+    await screen.findByTestId('access-row-amy');
+    await userEvent.setup().click(screen.getByRole('button', { name: /Used \(30 days\)/ }));
+    const order = screen.getAllByTestId(/^access-row-/).map((r) => r.dataset.testid);
+    expect(order).toEqual(['access-row-ben', 'access-row-cat', 'access-row-amy']);
+  });
+});
+
 describe('SettingsPage', () => {
   it('shows the current strategy and keeps Save disabled until it changes', async () => {
     const { addonFetch } = createBackend({
@@ -452,6 +774,7 @@ describe('PlaygroundPage', () => {
 
   it('streams the reply and sends the whole conversation', async () => {
     const { addonFetch, calls } = createBackend({
+      'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [ready] }),
@@ -488,6 +811,7 @@ describe('PlaygroundPage', () => {
 
   it('shows a gateway error next to the message', async () => {
     const { addonFetch } = createBackend({
+      'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [ready] }),
@@ -503,6 +827,7 @@ describe('PlaygroundPage', () => {
 
   it('points to placement while no model is ready', async () => {
     const { addonFetch } = createBackend({
+      'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [deployment] }),

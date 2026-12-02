@@ -3,8 +3,8 @@
 // (transactions, settings, ids, time conversion).
 //
 // It deliberately has no per-table query code. The packages that own a
-// table (deploy for models and deployments, auth for api_keys, gateway for
-// usage) write their own small repositories against the *DB handle from
+// table (deploy for models and deployments, auth for api_keys and
+// user_access, gateway for usage) write their own small repositories against the *DB handle from
 // here. The schema and its conventions are documented in
 // migrations/00001_init.sql.
 //

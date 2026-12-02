@@ -66,11 +66,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	keys := auth.NewKeys(db)
+	access := auth.NewAccess(db)
+	keys := auth.NewKeys(db, access)
 	usage := gateway.NewUsageStore(db, logger)
 
 	gw := gateway.New(gateway.Options{
-		Auth:         keys,
+		Auth:         keyAuth{keys},
+		Quota:        quotaSource{access},
+		Used:         usage,
 		MaxAttempts:  cfg.MaxAttempts,
 		MaxBodyBytes: int64(cfg.MaxBodyBytes),
 		DebugHeaders: cfg.DebugHeaders,
@@ -91,7 +94,7 @@ func run() error {
 		in = auth.NewIntrospector(cfg.AuthURL, nil)
 	}
 	admin := api.New(api.Options{
-		DB: db, Deploy: mgr, Keys: keys, Gateway: gw, Chat: gw.ServeChat, Usage: usage,
+		DB: db, Deploy: mgr, Keys: keys, Access: access, Gateway: gw, Chat: gw.ServeChat, Usage: usage,
 		SchedulerDeps: deps, Scheduler: setting,
 		AuthMode: cfg.AdminAuth, Introspector: in,
 		PublicURL: cfg.PublicURL, Version: version, Logger: logger,
@@ -197,6 +200,25 @@ func toGateway(eps []deploy.Endpoint) []gateway.Endpoint {
 		}
 	}
 	return out
+}
+
+// keyAuth and quotaSource adapt auth to the gateway's interfaces, so the
+// two packages need not know each other.
+type keyAuth struct{ keys *auth.Keys }
+
+func (k keyAuth) Authenticate(ctx context.Context, secret string) (gateway.Caller, bool) {
+	o, ok := k.keys.Authenticate(ctx, secret)
+	return gateway.Caller{KeyID: o.ID, Username: o.Owner, Admin: o.OwnerAdmin}, ok
+}
+
+type quotaSource struct{ access *auth.Access }
+
+func (q quotaSource) Quota(ctx context.Context, username string, admin bool) (gateway.Quota, bool, error) {
+	l, err := q.access.Limit(ctx, username, admin)
+	if err != nil || l.Tokens == nil {
+		return gateway.Quota{}, false, err
+	}
+	return gateway.Quota{Tokens: *l.Tokens, Window: l.Duration, WindowName: l.Window}, true, nil
 }
 
 // checkOakestra only logs: the server must come up without Oakestra, and

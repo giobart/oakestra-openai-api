@@ -32,6 +32,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router';
 
 import { useCreateKey, useDeleteKey, useIsAdmin, useKeys } from '../api';
+import { AccessGate, QuotaSummary } from '../components/access';
 import { formatRelative, formatTime } from '../lib';
 import type { CreatedKey, Key } from '../types';
 
@@ -120,6 +121,14 @@ function CreateKeyDialog({ open, onOpenChange }: { open: boolean; onOpenChange: 
 }
 
 export function KeysPage() {
+  return (
+    <AccessGate>
+      <KeysContent />
+    </AccessGate>
+  );
+}
+
+function KeysContent() {
   const keys = useKeys();
   const admin = useIsAdmin();
   const [creating, setCreating] = useState(false);
@@ -132,15 +141,20 @@ export function KeysPage() {
     <div className="oai:space-y-6">
       <PageHeader
         title="API keys"
-        description="Clients send a key as a bearer token to the OpenAI endpoint."
+        description={
+          admin
+            ? 'Clients send a key as a bearer token to the OpenAI endpoint. Every key is listed here.'
+            : 'Clients send a key as a bearer token to the OpenAI endpoint. You see and manage your own keys.'
+        }
         actions={
-          admin && keys.data?.length ? (
+          keys.data?.length ? (
             <Button onClick={() => setCreating(true)}>
               <PlusIcon aria-hidden /> Create key
             </Button>
           ) : null
         }
       />
+      <QuotaSummary />
       {keys.isError ? (
         <QueryErrorAlert
           title="Could not load the keys"
@@ -155,11 +169,9 @@ export function KeysPage() {
           title="No API keys yet"
           description="Create a key to let a client call the endpoint."
           action={
-            admin ? (
-              <Button onClick={() => setCreating(true)}>
-                <PlusIcon aria-hidden /> Create key
-              </Button>
-            ) : undefined
+            <Button onClick={() => setCreating(true)}>
+              <PlusIcon aria-hidden /> Create key
+            </Button>
           }
         />
       ) : (
@@ -169,6 +181,7 @@ export function KeysPage() {
               <TableRow>
                 <TableHead>Name</TableHead>
                 <TableHead>Key</TableHead>
+                {admin ? <TableHead>Owner</TableHead> : null}
                 <TableHead>Created</TableHead>
                 <TableHead>Last used</TableHead>
                 <TableHead className="oai:w-10">
@@ -183,6 +196,11 @@ export function KeysPage() {
                   <TableCell>
                     <code className="oai:font-mono oai:text-xs oai:text-muted-foreground">{key.prefix}...</code>
                   </TableCell>
+                  {admin ? (
+                    <TableCell className={key.owner ? undefined : 'oai:text-muted-foreground'}>
+                      {key.owner || 'admin-managed'}
+                    </TableCell>
+                  ) : null}
                   <TableCell className="oai:text-muted-foreground">
                     <time dateTime={new Date(key.created_at).toISOString()} title={formatTime(key.created_at)}>
                       {formatRelative(key.created_at)}
@@ -192,8 +210,7 @@ export function KeysPage() {
                     <span title={formatTime(key.last_used_at)}>{formatRelative(key.last_used_at)}</span>
                   </TableCell>
                   <TableCell className="oai:text-right">
-                    {admin ? (
-                      <RowMenu label={`Actions for ${key.name}`}>
+                    <RowMenu label={`Actions for ${key.name}`}>
                         <DropdownMenuItem
                           onSelect={() =>
                             void navigate(
@@ -207,7 +224,6 @@ export function KeysPage() {
                           <Trash2Icon aria-hidden /> Revoke
                         </DropdownMenuItem>
                       </RowMenu>
-                    ) : null}
                   </TableCell>
                 </TableRow>
               ))}

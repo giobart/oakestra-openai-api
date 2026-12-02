@@ -22,11 +22,11 @@ const clientKey = "sk-ooa-client"
 
 type keyAuth map[string]bool
 
-func (k keyAuth) Authenticate(_ context.Context, s string) (string, bool) {
+func (k keyAuth) Authenticate(_ context.Context, s string) (Caller, bool) {
 	if !k[s] {
-		return "", false
+		return Caller{}, false
 	}
-	return "key_" + s, true
+	return Caller{KeyID: "key_" + s}, true
 }
 
 // engine is a fake upstream that records what it received.

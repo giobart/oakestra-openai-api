@@ -3,10 +3,14 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pressly/goose/v3"
 )
 
 func openTest(t *testing.T) *DB {
@@ -21,7 +25,7 @@ func openTest(t *testing.T) *DB {
 
 func TestOpenCreatesSchema(t *testing.T) {
 	db := openTest(t)
-	for _, table := range []string{"models", "deployments", "api_keys", "settings"} {
+	for _, table := range []string{"models", "deployments", "api_keys", "settings", "usage", "user_access"} {
 		var name string
 		err := db.QueryRowContext(t.Context(),
 			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
@@ -268,5 +272,73 @@ func TestMillisRoundTrip(t *testing.T) {
 	}
 	if got := FromNullMillis(NullMillis(&now)); got == nil || !got.Equal(now) {
 		t.Errorf("null round trip = %v, want %v", got, now)
+	}
+}
+
+// TestAccessMigrationKeepsOldKeys upgrades a database that already holds a
+// key and usage from before 00003: the key must come out admin-managed
+// (an empty owner) and the usage row without a user.
+func TestAccessMigrationKeepsOldKeys(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	path := filepath.Join(dir, FileName)
+	raw, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := goose.NewProvider(goose.DialectSQLite3, raw, sub, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.UpTo(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx,
+		`INSERT INTO api_keys (id, name, prefix, hash, created_at) VALUES ('k_old', 'old', 'sk-ooa-abcd', 'h', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx,
+		`INSERT INTO usage (time, source, endpoint, model, status) VALUES (1, 'api_key', 'chat.completions', 'm', 200)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	db, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var owner string
+	var ownerAdmin int
+	if err := db.QueryRowContext(ctx, `SELECT owner, owner_admin FROM api_keys WHERE id = 'k_old'`).
+		Scan(&owner, &ownerAdmin); err != nil || owner != "" || ownerAdmin != 0 {
+		t.Fatalf("old key owner = %q/%d, %v", owner, ownerAdmin, err)
+	}
+	var user string
+	if err := db.QueryRowContext(ctx, `SELECT username FROM usage`).Scan(&user); err != nil || user != "" {
+		t.Fatalf("old usage username = %q, %v", user, err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO user_access (username, created_at, updated_at) VALUES ('alice', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	var granted, override int
+	var quota sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT granted, quota_override, token_quota FROM user_access`).
+		Scan(&granted, &override, &quota); err != nil || granted != 0 || override != 0 || quota.Valid {
+		t.Fatalf("user_access defaults = %d %d %v, %v", granted, override, quota, err)
+	}
+
+	// The down migration must undo 00003 cleanly, so a rollback is possible.
+	p2, err := goose.NewProvider(goose.DialectSQLite3, db.DB, sub, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p2.DownTo(ctx, 2); err != nil {
+		t.Fatalf("down: %v", err)
 	}
 }

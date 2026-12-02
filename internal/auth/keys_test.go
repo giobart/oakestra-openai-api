@@ -23,9 +23,10 @@ func newKeys(t *testing.T) (*Keys, *store.DB, *clock) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	k := NewKeys(db)
+	a := NewAccess(db)
+	k := NewKeys(db, a)
 	c := &clock{t: time.UnixMilli(1_700_000_000_000)}
-	k.now = c.now
+	k.now, a.now = c.now, c.now
 	return k, db, c
 }
 
@@ -33,12 +34,12 @@ func TestKeyLifecycle(t *testing.T) {
 	ctx := t.Context()
 	k, _, clk := newKeys(t)
 
-	a, secretA, err := k.Create(ctx, "laptop")
+	a, secretA, err := k.Create(ctx, "laptop", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clk.t = clk.t.Add(time.Second)
-	b, secretB, err := k.Create(ctx, "ci")
+	b, secretB, err := k.Create(ctx, "ci", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +58,8 @@ func TestKeyLifecycle(t *testing.T) {
 		t.Fatalf("Count = %d", n)
 	}
 
-	if id, ok := k.Authenticate(ctx, secretA); !ok || id != a.ID {
-		t.Fatalf("Authenticate(secretA) = %q, %v", id, ok)
+	if o, ok := k.Authenticate(ctx, secretA); !ok || o.ID != a.ID {
+		t.Fatalf("Authenticate(secretA) = %+v, %v", o, ok)
 	}
 	if ok(k.Authenticate(ctx, secretA+"x")) || ok(k.Authenticate(ctx, "")) || ok(k.Authenticate(ctx, "sk-ooa-")) {
 		t.Fatal("authenticate results wrong")
@@ -91,19 +92,19 @@ func TestKeyLifecycle(t *testing.T) {
 func TestKeyNameValidation(t *testing.T) {
 	k, _, _ := newKeys(t)
 	for _, name := range []string{"", "   ", strings.Repeat("x", 65)} {
-		_, _, err := k.Create(t.Context(), name)
+		_, _, err := k.Create(t.Context(), name, "", false)
 		if he := httpx.AsError(err); he.Status != http.StatusUnprocessableEntity {
 			t.Errorf("name %q: %v", name, err)
 		}
 	}
-	if _, _, err := k.Create(t.Context(), strings.Repeat("x", 64)); err != nil {
+	if _, _, err := k.Create(t.Context(), strings.Repeat("x", 64), "", false); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestOnlyHashStored(t *testing.T) {
 	k, db, _ := newKeys(t)
-	_, secret, err := k.Create(t.Context(), "k")
+	_, secret, err := k.Create(t.Context(), "k", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +120,7 @@ func TestOnlyHashStored(t *testing.T) {
 func TestLastUsedThrottled(t *testing.T) {
 	ctx := t.Context()
 	k, db, clk := newKeys(t)
-	key, secret, _ := k.Create(ctx, "k")
+	key, secret, _ := k.Create(ctx, "k", "", false)
 
 	lastUsed := func() sql.NullInt64 {
 		var v sql.NullInt64
@@ -151,7 +152,7 @@ func TestLastUsedThrottled(t *testing.T) {
 func TestCacheExpiresAgainstDatabase(t *testing.T) {
 	ctx := t.Context()
 	k, db, clk := newKeys(t)
-	key, secret, _ := k.Create(ctx, "k")
+	key, secret, _ := k.Create(ctx, "k", "", false)
 	k.Authenticate(ctx, secret)
 	// Revoked behind the service's back, as another process would.
 	if _, err := db.ExecContext(ctx, `UPDATE api_keys SET revoked_at = 1 WHERE id = ?`, key.ID); err != nil {
@@ -168,7 +169,7 @@ func TestCacheExpiresAgainstDatabase(t *testing.T) {
 
 func TestKeyJSON(t *testing.T) {
 	k, _, _ := newKeys(t)
-	key, _, _ := k.Create(t.Context(), "k")
+	key, _, _ := k.Create(t.Context(), "k", "", false)
 	b, _ := json.Marshal(key)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
@@ -180,4 +181,4 @@ func TestKeyJSON(t *testing.T) {
 	}
 }
 
-func ok(_ string, authenticated bool) bool { return authenticated }
+func ok(_ KeyOwner, authenticated bool) bool { return authenticated }
