@@ -178,7 +178,7 @@ func TestAdoptsServiceAfterCrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ms, err := oakestra.BuildMicroservice(h.m.serviceSpec(r, mod))
+	ms, err := oakestra.BuildMicroservice(h.m.serviceSpec(r, mod, Node{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +546,7 @@ func TestDeleteRemovesServiceCreatedWithoutStoredID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ms, err := oakestra.BuildMicroservice(h.m.serviceSpec(r, mod))
+	ms, err := oakestra.BuildMicroservice(h.m.serviceSpec(r, mod, Node{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,5 +563,33 @@ func TestDeleteRemovesServiceCreatedWithoutStoredID(t *testing.T) {
 	}
 	if _, err := h.m.GetDeployment(t.Context(), d.ID); err == nil {
 		t.Fatal("deployment row still exists")
+	}
+}
+
+// A GPU model on a unified-memory node (the fake's default: one GPU, no
+// VRAM, 128 GiB) gets a vLLM memory share matching its memory_mb; on a node
+// with dedicated VRAM vLLM keeps its own default.
+func TestGPUMemoryCapFollowsNode(t *testing.T) {
+	h := newHarness(t, nil)
+	h.addNode("c1", oakestratest.NodeSpec{Name: "dgpu", VRAMMB: 81920})
+	mod, err := h.m.CreateModel(t.Context(), ModelInput{Name: "qwen", Reference: "registry.example/qwen:1", MemoryMB: 16384, VGPUs: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unified := h.deploy(mod, "c1", "n1")
+	dedicated := h.deploy(mod, "c1", "dgpu")
+	h.tick()
+
+	cmds := map[string][]string{}
+	for _, s := range h.fake.Services() {
+		cmds[s.SLA.MicroserviceName] = s.SLA.Cmd
+	}
+	got := cmds[h.row(unified.ID).serviceName]
+	if !slices.Contains(got, "--gpu-memory-utilization=0.13") {
+		t.Errorf("unified-memory node: cmd = %q, want --gpu-memory-utilization=0.13", got)
+	}
+	got = cmds[h.row(dedicated.ID).serviceName]
+	if got == nil || hasFlag(got, gpuMemoryFlag) {
+		t.Errorf("dedicated-VRAM node: cmd = %q, want vLLM's default share", got)
 	}
 }

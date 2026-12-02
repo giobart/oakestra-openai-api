@@ -109,3 +109,71 @@ export interface Settings {
 export interface ErrorBody {
   error?: { code?: string; message?: string };
 }
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+/** The subset of an OpenAI chat completion request the playground sends. */
+export interface ChatRequest {
+  model: string;
+  messages: ChatMessage[];
+  stream: boolean;
+  temperature?: number;
+  max_tokens?: number;
+  stream_options?: { include_usage: boolean };
+}
+
+export interface ChatUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
+export type UsageRange = '24h' | '7d' | '30d';
+export type UsageGroupBy = 'source' | 'api_key' | 'model' | 'node';
+
+export interface UsageTotals {
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  errors: number;
+  avg_ttft_ms: number;
+}
+
+export interface UsageGroup extends UsageTotals {
+  /** API key id, model name, "cluster/node" or source; empty for "no key" or "no engine". */
+  key: string;
+  label: string;
+  /** The folded remainder beyond the largest groups. */
+  other?: boolean;
+}
+
+export interface UsageSeries {
+  key: string;
+  label: string;
+  other?: boolean;
+  /** Prompt plus completion tokens, one entry per bucket. */
+  tokens: number[];
+  requests: number[];
+}
+
+/** GET /v1/usage. Groups and series list the same groups in the same order, largest first. */
+export interface UsageReport {
+  range: UsageRange;
+  group_by: UsageGroupBy;
+  bucket_sec: number;
+  /** Bucket starts in unix ms, oldest first. */
+  buckets: number[];
+  series: UsageSeries[];
+  groups: UsageGroup[];
+  total: UsageTotals;
+}
+
+export interface UsageFilter {
+  range: UsageRange;
+  groupBy: UsageGroupBy;
+  /** Empty for every key. */
+  apiKeyId: string;
+}

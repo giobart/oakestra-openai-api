@@ -1,9 +1,16 @@
 import { addonQueryKey, useAddonApi, useNotify, type AddonApi } from '@oakestra/dashboard-sdk';
-import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { ADDON_ID } from 'virtual:oakestra-addon';
 
 import type {
+  ChatRequest,
   CreatedKey,
   Deployment,
   ErrorBody,
@@ -14,6 +21,8 @@ import type {
   NodesResponse,
   Overview,
   Settings,
+  UsageFilter,
+  UsageReport,
 } from './types';
 
 /** A failed backend call. `message` is the backend's own text and safe to show as it is. */
@@ -29,6 +38,20 @@ export class BackendError extends Error {
   }
 }
 
+async function errorFrom(response: Response): Promise<BackendError> {
+  let body: ErrorBody = {};
+  try {
+    body = (await response.json()) as ErrorBody;
+  } catch {
+    // nginx answers 502 and 504 with HTML while the backend is down; the status says enough.
+  }
+  return new BackendError(
+    response.status,
+    body.error?.code ?? 'unknown',
+    body.error?.message || `The backend answered with HTTP ${response.status}.`,
+  );
+}
+
 async function request<T>(api: AddonApi, path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -39,21 +62,31 @@ async function request<T>(api: AddonApi, path: string, init: RequestInit = {}): 
     if (init.signal?.aborted) throw error;
     throw new BackendError(0, 'network', 'The OpenAI API backend is not reachable.');
   }
-  if (!response.ok) {
-    let body: ErrorBody = {};
-    try {
-      body = (await response.json()) as ErrorBody;
-    } catch {
-      // nginx answers 502 and 504 with HTML while the backend is down; the status says enough.
-    }
-    throw new BackendError(
-      response.status,
-      body.error?.code ?? 'unknown',
-      body.error?.message || `The backend answered with HTTP ${response.status}.`,
-    );
-  }
+  if (!response.ok) throw await errorFrom(response);
   const text = await response.text();
   return (text ? JSON.parse(text) : undefined) as T;
+}
+
+/**
+ * Sends a playground chat completion and returns the raw response so the caller can read a
+ * streamed answer as it arrives. Gateway errors have `error.message` like the admin envelope, so
+ * errorFrom handles both.
+ */
+async function chat(api: AddonApi, body: ChatRequest, signal?: AbortSignal): Promise<Response> {
+  let response: Response;
+  try {
+    response = await api.fetch('/v1/playground/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new BackendError(0, 'network', 'The OpenAI API backend is not reachable.');
+  }
+  if (!response.ok) throw await errorFrom(response);
+  return response;
 }
 
 const jsonBody = (method: string, body: unknown): RequestInit => ({
@@ -93,6 +126,12 @@ export function createClient(api: AddonApi) {
     settings: (signal?: AbortSignal) => request<Settings>(api, '/v1/settings', { signal }),
     saveSettings: (scheduler: Settings['scheduler']) =>
       request<Settings>(api, '/v1/settings', jsonBody('PUT', { scheduler })),
+    chat: (body: ChatRequest, signal?: AbortSignal) => chat(api, body, signal),
+    usage: (filter: UsageFilter, signal?: AbortSignal) => {
+      const params = new URLSearchParams({ range: filter.range, group_by: filter.groupBy });
+      if (filter.apiKeyId) params.set('api_key_id', filter.apiKeyId);
+      return request<UsageReport>(api, `/v1/usage?${params}`, { signal });
+    },
   };
 }
 
@@ -170,6 +209,18 @@ export const useSettings = () => {
   return useQuery(
     queryOptions({ queryKey: key('settings'), queryFn: ({ signal }) => client.settings(signal) }),
   );
+};
+
+export const useUsage = (filter: UsageFilter) => {
+  const client = useClient();
+  return useQuery({
+    queryKey: key('usage', filter.range, filter.groupBy, filter.apiKeyId),
+    queryFn: ({ signal }) => client.usage(filter, signal),
+    // Switching range or grouping keeps the old chart up until the new one arrives, instead of
+    // collapsing the page into a skeleton and back.
+    placeholderData: keepPreviousData,
+    refetchInterval: 60_000,
+  });
 };
 
 // A failed mutation is toasted by the shell's MutationCache with meta.errorMessage as the title.

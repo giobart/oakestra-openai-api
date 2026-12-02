@@ -141,7 +141,7 @@ func BuildMicroservice(spec ServiceSpec) (Microservice, error) {
 		MicroserviceName:      spec.Name,
 		MicroserviceNamespace: spec.Namespace,
 		Virtualization:        VirtualizationContainer,
-		Code:                  spec.Image,
+		Code:                  QualifyImage(spec.Image),
 		Memory:                spec.MemoryMB,
 		VGPUs:                 spec.VGPUs,
 		Cmd:                   slices.Clone(spec.Command),
@@ -159,6 +159,31 @@ func BuildMicroservice(spec ServiceSpec) (Microservice, error) {
 }
 
 func validPort(p int) bool { return p > 0 && p <= 65535 }
+
+// QualifyImage applies Docker's reference normalization: a reference whose
+// first path component is not a registry host gets "docker.io/", and a
+// single-component Docker Hub name gets "library/". The node engine hands
+// SLA "code" to containerd unchanged, and containerd does not normalize, so
+// "vllm/vllm-openai" would be read as repository "vllm-openai" on a registry
+// named "vllm" and fail with a DNS error. Already qualified references are
+// returned as they are.
+func QualifyImage(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ref
+	}
+	first, rest, hasSlash := strings.Cut(ref, "/")
+	if hasSlash && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		if first == "docker.io" && !strings.Contains(rest, "/") {
+			return "docker.io/library/" + rest
+		}
+		return ref
+	}
+	if !hasSlash {
+		return "docker.io/library/" + ref
+	}
+	return "docker.io/" + ref
+}
 
 // EnvList renders env as sorted KEY=VALUE entries, the SLA "environment"
 // format. It returns nil for an empty map so the field is omitted.

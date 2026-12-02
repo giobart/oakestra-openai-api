@@ -67,6 +67,7 @@ func run() error {
 		return err
 	}
 	keys := auth.NewKeys(db)
+	usage := gateway.NewUsageStore(db, logger)
 
 	gw := gateway.New(gateway.Options{
 		Auth:         keys,
@@ -75,6 +76,7 @@ func run() error {
 		DebugHeaders: cfg.DebugHeaders,
 		Logger:       logger,
 		KnownModel:   knownModel(ctx, db),
+		Usage:        usage,
 	})
 	deps := scheduler.Deps{Complete: gw.Complete, Logger: logger}
 	strategy, setting := api.LoadScheduler(ctx, db, cfg.Scheduler, deps, logger)
@@ -89,13 +91,27 @@ func run() error {
 		in = auth.NewIntrospector(cfg.AuthURL, nil)
 	}
 	admin := api.New(api.Options{
-		DB: db, Deploy: mgr, Keys: keys, Gateway: gw,
+		DB: db, Deploy: mgr, Keys: keys, Gateway: gw, Chat: gw.ServeChat, Usage: usage,
 		SchedulerDeps: deps, Scheduler: setting,
 		AuthMode: cfg.AdminAuth, Introspector: in,
 		PublicURL: cfg.PublicURL, Version: version, Logger: logger,
 	})
 
 	go checkOakestra(ctx, mgr, logger)
+
+	// The usage writer has its own context: it stops only once both
+	// listeners are down, so the requests they finished while draining are
+	// still written before the database closes.
+	usageCtx, stopUsage := context.WithCancel(context.WithoutCancel(ctx))
+	usageDone := make(chan struct{})
+	go func() {
+		usage.Run(usageCtx)
+		close(usageDone)
+	}()
+	defer func() {
+		stopUsage()
+		<-usageDone
+	}()
 
 	// The loop and both listeners share one context: whichever stops first
 	// (a signal, a listener that cannot bind) stops the others, and each

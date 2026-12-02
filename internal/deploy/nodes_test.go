@@ -64,3 +64,30 @@ func TestNodes(t *testing.T) {
 		t.Error("CheckOakestra passed while Oakestra is down")
 	}
 }
+
+func TestTotalMemoryMB(t *testing.T) {
+	for _, tt := range []struct {
+		available int
+		usedPct   float64
+		want      int
+	}{
+		{97188, 21.053173079250083, 123106}, // a GB10 as its node engine reported it
+		{126976, 3.1, 131038},
+		{1000, 0, 1000},
+		{1000, 100, 1000},
+	} {
+		got := totalMemoryMB(oakestra.NodeResource{MemoryMB: tt.available, MemoryPercent: tt.usedPct})
+		if got != tt.want {
+			t.Errorf("totalMemoryMB(%d MB, %.1f%%) = %d, want %d", tt.available, tt.usedPct, got, tt.want)
+		}
+	}
+}
+
+func TestUnifiedMemory(t *testing.T) {
+	if !(Node{VGPUs: 1}).UnifiedMemory() {
+		t.Error("GPU without VRAM is unified memory")
+	}
+	if (Node{VGPUs: 1, VRAMMB: 24576}).UnifiedMemory() || (Node{}).UnifiedMemory() {
+		t.Error("a dedicated GPU or no GPU is not unified memory")
+	}
+}

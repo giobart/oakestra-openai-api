@@ -43,3 +43,17 @@ export const splitLines = (text: string): string[] =>
 export function formatRelative(ms: number | null): string {
   return ms === null ? 'never' : formatRelativeTime(ms);
 }
+
+const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+
+/** Counts as people read them: 950, 12.3K, 4.1M. */
+export function formatCount(n: number): string {
+  return n < 1000 ? String(Math.round(n)) : compact.format(n);
+}
+
+/** A latency: "-" when nothing was measured, ms below a second, seconds above. */
+export function formatMs(ms: number): string {
+  if (ms <= 0) return '-';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+}

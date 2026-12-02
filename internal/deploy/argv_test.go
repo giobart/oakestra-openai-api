@@ -48,3 +48,47 @@ func TestEngineArgv(t *testing.T) {
 		})
 	}
 }
+
+func TestCapUnifiedMemory(t *testing.T) {
+	unified := Node{VGPUs: 1, VRAMMB: 0, MemoryTotalMB: 128000}
+	dedicated := Node{VGPUs: 1, VRAMMB: 81920, MemoryTotalMB: 128000}
+	gpuModel := Model{MemoryMB: 16000, VGPUs: 1}
+	vllm := []string{"vllm", "serve", "/model", "--port", "8000"}
+	capped := func(share string) []string { return append(slices.Clone(vllm), "--gpu-memory-utilization="+share) }
+
+	tests := []struct {
+		name  string
+		argv  []string
+		model Model
+		node  Node
+		want  []string
+	}{
+		{"unified node gets memory_mb over total", vllm, gpuModel, unified, capped("0.13")},
+		{"rounds up to whole percent", vllm, Model{MemoryMB: 12801, VGPUs: 1}, unified, capped("0.11")},
+		{"never above vLLM's default", vllm, Model{MemoryMB: 500000, VGPUs: 1}, unified, capped("0.90")},
+		{"never zero", vllm, Model{MemoryMB: 1, VGPUs: 1}, unified, capped("0.01")},
+		{"template running vllm serve", []string{"/usr/local/bin/vllm", "serve", "/model/sub"}, gpuModel, unified,
+			[]string{"/usr/local/bin/vllm", "serve", "/model/sub", "--gpu-memory-utilization=0.13"}},
+		{"dedicated VRAM keeps vLLM's default", vllm, gpuModel, dedicated, vllm},
+		{"CPU-only model", vllm, Model{MemoryMB: 16000}, unified, vllm},
+		{"user set it with =", append(slices.Clone(vllm), "--gpu-memory-utilization=0.5"), gpuModel, unified,
+			append(slices.Clone(vllm), "--gpu-memory-utilization=0.5")},
+		{"user set it as two args", append(slices.Clone(vllm), "--gpu-memory-utilization", "0.5"), gpuModel, unified,
+			append(slices.Clone(vllm), "--gpu-memory-utilization", "0.5")},
+		{"other engine", []string{"llama-server", "-m", "/model/m.gguf"}, gpuModel, unified,
+			[]string{"llama-server", "-m", "/model/m.gguf"}},
+		{"unknown node", vllm, gpuModel, Node{}, vllm},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := slices.Clone(tt.argv)
+			got := CapUnifiedMemory(tt.argv, tt.model, tt.node)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("CapUnifiedMemory = %q\nwant               %q", got, tt.want)
+			}
+			if !slices.Equal(tt.argv, in) {
+				t.Errorf("CapUnifiedMemory modified its input: %q", tt.argv)
+			}
+		})
+	}
+}

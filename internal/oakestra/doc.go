@@ -35,6 +35,9 @@
 //     "docker".
 //   - SLA "cmd" replaces the image's ENTRYPOINT and CMD; "args" is ignored
 //     by the node engine.
+//   - SLA "code" reaches containerd unchanged, and containerd does not
+//     normalize references the way Docker does: "vllm/vllm-openai" is read
+//     as registry host "vllm". BuildMicroservice qualifies it (QualifyImage).
 //   - A volume's "config" map reaches the CSI driver as VolumeContext, and
 //     the scheduler only places a service on a node that advertises every
 //     csi_driver its volumes name.

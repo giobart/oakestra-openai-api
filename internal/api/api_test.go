@@ -14,6 +14,8 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/auth"
 	"github.com/robertjndw/oakestra-openai-api/internal/config"
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
+	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra/oakestratest"
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
@@ -41,6 +43,7 @@ type env struct {
 	t       *testing.T
 	db      *store.DB
 	gw      *recordingGateway
+	usage   *gateway.UsageStore
 	handler http.Handler
 	token   string
 }
@@ -100,10 +103,13 @@ func newEnv(t *testing.T, user *auth.User) *env {
 		t.Fatal(err)
 	}
 
-	e := &env{t: t, db: db, gw: &recordingGateway{}}
+	e := &env{t: t, db: db, gw: &recordingGateway{}, usage: gateway.NewUsageStore(db, nil)}
 	opts := Options{
-		DB: db, Deploy: m, Keys: auth.NewKeys(db), Gateway: e.gw,
+		DB: db, Deploy: m, Keys: auth.NewKeys(db), Gateway: e.gw, Usage: e.usage,
 		Scheduler: SchedulerSetting{Strategy: scheduler.LeastInflight, Config: json.RawMessage("null")},
+		Chat: func(w http.ResponseWriter, r *http.Request) {
+			httpx.WriteJSON(w, http.StatusOK, map[string]string{"answered_by": "chat"})
+		},
 		AuthMode:  config.AdminAuthNone,
 		PublicURL: "http://gw.example", Version: "test",
 		Logger: slog.New(slog.DiscardHandler),
@@ -369,6 +375,7 @@ func TestAdminGate(t *testing.T) {
 		{http.MethodPost, "/keys", `{"name":"k"}`},
 		{http.MethodDelete, "/keys/k_1", ""},
 		{http.MethodPut, "/settings", `{"scheduler":{"strategy":"least-inflight","config":null}}`},
+		{http.MethodPost, "/playground/chat/completions", `{"model":"auto","messages":[]}`},
 	} {
 		if body := e.want(e.do(c.method, c.path, c.body), http.StatusForbidden); errCode(body) != "forbidden" {
 			t.Errorf("%s %s = %v", c.method, c.path, body)
@@ -386,6 +393,13 @@ func TestAdminGate(t *testing.T) {
 func TestUnknownRouteIsJSON404(t *testing.T) {
 	e := newEnv(t, nil)
 	if body := e.want(e.do(http.MethodGet, "/nope", ""), http.StatusNotFound); errCode(body) != "not_found" {
+		t.Fatalf("body = %v", body)
+	}
+}
+
+func TestPlaygroundReachesChat(t *testing.T) {
+	e := newEnv(t, nil)
+	if body := e.want(e.do(http.MethodPost, "/playground/chat/completions", `{}`), http.StatusOK); body["answered_by"] != "chat" {
 		t.Fatalf("body = %v", body)
 	}
 }

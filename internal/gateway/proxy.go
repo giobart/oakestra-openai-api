@@ -35,21 +35,49 @@ func (g *Gateway) Handler() http.Handler {
 	return g.requireKey(mux)
 }
 
+// ServeChat handles a chat completion like POST /v1/chat/completions, minus
+// the API key check. The admin playground uses it after authenticating the
+// dashboard user itself.
+func (g *Gateway) ServeChat(w http.ResponseWriter, r *http.Request) {
+	r = r.Clone(context.WithValue(r.Context(), callerKey{}, caller{source: SourcePlayground}))
+	r.URL.Path, r.URL.RawPath, r.URL.RawQuery = "/v1/chat/completions", "", ""
+	// Start from empty headers so the dashboard token and cookies never reach
+	// an engine.
+	r.Header = http.Header{}
+	g.serveProxy(w, r, "chat.completions")
+}
+
+type callerKey struct{}
+
+// caller is who sent a request, for the usage record.
+type caller struct {
+	source string
+	keyID  string
+}
+
 func (g *Gateway) requireKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scheme, secret, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		secret = strings.TrimSpace(secret)
-		if !ok || !strings.EqualFold(scheme, "Bearer") || secret == "" || !g.opts.Auth.Authenticate(r.Context(), secret) {
+		var keyID string
+		if ok && strings.EqualFold(scheme, "Bearer") && secret != "" {
+			keyID, ok = g.opts.Auth.Authenticate(r.Context(), secret)
+		} else {
+			ok = false
+		}
+		if !ok {
 			writeError(w, http.StatusUnauthorized, typeAuthentication, codeInvalidAPIKey, "",
 				"Incorrect API key provided. Send a valid key as 'Authorization: Bearer <key>'.")
 			return
 		}
-		next.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), callerKey{}, caller{source: SourceAPIKey, keyID: keyID})
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
 func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string) {
 	ctx := r.Context()
+	start := time.Now()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.opts.MaxBodyBytes))
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -71,6 +99,20 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 		return
 	}
 
+	// Requests rejected before this point never reach a model and are not
+	// recorded; neither are unknown models, which would fill the Usage page
+	// with typos.
+	cl, _ := ctx.Value(callerKey{}).(caller)
+	if cl.source == "" {
+		cl.source = SourceAPIKey
+	}
+	u := Usage{Time: start, Source: cl.source, APIKeyID: cl.keyID, Endpoint: api, Model: model}
+	record := func(status int) {
+		u.Status = status
+		u.Duration = time.Since(start)
+		g.opts.Usage.RecordUsage(u)
+	}
+
 	st := g.state.Load()
 	auto := model == AutoModel
 	eps := st.byModel[model]
@@ -79,6 +121,7 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 	}
 	if len(eps) == 0 {
 		if auto || (g.opts.KnownModel != nil && g.opts.KnownModel(model)) {
+			record(http.StatusServiceUnavailable)
 			writeError(w, http.StatusServiceUnavailable, typeServer, codeNoDeployment, "",
 				fmt.Sprintf("no deployment is ready for model %q", model))
 			return
@@ -88,12 +131,17 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 		return
 	}
 
-	ranked := demoteFailed(g.rank(ctx, buildRequest(api, fields, r.Header), eps, auto))
+	sreq := buildRequest(api, fields, r.Header)
+	// Streams only report usage when asked to. The gateway asks on the
+	// client's behalf and keeps the extra chunk from a client that did not.
+	wantUsage := sreq.Stream && (api == "chat.completions" || api == "completions")
+	ranked := demoteFailed(g.rank(ctx, sreq, eps, auto))
 	attempts := min(g.opts.MaxAttempts, len(ranked))
 	for _, e := range ranked[:attempts] {
-		resp, done, err := g.send(ctx, e, r.Method, r.URL.Path, r.URL.RawQuery, r.Header, fields)
+		resp, done, injected, err := g.send(ctx, e, r.Method, r.URL.Path, r.URL.RawQuery, r.Header, fields, wantUsage)
 		if err != nil {
 			if ctx.Err() != nil {
+				record(statusClientClosed)
 				httpx.WriteError(w, r, ctx.Err())
 				return
 			}
@@ -101,33 +149,68 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 			g.failed(e)
 			continue
 		}
-		// A deferred release because relay panics to abort a broken stream.
+		var res relayResult
 		func() {
 			defer done()
-			g.relay(w, resp, e)
+			res = g.relay(w, resp, e, injected)
 		}()
+		u.ServedModel, u.DeploymentID, u.Cluster, u.Node = e.ModelName, e.DeploymentID, e.Cluster, e.Node
+		u.PromptTokens, u.CompletionTokens = res.usage.Prompt, res.usage.Completion
+		if !res.first.IsZero() {
+			u.TTFT = res.first.Sub(start)
+		}
+		status := resp.StatusCode
+		switch {
+		case res.clientGone:
+			status = statusClientClosed
+		case res.aborted:
+			status = http.StatusBadGateway
+		}
+		record(status)
+		if res.aborted {
+			// Headers are out already. Aborting the connection is the only
+			// way to tell the client the stream is incomplete rather than
+			// finished.
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
+	record(http.StatusBadGateway)
 	writeError(w, http.StatusBadGateway, typeServer, codeUpstreamUnreach, "",
 		fmt.Sprintf("no engine for model %q could be reached", model))
 }
 
 // send forwards one request to e. The returned done func must be called when
 // the response body has been consumed; until then the request counts as in
-// flight. An error means no response was received.
+// flight. injected reports that the gateway turned on stream usage, which
+// the client did not ask for. An error means no response was received.
 func (g *Gateway) send(ctx context.Context, e *ep, method, path, rawQuery string, in http.Header,
-	fields map[string]json.RawMessage,
-) (*http.Response, func(), error) {
+	fields map[string]json.RawMessage, wantUsage bool,
+) (resp *http.Response, done func(), injected bool, err error) {
 	// fields is shared by every attempt, so the rewrite works on a copy.
 	out := maps.Clone(fields)
 	name, err := json.Marshal(e.ModelName)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	out["model"] = name
+	if wantUsage {
+		var so map[string]json.RawMessage
+		_ = json.Unmarshal(fields["stream_options"], &so)
+		if _, set := so["include_usage"]; !set {
+			if so == nil {
+				so = map[string]json.RawMessage{}
+			}
+			so["include_usage"] = json.RawMessage("true")
+			if out["stream_options"], err = json.Marshal(so); err != nil {
+				return nil, nil, false, err
+			}
+			injected = true
+		}
+	}
 	body, err := json.Marshal(out)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
 	target := e.BaseURL + path
@@ -136,7 +219,7 @@ func (g *Gateway) send(ctx context.Context, e *ep, method, path, rawQuery string
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	copyRequestHeaders(req.Header, in)
 	req.Header.Set("Content-Type", "application/json")
@@ -148,20 +231,41 @@ func (g *Gateway) send(ctx context.Context, e *ep, method, path, rawQuery string
 	}
 
 	e.inflight.Add(1)
-	start := time.Now()
-	resp, err := g.transport.RoundTrip(req)
+	sent := time.Now()
+	resp, err = g.transport.RoundTrip(req)
 	if err != nil {
 		e.inflight.Add(-1)
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	e.observeTTFT(time.Since(start))
+	e.observeTTFT(time.Since(sent))
 	e.failedAt.Store(0)
-	return resp, func() { e.inflight.Add(-1) }, nil
+	return resp, func() { e.inflight.Add(-1) }, injected, nil
 }
 
-// relay passes the engine's answer to the client unchanged, apart from
-// hop-by-hop headers and the SSE tuning headers.
-func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response, e *ep) {
+// relayResult is what relay learned while copying a response.
+type relayResult struct {
+	// first is when the first body bytes arrived.
+	first time.Time
+	usage tokenUsage
+	// clientGone means a write to the client failed.
+	clientGone bool
+	// aborted means the engine's body broke off after the headers were sent.
+	aborted bool
+}
+
+// maxPlainTail is how much of a non-streamed body is kept to find "usage"
+// in, which engines put at the end.
+const maxPlainTail = 256 << 10
+
+// maxPendingEvent bounds how much of an SSE stream is held while waiting for
+// an event to end. A stream that never delimits events is not SSE the
+// gateway understands, so it is passed on rather than held.
+const maxPendingEvent = 1 << 20
+
+// relay passes the engine's answer to the client, apart from hop-by-hop
+// headers, the SSE tuning headers, and a usage-only chunk the gateway asked
+// for (injected) on the client's behalf. It reads token usage on the way.
+func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response, e *ep, injected bool) relayResult {
 	defer func() { _ = resp.Body.Close() }()
 	h := w.Header()
 	for k, vs := range resp.Header {
@@ -182,28 +286,75 @@ func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response, e *ep) {
 	}
 	w.WriteHeader(resp.StatusCode)
 
+	var res relayResult
 	rc := http.NewResponseController(w)
+	write := func(b []byte) bool {
+		if _, err := w.Write(b); err != nil {
+			res.clientGone = true // closing the body cancels the engine call
+			return false
+		}
+		return true
+	}
 	buf := make([]byte, 32<<10)
+	var pending []byte
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return // client gone; closing the body cancels the engine call
+			if res.first.IsZero() {
+				res.first = time.Now()
 			}
-			if sse {
+			if !sse {
+				if !write(buf[:n]) {
+					return res
+				}
+				pending = append(pending, buf[:n]...)
+				if len(pending) > 2*maxPlainTail {
+					pending = append(pending[:0:0], pending[len(pending)-maxPlainTail:]...)
+				}
+			} else {
+				pending = append(pending, buf[:n]...)
+				consumed := 0
+				for {
+					end := eventEnd(pending[consumed:])
+					if end < 0 {
+						break
+					}
+					ev := pending[consumed : consumed+end]
+					consumed += end
+					got, ok, usageOnly := scanEvent(ev)
+					if ok {
+						res.usage = got
+					}
+					if injected && usageOnly {
+						continue
+					}
+					if !write(ev) {
+						return res
+					}
+				}
+				pending = pending[:copy(pending, pending[consumed:])]
+				if len(pending) > maxPendingEvent {
+					if !write(pending) {
+						return res
+					}
+					pending = pending[:0]
+				}
 				_ = rc.Flush()
 			}
 		}
 		if err == nil {
 			continue
 		}
-		if !errors.Is(err, io.EOF) {
-			// Headers are out already. Aborting the connection is the only
-			// way to tell the client the stream is incomplete rather than
-			// finished.
-			panic(http.ErrAbortHandler)
+		if sse && len(pending) > 0 && write(pending) {
+			_ = rc.Flush()
 		}
-		return
+		if !sse {
+			if got, ok := extractUsage(pending); ok {
+				res.usage = got
+			}
+		}
+		res.aborted = !errors.Is(err, io.EOF)
+		return res
 	}
 }
 

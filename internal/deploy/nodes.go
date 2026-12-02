@@ -26,10 +26,15 @@ type Node struct {
 	Active       bool   `json:"active"`
 	VCPUs        int    `json:"vcpus"`
 	// MemoryMB is available, not total, memory.
-	MemoryMB   int      `json:"memory_mb"`
-	VGPUs      int      `json:"vgpus"`
-	VRAMMB     int      `json:"vram_mb"`
-	CSIDrivers []string `json:"csi_drivers"`
+	MemoryMB int `json:"memory_mb"`
+	// MemoryTotalMB estimates total memory from available memory and the
+	// used percentage; the node engine reports no total. It reads slightly
+	// low, because "used" excludes buffers and cache that "available" also
+	// leaves out, which errs toward a larger vLLM share (see CapUnifiedMemory).
+	MemoryTotalMB int      `json:"memory_total_mb"`
+	VGPUs         int      `json:"vgpus"`
+	VRAMMB        int      `json:"vram_mb"`
+	CSIDrivers    []string `json:"csi_drivers"`
 	// ModelpackCSI is whether the node advertises the configured model CSI
 	// driver, without which a deployment there can never be scheduled.
 	ModelpackCSI bool `json:"modelpack_csi"`
@@ -116,18 +121,31 @@ func (m *Manager) nodeView(cluster string, n oakestra.NodeResource) Node {
 		drivers = append(drivers, d.Name)
 	}
 	return Node{
-		Cluster:      cluster,
-		Name:         name,
-		IP:           n.IP,
-		Architecture: n.Architecture,
-		Active:       n.Active,
-		VCPUs:        n.VCPUs,
-		MemoryMB:     n.MemoryMB,
-		VGPUs:        n.VGPUs,
-		VRAMMB:       int(math.Round(n.VRAMMB)),
-		CSIDrivers:   drivers,
-		ModelpackCSI: slices.Contains(drivers, m.cfg.ModelCSIDriver),
+		Cluster:       cluster,
+		Name:          name,
+		IP:            n.IP,
+		Architecture:  n.Architecture,
+		Active:        n.Active,
+		VCPUs:         n.VCPUs,
+		MemoryMB:      n.MemoryMB,
+		MemoryTotalMB: totalMemoryMB(n),
+		VGPUs:         n.VGPUs,
+		VRAMMB:        int(math.Round(n.VRAMMB)),
+		CSIDrivers:    drivers,
+		ModelpackCSI:  slices.Contains(drivers, m.cfg.ModelCSIDriver),
 	}
+}
+
+// UnifiedMemory reports whether the node's GPUs share memory with the host:
+// it has GPUs but reports no VRAM, which is what nvidia-smi's N/A memory
+// fields on a GB10 turn into.
+func (n Node) UnifiedMemory() bool { return n.VGPUs > 0 && n.VRAMMB == 0 }
+
+func totalMemoryMB(n oakestra.NodeResource) int {
+	if n.MemoryPercent <= 0 || n.MemoryPercent >= 100 {
+		return n.MemoryMB
+	}
+	return int(math.Round(float64(n.MemoryMB) / (1 - n.MemoryPercent/100)))
 }
 
 func (nl NodeList) find(cluster, node string) (Node, bool) {

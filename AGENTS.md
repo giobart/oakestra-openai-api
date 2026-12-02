@@ -43,7 +43,7 @@ internal/httpx        JSON helpers, error envelope, middleware, Serve
 internal/oakestra     Oakestra client, SLA builder, oakestratest fake
 internal/deploy       owns tables models and deployments; lifecycle loop, port allocation
 internal/scheduler    Strategy, registry, least-inflight; stdlib only
-internal/gateway      /v1 proxy; endpoint table fed by SetEndpoints
+internal/gateway      owns table usage; /v1 proxy; endpoint table fed by SetEndpoints
 internal/auth         owns table api_keys; dashboard token introspection
 internal/api          admin REST handlers (/admin/v1)
 frontend/addon        UI addon
@@ -78,7 +78,8 @@ Recorded in `internal/oakestra/doc.go`; read it before touching the client. In s
 refresh shapes, `POST /api/application/` returns all applications and 409 means it exists, service
 creation answers 200 even when a service failed (`failed_services`), nodes come from each cluster's
 resource abstractor and not the system manager, deleting a missing service answers 500, direct
-constraints match cluster and node names, SLA `cmd` replaces ENTRYPOINT and CMD, a volume's
+constraints match cluster and node names, SLA `cmd` replaces ENTRYPOINT and CMD, SLA `code` goes
+to containerd unnormalized so images must carry their registry (`QualifyImage`), a volume's
 `config` reaches the CSI driver as VolumeContext, and the scheduler only places a service on a node
 that advertises every CSI driver its volumes name.
 

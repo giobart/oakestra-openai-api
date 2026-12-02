@@ -60,7 +60,7 @@ type Config struct {
 	EnginePortRange PortRange `env:"OOA_ENGINE_PORT_RANGE" envDefault:"18000-18999"`
 	// DefaultEngineImage is prefilled for new models. The tag is pinned
 	// because the default engine argv is written against that vLLM's flags.
-	DefaultEngineImage string `env:"OOA_DEFAULT_ENGINE_IMAGE" envDefault:"vllm/vllm-openai:v0.29.0"`
+	DefaultEngineImage string `env:"OOA_DEFAULT_ENGINE_IMAGE" envDefault:"docker.io/vllm/vllm-openai:v0.29.0"`
 
 	// ModelCSIDriver and ModelCSIRefKey are the CSI driver name and the
 	// volume attribute that carries the OCI model reference. They must match

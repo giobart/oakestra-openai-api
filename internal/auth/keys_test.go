@@ -57,17 +57,20 @@ func TestKeyLifecycle(t *testing.T) {
 		t.Fatalf("Count = %d", n)
 	}
 
-	if !k.Authenticate(ctx, secretA) || k.Authenticate(ctx, secretA+"x") || k.Authenticate(ctx, "") || k.Authenticate(ctx, "sk-ooa-") {
+	if id, ok := k.Authenticate(ctx, secretA); !ok || id != a.ID {
+		t.Fatalf("Authenticate(secretA) = %q, %v", id, ok)
+	}
+	if ok(k.Authenticate(ctx, secretA+"x")) || ok(k.Authenticate(ctx, "")) || ok(k.Authenticate(ctx, "sk-ooa-")) {
 		t.Fatal("authenticate results wrong")
 	}
 
 	if err := k.Revoke(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if k.Authenticate(ctx, secretA) {
+	if ok(k.Authenticate(ctx, secretA)) {
 		t.Fatal("revoked key still authenticates (cache not dropped)")
 	}
-	if !k.Authenticate(ctx, secretB) {
+	if !ok(k.Authenticate(ctx, secretB)) {
 		t.Fatal("other key affected")
 	}
 	if keys, _ := k.List(ctx); len(keys) != 1 || keys[0].ID != b.ID {
@@ -154,11 +157,11 @@ func TestCacheExpiresAgainstDatabase(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE api_keys SET revoked_at = 1 WHERE id = ?`, key.ID); err != nil {
 		t.Fatal(err)
 	}
-	if !k.Authenticate(ctx, secret) {
+	if !ok(k.Authenticate(ctx, secret)) {
 		t.Fatal("cache should still serve within the ttl")
 	}
 	clk.t = clk.t.Add(31 * time.Second)
-	if k.Authenticate(ctx, secret) {
+	if ok(k.Authenticate(ctx, secret)) {
 		t.Fatal("expired cache entry must be rechecked")
 	}
 }
@@ -176,3 +179,5 @@ func TestKeyJSON(t *testing.T) {
 		t.Fatalf("created_at = %v", m["created_at"])
 	}
 }
+
+func ok(_ string, authenticated bool) bool { return authenticated }

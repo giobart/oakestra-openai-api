@@ -22,7 +22,12 @@ const clientKey = "sk-ooa-client"
 
 type keyAuth map[string]bool
 
-func (k keyAuth) Authenticate(_ context.Context, s string) bool { return k[s] }
+func (k keyAuth) Authenticate(_ context.Context, s string) (string, bool) {
+	if !k[s] {
+		return "", false
+	}
+	return "key_" + s, true
+}
 
 // engine is a fake upstream that records what it received.
 type engine struct {
@@ -639,4 +644,27 @@ func TestFailedEndpointIsTriedLast(t *testing.T) {
 	}
 	g.state.Load().byModel["llama"][1].inflight.Store(0)
 	waitInflightZero(t, g)
+}
+
+func TestServeChatSkipsKeyAndScrubsHeaders(t *testing.T) {
+	a := newEngine(t, nil)
+	g := newGateway(t, Options{})
+	g.SetEndpoints([]Endpoint{endpointFor("d1", "llama", a)})
+
+	r := httptest.NewRequest(http.MethodPost, "/admin/v1/playground/chat/completions?x=1", strings.NewReader(chatBody))
+	r.Header.Set("Authorization", "Bearer dashboard-token")
+	r.Header.Set("Cookie", "session=secret")
+	r.Header.Set("X-OOA-Tier", "gold")
+	rec := httptest.NewRecorder()
+	g.ServeChat(rec, r)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"hi"`) {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	_, hdr, uri := a.last()
+	if uri != "/v1/chat/completions" {
+		t.Fatalf("uri = %s", uri)
+	}
+	if hdr.Get("Authorization") != "Bearer engine-d1" || hdr.Get("Cookie") != "" || hdr.Get("X-Ooa-Tier") != "" {
+		t.Fatalf("engine headers %v", hdr)
+	}
 }

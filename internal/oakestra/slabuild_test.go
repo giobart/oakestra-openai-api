@@ -193,3 +193,36 @@ func TestEnvListSorted(t *testing.T) {
 		t.Error("empty env not nil")
 	}
 }
+
+func TestQualifyImage(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"vllm/vllm-openai:v0.29.0", "docker.io/vllm/vllm-openai:v0.29.0"},
+		{"ubuntu", "docker.io/library/ubuntu"},
+		{"ubuntu:24.04", "docker.io/library/ubuntu:24.04"},
+		{"docker.io/ubuntu:24.04", "docker.io/library/ubuntu:24.04"},
+		{"docker.io/vllm/vllm-openai:v0.29.0", "docker.io/vllm/vllm-openai:v0.29.0"},
+		{"nvcr.io/nvidia/vllm:26.11-py3", "nvcr.io/nvidia/vllm:26.11-py3"},
+		{"ghcr.io/org/engine@sha256:abc", "ghcr.io/org/engine@sha256:abc"},
+		{"localhost/engine:dev", "localhost/engine:dev"},
+		{"localhost:5000/engine:dev", "localhost:5000/engine:dev"},
+		{"registry:5000/engine", "registry:5000/engine"},
+		{"  vllm/vllm-openai  ", "docker.io/vllm/vllm-openai"},
+		{"", ""},
+	} {
+		if got := QualifyImage(c.in); got != c.want {
+			t.Errorf("QualifyImage(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestBuildMicroserviceQualifiesImage(t *testing.T) {
+	spec := modelSpec()
+	spec.Image = "vllm/vllm-openai:v0.29.0"
+	ms, err := BuildMicroservice(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms.Code != "docker.io/vllm/vllm-openai:v0.29.0" {
+		t.Errorf("Code = %q, want the docker.io-qualified reference", ms.Code)
+	}
+}

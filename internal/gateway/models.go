@@ -84,7 +84,7 @@ func (g *Gateway) Complete(ctx context.Context, model string, msgs []scheduler.M
 	ranked := g.rank(ctx, scheduler.Request{API: "chat.completions"}, eps, false)
 	var lastErr error
 	for _, e := range ranked[:min(g.opts.MaxAttempts, len(ranked))] {
-		resp, done, err := g.send(ctx, e, http.MethodPost, "/v1/chat/completions", "", http.Header{}, fields)
+		resp, done, _, err := g.send(ctx, e, http.MethodPost, "/v1/chat/completions", "", http.Header{}, fields, false)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", ctx.Err()

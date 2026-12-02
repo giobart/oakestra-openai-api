@@ -26,8 +26,10 @@ import {
   TableHeader,
   TableRow,
 } from '@oakestra/ui';
-import { KeyRoundIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
+import { useAddonPath } from '@oakestra/dashboard-sdk';
+import { ActivityIcon, KeyRoundIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
 import { useState } from 'react';
+import { useNavigate } from 'react-router';
 
 import { useCreateKey, useDeleteKey, useIsAdmin, useKeys } from '../api';
 import { formatRelative, formatTime } from '../lib';
@@ -123,6 +125,8 @@ export function KeysPage() {
   const [creating, setCreating] = useState(false);
   const [revoking, setRevoking] = useState<Key | null>(null);
   const revoke = useDeleteKey();
+  const path = useAddonPath();
+  const navigate = useNavigate();
 
   return (
     <div className="oai:space-y-6">
@@ -190,6 +194,15 @@ export function KeysPage() {
                   <TableCell className="oai:text-right">
                     {admin ? (
                       <RowMenu label={`Actions for ${key.name}`}>
+                        <DropdownMenuItem
+                          onSelect={() =>
+                            void navigate(
+                              `${path('usage')}?${new URLSearchParams({ api_key_id: key.id, group_by: 'model' })}`,
+                            )
+                          }
+                        >
+                          <ActivityIcon aria-hidden /> View usage
+                        </DropdownMenuItem>
                         <DropdownMenuItem variant="destructive" onSelect={() => setRevoking(key)}>
                           <Trash2Icon aria-hidden /> Revoke
                         </DropdownMenuItem>

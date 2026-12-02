@@ -18,10 +18,17 @@ import {
   TabsTrigger,
 } from '@oakestra/ui';
 import { ArrowRightIcon, LightbulbIcon } from 'lucide-react';
+import { lazy, Suspense } from 'react';
 import { Link } from 'react-router';
 
-import { useIsAdmin, useOverview } from '../api';
+import { useIsAdmin, useOverview, useUsage } from '../api';
+import { formatCount } from '../lib';
 import type { Overview } from '../types';
+
+// recharts stays out of the overview's first load; the card shows a skeleton until it arrives.
+const UsageChart = lazy(() =>
+  import('../components/usage-chart').then((m) => ({ default: m.UsageChart })),
+);
 
 /** What an OpenAI client takes as its base URL: the public URL plus the gateway's /v1 root. */
 function baseUrl(publicUrl: string): string {
@@ -144,6 +151,53 @@ function nextStep(data: Overview, admin: boolean, path: (...s: string[]) => stri
   return null;
 }
 
+function TrafficCard() {
+  const path = useAddonPath();
+  const usage = useUsage({ range: '24h', groupBy: 'source', apiKeyId: '' });
+  const total = usage.data?.total;
+  const description = total
+    ? `${formatCount(total.requests)} requests and ${formatCount(total.prompt_tokens + total.completion_tokens)} tokens in the last 24 hours.`
+    : 'Requests in the last 24 hours.';
+  const chartSkeleton = <Skeleton className="oai:h-44 oai:w-full" />;
+
+  return (
+    <SectionCard
+      title="Traffic"
+      description={description}
+      action={
+        <Button asChild variant="ghost" size="sm">
+          <Link to={path('usage')}>
+            View usage <ArrowRightIcon aria-hidden />
+          </Link>
+        </Button>
+      }
+    >
+      {usage.isError ? (
+        <p className="oai:text-sm oai:text-muted-foreground">
+          Usage is not available right now.{' '}
+          <button
+            type="button"
+            className="oai:underline oai:underline-offset-4"
+            onClick={() => void usage.refetch()}
+          >
+            Try again
+          </button>
+        </p>
+      ) : !usage.data ? (
+        chartSkeleton
+      ) : usage.data.total.requests === 0 ? (
+        <p className="oai:py-6 oai:text-center oai:text-sm oai:text-muted-foreground">
+          No requests in the last 24 hours.
+        </p>
+      ) : (
+        <Suspense fallback={chartSkeleton}>
+          <UsageChart report={usage.data} metric="requests" className="oai:h-44" />
+        </Suspense>
+      )}
+    </SectionCard>
+  );
+}
+
 /** Unlinked cards (undefined) render as plain tiles, e.g. admin-only pages for other users. */
 const statLink = (to: string | undefined) => (to ? <Link to={to} /> : undefined);
 
@@ -226,6 +280,8 @@ export function OverviewPage() {
           {statLink(admin ? path('settings') : undefined)}
         </StatCard>
       </StatGroup>
+
+      <TrafficCard />
 
       <SectionCard title="Endpoint" description="Point any OpenAI client at this base URL.">
         {data ? (

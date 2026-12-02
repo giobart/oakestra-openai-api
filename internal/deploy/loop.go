@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
@@ -105,7 +106,12 @@ func (m *Manager) stepPending(ctx context.Context, r row) {
 			}
 		}
 		if svc == nil {
-			ms, err := oakestra.BuildMicroservice(m.serviceSpec(r, mod))
+			node, err := m.placementNode(ctx, r)
+			if err != nil {
+				m.note(ctx, r, err.Error())
+				return
+			}
+			ms, err := oakestra.BuildMicroservice(m.serviceSpec(r, mod, node))
 			if err != nil {
 				m.transition(ctx, r, StateFailed, err.Error())
 				return
@@ -289,12 +295,30 @@ func (m *Manager) servicesNamed(ctx context.Context, name string) ([]string, err
 	return ids, nil
 }
 
-func (m *Manager) serviceSpec(r row, mod Model) oakestra.ServiceSpec {
+// placementNode returns the node r is pinned to, for the parts of the SLA
+// that depend on it (see CapUnifiedMemory). A node missing from a complete
+// listing yields the zero Node: the service is created as before and
+// Oakestra reports the placement failure. A listing that failed, for all
+// clusters or just r's, is an error, so the service is not created without
+// the memory cap it may need; the caller retries on the next tick.
+func (m *Manager) placementNode(ctx context.Context, r row) (Node, error) {
+	nl, err := m.Nodes(ctx)
+	if err != nil {
+		return Node{}, err
+	}
+	n, ok := nl.find(r.Cluster, r.Node)
+	if !ok && slices.Contains(nl.failedClusters, r.Cluster) {
+		return Node{}, fmt.Errorf("the nodes of cluster %q cannot be listed right now", r.Cluster)
+	}
+	return n, nil
+}
+
+func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec {
 	return oakestra.ServiceSpec{
 		Name:          r.serviceName,
 		Namespace:     m.cfg.AppNS,
 		Image:         mod.EngineImage,
-		Command:       EngineArgv(mod, m.cfg.ModelMountPath, r.engineKey),
+		Command:       CapUnifiedMemory(EngineArgv(mod, m.cfg.ModelMountPath, r.engineKey), mod, node),
 		HostPort:      r.hostPort,
 		ContainerPort: mod.ContainerPort,
 		MemoryMB:      mod.MemoryMB,

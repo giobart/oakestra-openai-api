@@ -1,8 +1,10 @@
-import type { Deployment, Key, Me, Model, Node } from '../src/types';
+import type { Deployment, Key, Me, Model, Node, UsageReport } from '../src/types';
 
 export interface RecordedCall {
   method: string;
   path: string;
+  /** The query string, routes are matched without it. */
+  query: URLSearchParams;
   body: unknown;
 }
 
@@ -22,9 +24,15 @@ const json = (body: unknown, status = 200) =>
 export function createBackend(routes: Record<string, Handler>) {
   const calls: RecordedCall[] = [];
   const addonFetch = async (request: Request): Promise<Response> => {
-    const path = new URL(request.url).pathname.replace(/^\/addon-assets\/[^/]+\/api/, '');
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/^\/addon-assets\/[^/]+\/api/, '');
     const text = request.method === 'GET' ? '' : await request.clone().text();
-    const call = { method: request.method, path, body: text ? (JSON.parse(text) as unknown) : undefined };
+    const call = {
+      method: request.method,
+      path,
+      query: url.searchParams,
+      body: text ? (JSON.parse(text) as unknown) : undefined,
+    };
     calls.push(call);
     const handler = routes[`${request.method} ${path}`];
     if (!handler) {
@@ -85,3 +93,27 @@ export const deployment: Deployment = {
 };
 
 export const key: Key = { id: 'k1', name: 'editor', prefix: 'sk-abc', created_at: 1, last_used_at: null };
+
+const HOUR = 3_600_000;
+
+/** A 24h report grouped by API key: the "editor" key, the playground and nothing else. */
+export const usageReport = (overrides: Partial<UsageReport> = {}): UsageReport => {
+  const buckets = Array.from({ length: 24 }, (_, i) => 1_700_000_000_000 + i * HOUR);
+  const series = (n: number) => buckets.map((_, i) => (i % 3 === 0 ? n : 0));
+  return {
+    range: '24h',
+    group_by: 'api_key',
+    bucket_sec: 3600,
+    buckets,
+    series: [
+      { key: 'k1', label: 'editor', tokens: series(1200), requests: series(4) },
+      { key: '', label: 'Playground', tokens: series(300), requests: series(1) },
+    ],
+    groups: [
+      { key: 'k1', label: 'editor', requests: 32, prompt_tokens: 7000, completion_tokens: 2600, errors: 2, avg_ttft_ms: 420 },
+      { key: '', label: 'Playground', requests: 8, prompt_tokens: 1600, completion_tokens: 800, errors: 0, avg_ttft_ms: 1250 },
+    ],
+    total: { requests: 40, prompt_tokens: 8600, completion_tokens: 3400, errors: 2, avg_ttft_ms: 600 },
+    ...overrides,
+  };
+};

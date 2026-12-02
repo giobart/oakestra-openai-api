@@ -13,7 +13,9 @@
   "dependencies": {
     "@oakestra/dashboard-sdk": "link:../../../dashboard-v2/packages/dashboard-sdk",
     "@oakestra/ui": "link:../../../dashboard-v2/packages/ui",
+    "@shadcn/react": "^0.3.1",
     "@tanstack/react-query": "^5.105.1",
+    "class-variance-authority": "^0.7.1",
     "lucide-react": "^1.66.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

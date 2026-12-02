@@ -134,6 +134,28 @@ func (k *Keys) List(ctx context.Context) ([]Key, error) {
 	return keys, nil
 }
 
+// Names maps every key id to its name, revoked keys included: usage
+// recorded under a key outlives the key.
+func (k *Keys) Names(ctx context.Context) (map[string]string, error) {
+	rows, err := k.db.QueryContext(ctx, `SELECT id, name FROM api_keys`)
+	if err != nil {
+		return nil, fmt.Errorf("auth: key names: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, fmt.Errorf("auth: key names: %w", err)
+		}
+		out[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("auth: key names: %w", err)
+	}
+	return out, nil
+}
+
 // Count returns the number of non-revoked keys.
 func (k *Keys) Count(ctx context.Context) (int, error) {
 	var n int
@@ -172,13 +194,13 @@ func (k *Keys) Revoke(ctx context.Context, id string) error {
 	return nil
 }
 
-// Authenticate reports whether secret is a live key. The secret is hashed
+// Authenticate reports whether secret is a live key and returns its id. The secret is hashed
 // before any comparison, so lookups do not leak how much of a guess matched.
 // Only successes are cached, which keeps the cache bounded by the number of
 // real keys.
-func (k *Keys) Authenticate(ctx context.Context, secret string) bool {
+func (k *Keys) Authenticate(ctx context.Context, secret string) (string, bool) {
 	if !strings.HasPrefix(secret, KeyPrefix) {
-		return false
+		return "", false
 	}
 	hash := hashSecret(secret)
 	now := k.now()
@@ -199,7 +221,7 @@ func (k *Keys) Authenticate(ctx context.Context, secret string) bool {
 		if err != nil {
 			// Unknown key and database error both deny; failing closed is
 			// the safe answer for the second.
-			return false
+			return "", false
 		}
 		k.mu.Lock()
 		if k.revokes == revokes {
@@ -208,7 +230,7 @@ func (k *Keys) Authenticate(ctx context.Context, secret string) bool {
 		k.mu.Unlock()
 	}
 	k.touch(ctx, id, now)
-	return true
+	return id, true
 }
 
 // touch records last use at most once per lastUsedEvery per key. A failed

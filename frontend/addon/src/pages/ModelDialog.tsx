@@ -359,7 +359,7 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
                         className="oai:font-mono oai:text-[13px]"
                         value={form.engineImage}
                         onChange={(e) => set('engineImage', e.target.value)}
-                        placeholder="vllm/vllm-openai"
+                        placeholder="docker.io/vllm/vllm-openai"
                         aria-describedby="model-image-hint"
                       />
                       <FieldDescription id="model-image-hint">

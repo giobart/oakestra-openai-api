@@ -1,6 +1,9 @@
 package deploy
 
 import (
+	"math"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -33,4 +36,41 @@ func EngineArgv(m Model, modelPath, engineKey string) []string {
 		}
 	}
 	return append(argv, m.EngineArgs...)
+}
+
+// gpuMemoryFlag is vLLM's cap on the share of device memory it claims for
+// weights and KV cache. Its default, 0.9, assumes a GPU of its own.
+const gpuMemoryFlag = "--gpu-memory-utilization"
+
+// CapUnifiedMemory appends --gpu-memory-utilization to a vLLM argv when the
+// model runs on a GPU that shares memory with the host (a GB10 or another
+// unified-memory system reports no VRAM). There the device memory vLLM sees
+// is the node's RAM, so its default of 0.9 would claim nearly all of it:
+// the OS can stall, a second engine cannot start, and Oakestra's accounting,
+// which reserves only the model's memory_mb, no longer matches. The share is
+// memory_mb over the node's total memory, rounded up to whole percent and
+// kept within [0.01, 0.9].
+//
+// argv is returned unchanged when the model asks for no GPU, the node has
+// dedicated VRAM, the command is not `vllm serve`, or the user already set
+// the flag in the command or engine_args.
+func CapUnifiedMemory(argv []string, m Model, n Node) []string {
+	if m.VGPUs <= 0 || m.MemoryMB <= 0 || !n.UnifiedMemory() || n.MemoryTotalMB <= 0 ||
+		!isVLLMServe(argv) || hasFlag(argv, gpuMemoryFlag) {
+		return argv
+	}
+	share := math.Ceil(float64(m.MemoryMB)/float64(n.MemoryTotalMB)*100) / 100
+	share = min(max(share, 0.01), 0.9)
+	return append(slices.Clone(argv), gpuMemoryFlag+"="+strconv.FormatFloat(share, 'f', 2, 64))
+}
+
+func isVLLMServe(argv []string) bool {
+	return len(argv) >= 2 && path.Base(argv[0]) == "vllm" && argv[1] == "serve"
+}
+
+// hasFlag matches both "--flag value" and "--flag=value".
+func hasFlag(argv []string, flag string) bool {
+	return slices.ContainsFunc(argv, func(a string) bool {
+		return a == flag || strings.HasPrefix(a, flag+"=")
+	})
 }

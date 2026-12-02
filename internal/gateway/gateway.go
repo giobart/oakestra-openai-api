@@ -40,9 +40,9 @@ type Endpoint struct {
 	EngineKey string
 }
 
-// Authenticator checks an API key secret.
+// Authenticator checks an API key secret and returns the key's id.
 type Authenticator interface {
-	Authenticate(ctx context.Context, secret string) bool
+	Authenticate(ctx context.Context, secret string) (keyID string, ok bool)
 }
 
 // Options configures a Gateway.
@@ -66,6 +66,8 @@ type Options struct {
 	KnownModel func(name string) bool
 	// RankTimeout overrides DefaultRankTimeout.
 	RankTimeout time.Duration
+	// Usage receives one record per finished request. Nil discards them.
+	Usage UsageRecorder
 }
 
 // Gateway serves the /v1 API.
@@ -90,6 +92,9 @@ func New(o Options) *Gateway {
 	}
 	if o.RankTimeout <= 0 {
 		o.RankTimeout = DefaultRankTimeout
+	}
+	if o.Usage == nil {
+		o.Usage = discardUsage{}
 	}
 	g := &Gateway{opts: o, transport: o.Transport, log: o.Logger, started: time.Now()}
 	if g.log == nil {

@@ -30,7 +30,8 @@
 // it serves and answers with, and --api-key (or VLLM_API_KEY in the SLA
 // environment) is required as bearer on /v1/*, while /health stays open.
 // It serves GET /health, GET /v1/models, POST /v1/chat/completions and
-// /v1/completions (both with SSE streaming) and POST /v1/embeddings. A port
+// /v1/completions (both with SSE streaming, and a final usage chunk when
+// stream_options.include_usage asks for one) and POST /v1/embeddings. A port
 // that is already taken fails the instance, as a real container would.
 //
 // Every flag can also be set through the environment as OOA_FAKEOAK_<FLAG>

@@ -17,6 +17,13 @@
 // automatically. A transient Oakestra error leaves the row in its state with
 // the error text recorded; the next tick tries again.
 //
+// The SLA depends on the node in one place: a GPU model served by vLLM on a
+// unified-memory node (GPUs but no VRAM reported, e.g. a GB10) gets a
+// --gpu-memory-utilization matching its memory_mb, unless the user set one
+// (CapUnifiedMemory). Otherwise vLLM's default of 0.9 would claim nearly all
+// of the node's RAM. Creating a service therefore waits for a node listing
+// of its cluster.
+//
 // Only ready rows are routable. Manager.OnChange tells the gateway about the
 // routable set; deploy never imports the gateway.
 package deploy

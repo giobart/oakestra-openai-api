@@ -199,9 +199,12 @@ func (r *responder) decode(w http.ResponseWriter, req *http.Request, dst any, mo
 }
 
 type genRequest struct {
-	Model    string `json:"model"`
-	Stream   bool   `json:"stream"`
-	Prompt   any    `json:"prompt"`
+	Model         string `json:"model"`
+	Stream        bool   `json:"stream"`
+	StreamOptions struct {
+		IncludeUsage bool `json:"include_usage"`
+	} `json:"stream_options"`
+	Prompt   any `json:"prompt"`
 	Messages []struct {
 		Role    string `json:"role"`
 		Content any    `json:"content"`
@@ -244,6 +247,10 @@ func (r *responder) chat(w http.ResponseWriter, req *http.Request) {
 		}
 		stop := "stop"
 		emit(r.chatChunk(id, map[string]string{}, &stop))
+		if in.StreamOptions.IncludeUsage {
+			emit(map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(),
+				"model": r.served, "choices": []any{}, "usage": usage(last, text)})
+		}
 	})
 }
 
@@ -279,6 +286,10 @@ func (r *responder) completions(w http.ResponseWriter, req *http.Request) {
 			}
 			emit(map[string]any{"id": id, "object": "text_completion", "created": time.Now().Unix(), "model": r.served,
 				"choices": []map[string]any{{"index": 0, "text": word, "finish_reason": finish}}})
+		}
+		if in.StreamOptions.IncludeUsage {
+			emit(map[string]any{"id": id, "object": "text_completion", "created": time.Now().Unix(), "model": r.served,
+				"choices": []any{}, "usage": usage(prompt, text)})
 		}
 	})
 }

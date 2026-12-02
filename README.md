@@ -130,13 +130,32 @@ Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`:
 | 503 | `no_deployment_available` | the model exists (or you asked for `auto`) but nothing is ready |
 | 502 | `upstream_unreachable` | every tried engine failed to connect |
 
+### Playground
+
+The addon's Playground page lets admins chat with any ready model or `auto`. Requests go to
+`POST /admin/v1/playground/chat/completions`, which uses the same gateway routing as
+`/v1/chat/completions` but needs no API key. Each reply shows latency and token counts. "Copy"
+puts the conversation on the clipboard as a curl command for the public endpoint.
+
+### Usage
+
+The Usage page shows requests, tokens, error rate and average time to first token for the last 24
+hours, 7 days or 30 days, grouped by source (API keys or Playground), API key, model or node. Click a
+key in the table to filter the page to that key.
+
+The gateway records one row per request that named a known model (unknown models and malformed
+requests are not counted) and keeps them for 31 days. Token counts come from the engine's `usage`
+object. For streamed chat and text completions the gateway sets `stream_options.include_usage` and strips
+the extra usage chunk again unless the client asked for it. Requests a scheduler strategy sends to a
+decision model are not recorded.
+
 ## Models page
 
 | Field | Meaning |
 |---|---|
 | Name | The value clients pass as `model`. Unique; `auto` is reserved. Also the name the engine serves. |
 | ModelPack reference | OCI reference of the model, passed to the CSI driver. |
-| Engine image | Container image of the engine. Empty means `OOA_DEFAULT_ENGINE_IMAGE` (vLLM). |
+| Engine image | Container image of the engine. Empty means `OOA_DEFAULT_ENGINE_IMAGE` (vLLM). A short Docker Hub name such as `vllm/vllm-openai` is sent to Oakestra as `docker.io/vllm/vllm-openai`, because the node engine's containerd does not add the registry itself. |
 | Extra engine arguments | One per line, appended to the engine command. |
 | Command override | Optional argv, one element per line, for engines other than vLLM. |
 | Memory, GPUs | Resources requested in the SLA. Memory is entered in GB or MB. |
@@ -150,6 +169,16 @@ every element: `{model_path}` (the mount path, `OOA_MODEL_MOUNT_PATH`), `{name}`
 entirely, so an image alone is not enough for an engine whose server is not started by default.
 Your command must serve the OpenAI API on `{port}`, answer `/health` and `/v1/models`, and require
 `{api_key}` as bearer token.
+
+**GPUs that share memory with the host.** vLLM claims `--gpu-memory-utilization` (default 0.9) of
+the device memory it sees. On a node whose GPU reports no VRAM of its own, such as an NVIDIA GB10
+(DGX Spark), that memory is the node's RAM, so the default would take nearly all of it, starve the
+OS and leave no room for a second engine. When a GPU model runs `vllm serve` on such a node and
+neither the command nor the extra arguments set the flag, the addon appends
+`--gpu-memory-utilization=<memory / node total memory>`, rounded up to whole percent and kept
+between 0.01 and 0.9. A 16 GB model on a 128 GB Spark gets 0.13. vLLM then uses what the SLA
+reserves, so set Memory to what the model needs for weights plus KV cache. Set the flag yourself to
+override it; nodes with dedicated VRAM keep vLLM's default.
 
 While a model has deployments only "eligible for auto" and labels can be edited. A model can be
 deleted once its deployments are removed.
@@ -191,7 +220,7 @@ All variables are optional except the service account. Durations use Go syntax (
 | `OOA_APP_NAME` | `openaiapi` | Name of the one Oakestra application that owns every engine service. `^[a-zA-Z0-9]{1,32}$`. |
 | `OOA_APP_NS` | `ooa` | Namespace of that application. Same pattern. |
 | `OOA_ENGINE_PORT_RANGE` | `18000-18999` | Host ports engines are published on, per node IP. |
-| `OOA_DEFAULT_ENGINE_IMAGE` | `vllm/vllm-openai:v0.29.0` | Prefilled engine image. Pinned because the default argv is written against that vLLM. |
+| `OOA_DEFAULT_ENGINE_IMAGE` | `docker.io/vllm/vllm-openai:v0.29.0` | Prefilled engine image. Pinned because the default argv is written against that vLLM. |
 | `OOA_MODEL_CSI_DRIVER` | `model.csi.modelpack.org` | CSI driver name. Must equal the name the driver reports on the nodes. |
 | `OOA_MODEL_CSI_REF_KEY` | `model.csi.modelpack.org/reference` | Volume attribute that carries the OCI reference. |
 | `OOA_MODEL_MOUNT_PATH` | `/model` | Where the model appears inside the engine. Absolute path. |
