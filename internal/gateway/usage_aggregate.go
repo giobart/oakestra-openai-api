@@ -43,6 +43,11 @@ var groupExprs = map[string]string{
 	GroupUser:   "username",
 }
 
+// genRow selects the rows OutputTPS counts. Failed requests and requests
+// without completion tokens (embeddings, clients that left early) would
+// pull the rate towards zero.
+const genRow = "status < 400 AND completion_tokens > 0 AND duration_ms > 0"
+
 // UsageQuery selects what Aggregate sums.
 type UsageQuery struct {
 	// From (inclusive) and To (exclusive) bound the window. From is also
@@ -69,8 +74,15 @@ type UsageGroup struct {
 	Errors           int64
 	// AvgTTFTMs averages the requests that received a first byte.
 	AvgTTFTMs float64
+	// OutputTPS is completion tokens divided by request time, both summed
+	// over the rows genRow selects, so long requests weigh more than short
+	// ones. It includes prompt processing. Subtracting TTFT would not help:
+	// a non-streamed response arrives in one piece, so its TTFT is nearly
+	// its whole duration.
+	OutputTPS float64
 
-	ttftSum, ttftN int64
+	ttftSum, ttftN   int64
+	genTokens, genMs int64
 }
 
 // UsageSeries is one group per bucket.
@@ -125,7 +137,9 @@ func (s *UsageStore) Aggregate(ctx context.Context, q UsageQuery) (UsageReport, 
 		`SELECT (time - ?) / ? AS b, `+expr+` AS g, COUNT(*),
 			COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
 			COALESCE(SUM(status >= 400), 0),
-			COALESCE(SUM(ttft_ms), 0), COALESCE(SUM(ttft_ms > 0), 0)
+			COALESCE(SUM(ttft_ms), 0), COALESCE(SUM(ttft_ms > 0), 0),
+			COALESCE(SUM(CASE WHEN `+genRow+` THEN completion_tokens END), 0),
+			COALESCE(SUM(CASE WHEN `+genRow+` THEN duration_ms END), 0)
 		 FROM usage`+where+` GROUP BY b, g`,
 		append([]any{store.Millis(q.From), q.Bucket.Milliseconds()}, args...)...)
 	if err != nil {
@@ -144,7 +158,7 @@ func (s *UsageStore) Aggregate(ctx context.Context, q UsageQuery) (UsageReport, 
 		var key string
 		var g UsageGroup
 		if err := rows.Scan(&b, &key, &g.Requests, &g.PromptTokens, &g.CompletionTokens, &g.Errors,
-			&g.ttftSum, &g.ttftN); err != nil {
+			&g.ttftSum, &g.ttftN, &g.genTokens, &g.genMs); err != nil {
 			return UsageReport{}, fmt.Errorf("gateway: aggregate usage: %w", err)
 		}
 		if b < 0 || b >= n {
@@ -211,11 +225,16 @@ func (g *UsageGroup) add(o UsageGroup) {
 	g.Errors += o.Errors
 	g.ttftSum += o.ttftSum
 	g.ttftN += o.ttftN
+	g.genTokens += o.genTokens
+	g.genMs += o.genMs
 }
 
 func finish(g UsageGroup) UsageGroup {
 	if g.ttftN > 0 {
 		g.AvgTTFTMs = float64(g.ttftSum) / float64(g.ttftN)
+	}
+	if g.genMs > 0 {
+		g.OutputTPS = float64(g.genTokens) * 1000 / float64(g.genMs)
 	}
 	return g
 }

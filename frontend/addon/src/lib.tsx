@@ -63,6 +63,12 @@ export function formatCount(n: number): string {
   return n < 1000 ? String(Math.round(n)) : compact.format(n);
 }
 
+/** Tokens per second: "-" when nothing was measured, one decimal below 100. */
+export function formatTps(tps: number): string {
+  if (tps <= 0) return '-';
+  return `${tps < 100 ? tps.toFixed(1) : Math.round(tps)} tok/s`;
+}
+
 /** A latency: "-" when nothing was measured, ms below a second, seconds above. */
 export function formatMs(ms: number): string {
   if (ms <= 0) return '-';

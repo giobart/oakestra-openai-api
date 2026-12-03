@@ -870,10 +870,12 @@ describe('UsagePage', () => {
     expect(screen.getByText('8.6K in / 3.4K out')).toBeTruthy();
     expect(screen.getByText('5.0%')).toBeTruthy();
     expect(screen.getByText('600 ms')).toBeTruthy();
+    expect(screen.getByText('32.5 tok/s')).toBeTruthy();
     expect(screen.getByRole('img', { name: /Tokens per interval over the last 24h/ })).toBeTruthy();
     const table = screen.getByRole('table', { name: 'Usage by source' });
     expect(within(table).getByText('editor')).toBeTruthy();
     expect(within(table).getByText('1.25 s')).toBeTruthy();
+    expect(within(table).getByText('21.7 tok/s')).toBeTruthy();
 
     const user = userEvent.setup();
     await user.click(screen.getByRole('radio', { name: 'Last 7d' }));
@@ -910,7 +912,7 @@ describe('UsagePage', () => {
         usageReport({
           series: [],
           groups: [],
-          total: { requests: 0, prompt_tokens: 0, completion_tokens: 0, errors: 0, avg_ttft_ms: 0 },
+          total: { requests: 0, prompt_tokens: 0, completion_tokens: 0, errors: 0, avg_ttft_ms: 0, output_tps: 0 },
         }),
     });
     render(<UsagePage />, addonFetch);

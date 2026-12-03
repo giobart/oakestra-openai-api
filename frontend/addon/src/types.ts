@@ -198,6 +198,8 @@ export interface UsageTotals {
   completion_tokens: number;
   errors: number;
   avg_ttft_ms: number;
+  /** Completion tokens per second of request time, successful requests only; 0 when there are none. */
+  output_tps: number;
 }
 
 export interface UsageGroup extends UsageTotals {

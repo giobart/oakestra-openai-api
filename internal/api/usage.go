@@ -33,6 +33,7 @@ type usageTotals struct {
 	CompletionTokens int64   `json:"completion_tokens"`
 	Errors           int64   `json:"errors"`
 	AvgTTFTMs        float64 `json:"avg_ttft_ms"`
+	OutputTPS        float64 `json:"output_tps"`
 }
 
 type usageGroup struct {
@@ -118,7 +119,7 @@ func (a *API) usage(w http.ResponseWriter, r *http.Request) {
 func totalsOf(g gateway.UsageGroup) usageTotals {
 	return usageTotals{
 		Requests: g.Requests, PromptTokens: g.PromptTokens, CompletionTokens: g.CompletionTokens,
-		Errors: g.Errors, AvgTTFTMs: g.AvgTTFTMs,
+		Errors: g.Errors, AvgTTFTMs: g.AvgTTFTMs, OutputTPS: g.OutputTPS,
 	}
 }
 

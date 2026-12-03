@@ -141,9 +141,11 @@ a curl command for the public endpoint.
 
 ### Usage
 
-The Usage page shows requests, tokens, error rate and average time to first token for the last 24
-hours, 7 days or 30 days, grouped by source (API keys or Playground), API key, model, node or user.
-Click a key in the table to filter the page to that key. Users who are not admins only ever see
+The Usage page shows requests, tokens, error rate, average time to first token and output speed for
+the last 24 hours, 7 days or 30 days, grouped by source (API keys or Playground), API key, model,
+node or user. Output speed is completion tokens divided by total request time, so it includes
+prompt processing; failed requests and requests without completion tokens are left out. Click a key
+in the table to filter the page to that key. Users who are not admins only ever see
 their own requests.
 
 The gateway records one row per request that named a known model (unknown models and malformed

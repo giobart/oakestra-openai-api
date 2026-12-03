@@ -32,7 +32,7 @@ import {
   useSeriesColors,
   type SeriesColor,
 } from '../components/usage-colors';
-import { formatCount, formatMs } from '../lib';
+import { formatCount, formatMs, formatTps } from '../lib';
 import type { UsageGroup, UsageGroupBy, UsageRange, UsageReport } from '../types';
 
 const RANGES: readonly UsageRange[] = ['24h', '7d', '30d'];
@@ -174,8 +174,8 @@ export function UsagePage() {
 function UsageSkeleton() {
   return (
     <div className="oai:space-y-6" aria-busy>
-      <StatGroup className="oai:lg:grid-cols-4">
-        {['Requests', 'Tokens', 'Error rate', 'Avg time to first token'].map((label) => (
+      <StatGroup className="oai:lg:grid-cols-5">
+        {['Requests', 'Tokens', 'Error rate', 'Avg time to first token', 'Output speed'].map((label) => (
           <StatCard key={label} label={label} value={undefined} hint="" loading />
         ))}
       </StatGroup>
@@ -198,7 +198,7 @@ function UsageBody({
   const colors = useSeriesColors(report);
   return (
     <>
-      <StatGroup className="oai:lg:grid-cols-4">
+      <StatGroup className="oai:lg:grid-cols-5">
         <StatCard label="Requests" value={formatCount(total.requests)} hint={`last ${report.range}`} />
         <StatCard
           label="Tokens"
@@ -212,6 +212,7 @@ function UsageBody({
           tone={errorRate >= 5 ? 'destructive' : errorRate > 0 ? 'warning' : 'default'}
         />
         <StatCard label="Avg time to first token" value={formatMs(total.avg_ttft_ms)} hint="from the gateway" />
+        <StatCard label="Output speed" value={formatTps(total.output_tps)} hint="output tokens, end to end" />
       </StatGroup>
       <SectionCard
         title={metric === 'tokens' ? 'Tokens over time' : 'Requests over time'}
@@ -349,6 +350,11 @@ function GroupTable({ report, colors }: { report: UsageReport; colors: SeriesCol
       col.accessor('avg_ttft_ms', {
         header: 'Avg TTFT',
         cell: (info) => formatMs(info.getValue()),
+        meta: { numeric: true },
+      }),
+      col.accessor('output_tps', {
+        header: 'Tokens/s',
+        cell: (info) => formatTps(info.getValue()),
         meta: { numeric: true },
       }),
     ];

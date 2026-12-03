@@ -120,10 +120,10 @@ export const usageReport = (overrides: Partial<UsageReport> = {}): UsageReport =
       { key: '', label: 'Playground', tokens: series(300), requests: series(1) },
     ],
     groups: [
-      { key: 'k1', label: 'editor', requests: 32, prompt_tokens: 7000, completion_tokens: 2600, errors: 2, avg_ttft_ms: 420 },
-      { key: '', label: 'Playground', requests: 8, prompt_tokens: 1600, completion_tokens: 800, errors: 0, avg_ttft_ms: 1250 },
+      { key: 'k1', label: 'editor', requests: 32, prompt_tokens: 7000, completion_tokens: 2600, errors: 2, avg_ttft_ms: 420, output_tps: 38.4 },
+      { key: '', label: 'Playground', requests: 8, prompt_tokens: 1600, completion_tokens: 800, errors: 0, avg_ttft_ms: 1250, output_tps: 21.7 },
     ],
-    total: { requests: 40, prompt_tokens: 8600, completion_tokens: 3400, errors: 2, avg_ttft_ms: 600 },
+    total: { requests: 40, prompt_tokens: 8600, completion_tokens: 3400, errors: 2, avg_ttft_ms: 600, output_tps: 32.5 },
     ...overrides,
   };
 };

@@ -200,10 +200,14 @@ func TestAggregate(t *testing.T) {
 	at := func(h int, m time.Duration) time.Time { return from.Add(time.Duration(h)*time.Hour + m) }
 	writeUsage(t, s,
 		Usage{Time: at(0, 1), Source: SourceAPIKey, APIKeyID: "k1", Model: "auto", ServedModel: "llama",
-			Cluster: "c1", Node: "n1", Status: 200, PromptTokens: 10, CompletionTokens: 5, TTFT: 100 * time.Millisecond},
+			Cluster: "c1", Node: "n1", Status: 200, PromptTokens: 10, CompletionTokens: 5, TTFT: 100 * time.Millisecond,
+			Duration: 500 * time.Millisecond},
 		Usage{Time: at(1, 1), Source: SourceAPIKey, APIKeyID: "k2", Model: "qwen", ServedModel: "qwen",
-			Cluster: "c1", Node: "n2", Status: 200, PromptTokens: 1, CompletionTokens: 1, TTFT: 300 * time.Millisecond},
-		Usage{Time: at(1, 2), Source: SourcePlayground, Model: "qwen", Status: 503},
+			Cluster: "c1", Node: "n2", Status: 200, PromptTokens: 1, CompletionTokens: 1, TTFT: 300 * time.Millisecond,
+			Duration: 1500 * time.Millisecond},
+		// Failed, so its tokens and time stay out of OutputTPS.
+		Usage{Time: at(1, 2), Source: SourcePlayground, Model: "qwen", Status: 503, CompletionTokens: 4,
+			Duration: 10 * time.Second},
 		// Outside the window on both ends.
 		Usage{Time: from.Add(-time.Minute), Source: SourceAPIKey, Model: "x", Status: 200, PromptTokens: 99},
 		Usage{Time: at(3, 0), Source: SourceAPIKey, Model: "x", Status: 200, PromptTokens: 99},
@@ -220,9 +224,16 @@ func TestAggregate(t *testing.T) {
 	if rep.Total.Requests != 3 || rep.Total.PromptTokens != 11 || rep.Total.Errors != 1 || rep.Total.AvgTTFTMs != 200 {
 		t.Fatalf("total %+v", rep.Total)
 	}
+	// 6 tokens over 2 s; the 503 is not counted.
+	if rep.Total.OutputTPS != 3 {
+		t.Fatalf("total output tps %v, want 3", rep.Total.OutputTPS)
+	}
 	// Largest first; an unanswered request groups under the model it asked for.
 	if len(rep.Groups) != 2 || rep.Groups[0].Key != "llama" || rep.Groups[1].Key != "qwen" || rep.Groups[1].Requests != 2 {
 		t.Fatalf("groups %+v", rep.Groups)
+	}
+	if rep.Groups[0].OutputTPS != 10 || rep.Groups[1].OutputTPS != float64(1)/1.5 {
+		t.Fatalf("output tps llama %v, qwen %v", rep.Groups[0].OutputTPS, rep.Groups[1].OutputTPS)
 	}
 	if got := rep.Series[0].Tokens; got[0] != 15 || got[1] != 0 {
 		t.Fatalf("llama tokens %v", got)
