@@ -8,8 +8,8 @@
 //
 // Handlers return errors as *Error (see the constructors such as NotFound)
 // and let WriteError render them; any other error becomes a 500 whose
-// message is not leaked to the client. The /v1 gateway uses the same shape
-// with Type set, which is what OpenAI clients parse.
+// message is not leaked to the client. The /v1 gateway renders the
+// OpenAI-shaped errors its clients parse itself, in internal/gateway.
 //
 // The middleware wraps the ResponseWriter but keeps http.Flusher working and
 // exposes Unwrap, so SSE passthrough behind it still flushes through

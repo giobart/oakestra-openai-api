@@ -159,11 +159,9 @@ export function sortRows(rows: AccessRow[], sort: Sort): AccessRow[] {
 
 /** "Default (1M)", "Default (unlimited)", "2M", "Unlimited". */
 export function limitLabel(row: AccessRow, defaultTokens: number | null): string {
-  if (!hasOwnLimit(row)) {
-    const value = row.admin || defaultTokens === null ? 'unlimited' : formatCount(defaultTokens);
-    return `Default (${value})`;
-  }
-  return row.user?.token_quota == null ? 'Unlimited' : formatCount(row.user.token_quota);
+  const tokens = effectiveLimit(row, defaultTokens);
+  if (hasOwnLimit(row)) return tokens === null ? 'Unlimited' : formatCount(tokens);
+  return `Default (${tokens === null ? 'unlimited' : formatCount(tokens)})`;
 }
 
 /** What "Default" means for a user, for hints: "1M per 30 days", "unlimited for administrators". */

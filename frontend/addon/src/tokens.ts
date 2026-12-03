@@ -55,3 +55,12 @@ export function limitHint(tokens: number, window: QuotaWindow): string {
   if (days === 1) return `${formatCount(tokens)} tokens a day`;
   return `${formatCount(tokens)} tokens, about ${formatCount(tokens / days)} per day`;
 }
+
+/** The hint under a token input: what the amount means, or how to fix what was typed. */
+export function tokensHint(text: string, window: QuotaWindow): string {
+  const tokens = parseTokens(text);
+  if (tokens !== null) return limitHint(tokens, window);
+  return text.trim() === ''
+    ? 'Type an amount such as 500k or 1.5M.'
+    : 'Use a whole number, or a shorthand such as 500k or 1.5M.';
+}

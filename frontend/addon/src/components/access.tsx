@@ -3,6 +3,7 @@ import { LockIcon } from 'lucide-react';
 
 import { useMe } from '../api';
 import { formatCount } from '../lib';
+import { windowName } from '../tokens';
 import type { Quota } from '../types';
 
 /**
@@ -33,11 +34,9 @@ export function AccessGate({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-const WINDOW_NAMES: Record<string, string> = { '1d': 'day', '7d': '7 days', '30d': '30 days' };
-
 /** "1.2K of 100K tokens per 30 days", or "1.2K tokens per 30 days, unlimited". */
 export function quotaText(quota: Quota): string {
-  const window = WINDOW_NAMES[quota.window] ?? quota.window;
+  const window = windowName(quota.window);
   return quota.tokens === null
     ? `${formatCount(quota.used)} tokens used per ${window}, unlimited`
     : `${formatCount(quota.used)} of ${formatCount(quota.tokens)} tokens used per ${window}`;

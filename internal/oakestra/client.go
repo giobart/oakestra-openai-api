@@ -34,7 +34,8 @@ type Client interface {
 	// it does not exist.
 	GetService(ctx context.Context, serviceID string) (Service, error)
 	// DeleteService undeploys every instance and removes the service.
-	// Deleting a missing service returns ErrNotFound.
+	// Deleting a missing service succeeds, so callers need not know the
+	// wire quirk behind it.
 	DeleteService(ctx context.Context, serviceID string) error
 
 	// DeployInstance asks the scheduler for one more instance

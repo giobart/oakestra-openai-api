@@ -44,7 +44,7 @@ import {
   useClient,
   useDeployments,
   useModels,
-  useOverview,
+  usePublicUrl,
   useRefreshMe,
 } from '../api';
 import { AccessGate, QuotaSummary } from '../components/access';
@@ -66,6 +66,7 @@ import {
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from '../components/chat';
+import { curlCommand, formatMs } from '../lib';
 import type { ChatMessage, ChatRequest, ChatUsage } from '../types';
 
 interface Turn extends ChatMessage {
@@ -126,13 +127,8 @@ function buildRequest(opts: Options, history: ChatMessage[]): ChatRequest {
 }
 
 /** The same request against the public endpoint, for reproducing it outside the dashboard. */
-function curlFor(publicUrl: string, req: ChatRequest): string {
-  const body = JSON.stringify(req, null, 2).replaceAll("'", "'\\''");
-  return `curl ${publicUrl.replace(/\/$/, '')}/v1/chat/completions \\
-  -H "Authorization: Bearer <YOUR_API_KEY>" \\
-  -H "Content-Type: application/json" \\
-  -d '${body}'`;
-}
+const curlFor = (publicUrl: string, req: ChatRequest): string =>
+  curlCommand(publicUrl, JSON.stringify(req, null, 2));
 
 /** The gateway's quota message names the limit and window; the prefix says what happened. */
 function describeError(err: unknown): string {
@@ -142,13 +138,10 @@ function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-const formatDuration = (ms: number): string =>
-  ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
-
 function formatStats(stats: NonNullable<Turn['stats']>): string {
-  const parts = [formatDuration(stats.ms)];
+  const parts = [formatMs(stats.ms)];
   if (stats.firstTokenMs !== undefined) {
-    parts.push(`first token ${formatDuration(stats.firstTokenMs)}`);
+    parts.push(`first token ${formatMs(stats.firstTokenMs)}`);
   }
   if (stats.usage) {
     parts.push(`${stats.usage.completion_tokens} tokens`);
@@ -364,7 +357,7 @@ function PlaygroundContent() {
   const refreshMe = useRefreshMe();
   const client = useClient();
   const path = useAddonPath();
-  const overview = useOverview();
+  const publicUrl = usePublicUrl().data;
   const { choices, pending, error, refetch } = useModelChoices();
   const [opts, setOpts] = useState<Options>({
     model: '',
@@ -457,9 +450,9 @@ function PlaygroundContent() {
         description="Chat with a deployed model through the gateway. Requests run as you, without an API key."
         actions={
           <>
-            {overview.data ? (
+            {publicUrl ? (
               <CopyButton
-                value={curlFor(overview.data.public_url, preview)}
+                value={curlFor(publicUrl, preview)}
                 label="Copy as curl"
                 text="Copy as curl"
                 variant="outline"

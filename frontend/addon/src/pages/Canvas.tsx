@@ -5,7 +5,6 @@ import {
   useEffect,
   useRef,
   useState,
-  type ComponentProps,
   type PointerEvent,
   type ReactElement,
   type ReactNode,
@@ -14,17 +13,15 @@ import {
 /** A kit tooltip around one focusable element, for icon buttons and terse badges. */
 export function Hint({
   label,
-  side = 'top',
   children,
 }: {
   label: ReactNode;
-  side?: ComponentProps<typeof TooltipContent>['side'];
   children: ReactElement;
 }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
-      <TooltipContent side={side} sideOffset={6} className="oai:max-w-72">
+      <TooltipContent side="top" sideOffset={6} className="oai:max-w-72">
         {label}
       </TooltipContent>
     </Tooltip>

@@ -67,13 +67,10 @@ type caller struct {
 
 func (g *Gateway) requireKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		scheme, secret, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-		secret = strings.TrimSpace(secret)
+		secret, ok := httpx.BearerToken(r)
 		var c Caller
-		if ok && strings.EqualFold(scheme, "Bearer") && secret != "" {
+		if ok {
 			c, ok = g.opts.Auth.Authenticate(r.Context(), secret)
-		} else {
-			ok = false
 		}
 		if !ok {
 			writeError(w, http.StatusUnauthorized, typeAuthentication, codeInvalidAPIKey, "",
@@ -120,9 +117,6 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 	ctx := r.Context()
 	start := time.Now()
 	cl, _ := ctx.Value(callerKey{}).(caller)
-	if cl.source == "" {
-		cl.source = SourceAPIKey
-	}
 	if !g.quotaLeft(w, r, cl) {
 		return
 	}
@@ -175,17 +169,28 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 		return
 	}
 
-	sreq := buildRequest(api, fields, r.Header)
+	var stream bool
+	_ = json.Unmarshal(fields["stream"], &stream)
 	// Streams only report usage when asked to. The gateway asks on the
 	// client's behalf and keeps the extra chunk from a client that did not.
-	wantUsage := sreq.Stream && (api == "chat.completions" || api == "completions")
-	ranked := demoteFailed(g.rank(ctx, sreq, eps, auto))
+	wantUsage := stream && (api == "chat.completions" || api == "completions")
+	ranked := demoteFailed(g.rank(ctx, api, fields, r.Header, eps, auto))
 	attempts := min(g.opts.MaxAttempts, len(ranked))
+	bodies, err := newBodyCache(body, model, fields, wantUsage)
+	if err != nil {
+		g.encodeFailed(w, r, err)
+		return
+	}
 	for _, e := range ranked[:attempts] {
-		resp, done, injected, err := g.send(ctx, e, r.Method, r.URL.Path, r.URL.RawQuery, r.Header, fields, wantUsage)
+		out, err := bodies.forModel(e.ModelName)
+		if err != nil {
+			g.encodeFailed(w, r, err)
+			return
+		}
+		resp, done, err := g.send(ctx, e, r, out)
 		if err != nil {
 			if ctx.Err() != nil {
-				record(statusClientClosed)
+				record(httpx.StatusClientClosedRequest)
 				httpx.WriteError(w, r, ctx.Err())
 				return
 			}
@@ -196,7 +201,7 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 		var res relayResult
 		func() {
 			defer done()
-			res = g.relay(w, resp, e, injected)
+			res = g.relay(w, resp, e, bodies.injected())
 		}()
 		u.ServedModel, u.DeploymentID, u.Cluster, u.Node = e.ModelName, e.DeploymentID, e.Cluster, e.Node
 		u.PromptTokens, u.CompletionTokens = res.usage.Prompt, res.usage.Completion
@@ -206,7 +211,7 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 		status := resp.StatusCode
 		switch {
 		case res.clientGone:
-			status = statusClientClosed
+			status = httpx.StatusClientClosedRequest
 		case res.aborted:
 			status = http.StatusBadGateway
 		}
@@ -224,48 +229,89 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 		fmt.Sprintf("no engine for model %q could be reached", model))
 }
 
-// send forwards one request to e. The returned done func must be called when
-// the response body has been consumed; until then the request counts as in
-// flight. injected reports that the gateway turned on stream usage, which
-// the client did not ask for. An error means no response was received.
-func (g *Gateway) send(ctx context.Context, e *ep, method, path, rawQuery string, in http.Header,
-	fields map[string]json.RawMessage, wantUsage bool,
-) (resp *http.Response, done func(), injected bool, err error) {
-	// fields is shared by every attempt, so the rewrite works on a copy.
-	out := maps.Clone(fields)
-	name, err := json.Marshal(e.ModelName)
-	if err != nil {
-		return nil, nil, false, err
+// encodeFailed answers a request whose engine body could not be built. The
+// fields were decoded from valid JSON, so re-encoding them should never
+// fail; if it does, no engine can be tried.
+func (g *Gateway) encodeFailed(w http.ResponseWriter, r *http.Request, err error) {
+	g.log.ErrorContext(r.Context(), "cannot encode the engine request", "err", err)
+	writeError(w, http.StatusInternalServerError, typeServer, codeInternal, "", "internal error")
+}
+
+// bodyCache builds the body sent to each engine. Attempts usually share a
+// model name, and an unchanged body is forwarded as the client sent it, so a
+// large request is re-encoded at most once per distinct model.
+type bodyCache struct {
+	original []byte
+	model    string
+	fields   map[string]json.RawMessage
+	// streamOptions replaces the client's stream_options when the gateway
+	// turns on stream usage; nil leaves the field as sent.
+	streamOptions json.RawMessage
+	built         map[string][]byte
+}
+
+func newBodyCache(original []byte, model string, fields map[string]json.RawMessage, wantUsage bool) (*bodyCache, error) {
+	b := &bodyCache{original: original, model: model, fields: fields, built: map[string][]byte{}}
+	if !wantUsage {
+		return b, nil
 	}
-	out["model"] = name
-	if wantUsage {
-		var so map[string]json.RawMessage
-		_ = json.Unmarshal(fields["stream_options"], &so)
-		if _, set := so["include_usage"]; !set {
-			if so == nil {
-				so = map[string]json.RawMessage{}
-			}
-			so["include_usage"] = json.RawMessage("true")
-			if out["stream_options"], err = json.Marshal(so); err != nil {
-				return nil, nil, false, err
-			}
-			injected = true
-		}
+	var so map[string]json.RawMessage
+	_ = json.Unmarshal(fields["stream_options"], &so)
+	if _, set := so["include_usage"]; set {
+		return b, nil
+	}
+	if so == nil {
+		so = map[string]json.RawMessage{}
+	}
+	so["include_usage"] = json.RawMessage("true")
+	var err error
+	b.streamOptions, err = json.Marshal(so)
+	return b, err
+}
+
+// injected reports that the gateway turned on stream usage, which the client
+// did not ask for.
+func (b *bodyCache) injected() bool { return b.streamOptions != nil }
+
+// forModel returns the body for an engine serving name.
+func (b *bodyCache) forModel(name string) ([]byte, error) {
+	if name == b.model && !b.injected() {
+		return b.original, nil
+	}
+	if body, ok := b.built[name]; ok {
+		return body, nil
+	}
+	// fields is shared by every attempt, so the rewrite works on a copy.
+	out := maps.Clone(b.fields)
+	var err error
+	if out["model"], err = json.Marshal(name); err != nil {
+		return nil, err
+	}
+	if b.injected() {
+		out["stream_options"] = b.streamOptions
 	}
 	body, err := json.Marshal(out)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, err
 	}
+	b.built[name] = body
+	return body, nil
+}
 
-	target := e.BaseURL + path
-	if rawQuery != "" {
-		target += "?" + rawQuery
+// send forwards body to e as a copy of the client's request in. The returned
+// done func must be called when the response body has been consumed; until
+// then the request counts as in flight. An error means no response was
+// received.
+func (g *Gateway) send(ctx context.Context, e *ep, in *http.Request, body []byte) (resp *http.Response, done func(), err error) {
+	target := e.BaseURL + in.URL.Path
+	if in.URL.RawQuery != "" {
+		target += "?" + in.URL.RawQuery
 	}
-	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, in.Method, target, bytes.NewReader(body))
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
-	copyRequestHeaders(req.Header, in)
+	copyRequestHeaders(req.Header, in.Header)
 	req.Header.Set("Content-Type", "application/json")
 	if id := httpx.RequestID(ctx); id != "" {
 		req.Header.Set(httpx.RequestIDHeader, id)
@@ -279,11 +325,11 @@ func (g *Gateway) send(ctx context.Context, e *ep, method, path, rawQuery string
 	resp, err = g.transport.RoundTrip(req)
 	if err != nil {
 		e.inflight.Add(-1)
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	e.observeTTFT(time.Since(sent))
 	e.failedAt.Store(0)
-	return resp, func() { e.inflight.Add(-1) }, injected, nil
+	return resp, func() { e.inflight.Add(-1) }, nil
 }
 
 // relayResult is what relay learned while copying a response.
@@ -330,75 +376,114 @@ func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response, e *ep, injec
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	var res relayResult
-	rc := http.NewResponseController(w)
-	write := func(b []byte) bool {
-		if _, err := w.Write(b); err != nil {
-			res.clientGone = true // closing the body cancels the engine call
-			return false
-		}
-		return true
+	r := relayer{w: w, body: resp.Body}
+	if sse {
+		r.sse(http.NewResponseController(w), injected)
+	} else {
+		r.plain()
 	}
+	return r.res
+}
+
+// relayer copies one engine body to the client.
+type relayer struct {
+	w    http.ResponseWriter
+	body io.Reader
+	res  relayResult
+}
+
+// write sends b to the client and reports whether it is still there.
+func (r *relayer) write(b []byte) bool {
+	if _, err := r.w.Write(b); err != nil {
+		r.res.clientGone = true // closing the body cancels the engine call
+		return false
+	}
+	return true
+}
+
+// read reads the next chunk, noting when the first bytes arrived.
+func (r *relayer) read(buf []byte) (int, error) {
+	n, err := r.body.Read(buf)
+	if n > 0 && r.res.first.IsZero() {
+		r.res.first = time.Now()
+	}
+	return n, err
+}
+
+// finish records how the engine's body ended.
+func (r *relayer) finish(err error) {
+	r.res.aborted = !errors.Is(err, io.EOF)
+}
+
+// plain passes a body through as it arrives and reads usage from its tail.
+func (r *relayer) plain() {
+	buf := make([]byte, 32<<10)
+	var tail []byte
+	for {
+		n, err := r.read(buf)
+		if n > 0 {
+			if !r.write(buf[:n]) {
+				return
+			}
+			tail = append(tail, buf[:n]...)
+			if len(tail) > 2*maxPlainTail {
+				tail = append(tail[:0:0], tail[len(tail)-maxPlainTail:]...)
+			}
+		}
+		if err != nil {
+			if got, ok := extractUsage(tail); ok {
+				r.res.usage = got
+			}
+			r.finish(err)
+			return
+		}
+	}
+}
+
+// sse passes a stream on event by event, reading usage from each and
+// dropping the usage-only event when the gateway asked for it (injected).
+func (r *relayer) sse(rc *http.ResponseController, injected bool) {
 	buf := make([]byte, 32<<10)
 	var pending []byte
 	for {
-		n, err := resp.Body.Read(buf)
+		n, err := r.read(buf)
 		if n > 0 {
-			if res.first.IsZero() {
-				res.first = time.Now()
+			pending = append(pending, buf[:n]...)
+			consumed := 0
+			for {
+				end := eventEnd(pending[consumed:])
+				if end < 0 {
+					break
+				}
+				ev := pending[consumed : consumed+end]
+				consumed += end
+				got, ok, usageOnly := scanEvent(ev)
+				if ok {
+					r.res.usage = got
+				}
+				if injected && usageOnly {
+					continue
+				}
+				if !r.write(ev) {
+					return
+				}
 			}
-			if !sse {
-				if !write(buf[:n]) {
-					return res
+			pending = pending[:copy(pending, pending[consumed:])]
+			if len(pending) > maxPendingEvent {
+				if !r.write(pending) {
+					return
 				}
-				pending = append(pending, buf[:n]...)
-				if len(pending) > 2*maxPlainTail {
-					pending = append(pending[:0:0], pending[len(pending)-maxPlainTail:]...)
-				}
-			} else {
-				pending = append(pending, buf[:n]...)
-				consumed := 0
-				for {
-					end := eventEnd(pending[consumed:])
-					if end < 0 {
-						break
-					}
-					ev := pending[consumed : consumed+end]
-					consumed += end
-					got, ok, usageOnly := scanEvent(ev)
-					if ok {
-						res.usage = got
-					}
-					if injected && usageOnly {
-						continue
-					}
-					if !write(ev) {
-						return res
-					}
-				}
-				pending = pending[:copy(pending, pending[consumed:])]
-				if len(pending) > maxPendingEvent {
-					if !write(pending) {
-						return res
-					}
-					pending = pending[:0]
-				}
-				_ = rc.Flush()
+				pending = pending[:0]
 			}
-		}
-		if err == nil {
-			continue
-		}
-		if sse && len(pending) > 0 && write(pending) {
 			_ = rc.Flush()
 		}
-		if !sse {
-			if got, ok := extractUsage(pending); ok {
-				res.usage = got
+		if err != nil {
+			if len(pending) > 0 && r.write(pending) {
+				_ = rc.Flush()
 			}
+			r.finish(err)
+			return
 		}
-		res.aborted = !errors.Is(err, io.EOF)
-		return res
 	}
 }
 

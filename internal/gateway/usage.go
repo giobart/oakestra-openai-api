@@ -18,10 +18,6 @@ const (
 	SourcePlayground = "playground"
 )
 
-// statusClientClosed is recorded when the client went away before the
-// answer was complete. It is nginx's code for the same situation.
-const statusClientClosed = 499
-
 // Usage is one request, as stored in the usage table.
 type Usage struct {
 	Time     time.Time
@@ -205,12 +201,9 @@ func (s *UsageStore) UsedTokens(ctx context.Context, username string, window tim
 	if ok && now.Before(e.expires) {
 		return e.tokens, nil
 	}
-	var n int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage WHERE username = ? AND time >= ?`,
-		username, store.Millis(now.Add(-window))).Scan(&n)
+	n, err := s.sumUserTokens(ctx, username, now.Add(-window))
 	if err != nil {
-		return 0, fmt.Errorf("gateway: sum user tokens: %w", err)
+		return 0, err
 	}
 	s.usedMu.Lock()
 	if len(s.used) >= maxUsedEntries {
@@ -218,6 +211,24 @@ func (s *UsageStore) UsedTokens(ctx context.Context, username string, window tim
 	}
 	s.used[k] = usedEntry{tokens: n, expires: now.Add(usedTTL)}
 	s.usedMu.Unlock()
+	return n, nil
+}
+
+// UsedTokensUncached is UsedTokens without the cache, for the access
+// administration page, so what an admin page computes never seeds the
+// quota check.
+func (s *UsageStore) UsedTokensUncached(ctx context.Context, username string, window time.Duration) (int64, error) {
+	return s.sumUserTokens(ctx, username, s.now().Add(-window))
+}
+
+func (s *UsageStore) sumUserTokens(ctx context.Context, username string, since time.Time) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage WHERE username = ? AND time >= ?`,
+		username, store.Millis(since)).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("gateway: sum user tokens: %w", err)
+	}
 	return n, nil
 }
 

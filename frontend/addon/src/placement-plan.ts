@@ -2,7 +2,7 @@ import { formatMb } from './lib';
 import type { Deployment, Model, Node } from './types';
 
 /** A model the user put on a node but has not applied yet. */
-export interface Assignment {
+interface Assignment {
   modelId: string;
   cluster: string;
   node: string;
@@ -49,7 +49,7 @@ export function slotsOn(
   return slots;
 }
 
-export interface Capacity {
+interface Capacity {
   /** Free memory once the plan is applied. */
   memoryFree: number;
   /** The most memory the plan could free up: what is free now plus what planned removals release. */

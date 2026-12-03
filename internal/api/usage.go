@@ -2,19 +2,20 @@ package api
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/auth"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
 
 // UsageReader sums recorded gateway usage.
 type UsageReader interface {
 	Aggregate(ctx context.Context, q gateway.UsageQuery) (gateway.UsageReport, error)
 	UsedTokens(ctx context.Context, username string, window time.Duration) (int64, error)
+	UsedTokensUncached(ctx context.Context, username string, window time.Duration) (int64, error)
 	UsedTokensByUser(ctx context.Context, window time.Duration) (map[string]int64, error)
 }
 
@@ -24,14 +25,6 @@ var usageRanges = map[string]struct{ window, bucket time.Duration }{
 	"24h": {24 * time.Hour, time.Hour},
 	"7d":  {7 * 24 * time.Hour, 6 * time.Hour},
 	"30d": {30 * 24 * time.Hour, 24 * time.Hour},
-}
-
-var usageGroups = map[string]bool{
-	gateway.GroupSource: true,
-	gateway.GroupAPIKey: true,
-	gateway.GroupModel:  true,
-	gateway.GroupNode:   true,
-	gateway.GroupUser:   true,
 }
 
 type usageTotals struct {
@@ -83,10 +76,6 @@ func (a *API) usage(w http.ResponseWriter, r *http.Request) {
 	if groupBy == "" {
 		groupBy = gateway.GroupSource
 	}
-	if !usageGroups[groupBy] {
-		httpx.WriteError(w, r, httpx.BadRequest("group_by must be source, api_key, model, node or user"))
-		return
-	}
 	// The window ends at the close of the current bucket so the newest,
 	// partial bucket is shown rather than cut off.
 	to := time.Now().UTC().Truncate(rg.bucket).Add(rg.bucket)
@@ -98,10 +87,6 @@ func (a *API) usage(w http.ResponseWriter, r *http.Request) {
 		q.Username = &u.Name
 	}
 	rep, err := a.opts.Usage.Aggregate(r.Context(), q)
-	if errors.Is(err, gateway.ErrBadUsageQuery) {
-		httpx.WriteError(w, r, httpx.BadRequest("%s", err.Error()))
-		return
-	}
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -115,7 +100,7 @@ func (a *API) usage(w http.ResponseWriter, r *http.Request) {
 		Total: totalsOf(rep.Total),
 	}
 	for i, b := range rep.Buckets {
-		out.Buckets[i] = b.UnixMilli()
+		out.Buckets[i] = store.Millis(b)
 	}
 	for i, g := range rep.Groups {
 		label := labels[g.Key]

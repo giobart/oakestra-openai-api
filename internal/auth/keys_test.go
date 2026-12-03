@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
 
@@ -84,7 +83,7 @@ func TestKeyLifecycle(t *testing.T) {
 		t.Fatalf("second revoke: %v", err)
 	}
 	err = k.Revoke(ctx, "k_missing")
-	if he := httpx.AsError(err); he.Status != http.StatusNotFound {
+	if statusOf(err) != http.StatusNotFound {
 		t.Fatalf("unknown revoke = %v", err)
 	}
 }
@@ -93,7 +92,7 @@ func TestKeyNameValidation(t *testing.T) {
 	k, _, _ := newKeys(t)
 	for _, name := range []string{"", "   ", strings.Repeat("x", 65)} {
 		_, _, err := k.Create(t.Context(), name, "", false)
-		if he := httpx.AsError(err); he.Status != http.StatusUnprocessableEntity {
+		if statusOf(err) != http.StatusUnprocessableEntity {
 			t.Errorf("name %q: %v", name, err)
 		}
 	}

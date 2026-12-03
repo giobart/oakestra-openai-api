@@ -2,11 +2,12 @@ package gateway
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
 
@@ -26,8 +27,9 @@ const usageTopGroups = 8
 // maxUsageBuckets bounds the series length a caller can ask for.
 const maxUsageBuckets = 1000
 
-// ErrBadUsageQuery marks a UsageQuery that was rejected before it ran.
-var ErrBadUsageQuery = errors.New("gateway: invalid usage query")
+// usageGroupOrder lists the group-by names in the order error messages
+// name them.
+var usageGroupOrder = []string{GroupSource, GroupAPIKey, GroupModel, GroupNode, GroupUser}
 
 // groupExprs maps the group-by names to SQL. It is a whitelist: the
 // expression is concatenated into the statement, so nothing a client sends
@@ -94,14 +96,16 @@ type UsageReport struct {
 func (s *UsageStore) Aggregate(ctx context.Context, q UsageQuery) (UsageReport, error) {
 	expr, ok := groupExprs[q.GroupBy]
 	if !ok {
-		return UsageReport{}, fmt.Errorf("%w: group_by %q", ErrBadUsageQuery, q.GroupBy)
+		last := len(usageGroupOrder) - 1
+		return UsageReport{}, httpx.BadRequest("group_by must be %s or %s",
+			strings.Join(usageGroupOrder[:last], ", "), usageGroupOrder[last])
 	}
 	if q.Bucket <= 0 || !q.To.After(q.From) {
-		return UsageReport{}, fmt.Errorf("%w: empty window or bucket", ErrBadUsageQuery)
+		return UsageReport{}, httpx.BadRequest("the usage window and bucket must not be empty")
 	}
 	n := int((q.To.Sub(q.From) + q.Bucket - 1) / q.Bucket)
 	if n > maxUsageBuckets {
-		return UsageReport{}, fmt.Errorf("%w: %d buckets", ErrBadUsageQuery, n)
+		return UsageReport{}, httpx.BadRequest("%d buckets is more than the %d allowed", n, maxUsageBuckets)
 	}
 
 	where := ` WHERE time >= ? AND time < ?`

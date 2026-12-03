@@ -14,7 +14,7 @@ import { useId, useRef, useState } from 'react';
 import { useSaveAccess } from '../../api';
 import { TokenInput } from '../../components/token-input';
 import { formatCount } from '../../lib';
-import { groupTokens, limitHint, parseTokens, windowName } from '../../tokens';
+import { groupTokens, parseTokens, tokensHint, windowName } from '../../tokens';
 import type { AccessSettings, QuotaWindow } from '../../types';
 import { SaveStatus } from './SaveStatus';
 
@@ -161,11 +161,7 @@ export function DefaultLimitCard({ data }: { data: AccessSettings }) {
                       : 'oai:text-sm oai:text-muted-foreground'
                   }
                 >
-                  {parsed !== null
-                    ? limitHint(parsed, currentWindow)
-                    : currentTokens.trim() === ''
-                      ? 'Type an amount such as 500k or 1.5M.'
-                      : 'Use a whole number, or a shorthand such as 500k or 1.5M.'}
+                  {tokensHint(currentTokens, currentWindow)}
                 </p>
               </div>
             </div>

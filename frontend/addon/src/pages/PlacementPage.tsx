@@ -15,12 +15,10 @@ import {
   CheckIcon,
   GripVerticalIcon,
   LoaderCircleIcon,
-  MinusIcon,
-  PlusIcon,
   ServerIcon,
   TriangleAlertIcon,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
   useCreateDeployment,
@@ -45,6 +43,7 @@ import { Canvas } from './Canvas';
 import {
   BoardContext,
   ClusterFrame,
+  DiffBadge,
   dragProps,
   formatResources,
   GRAB,
@@ -55,6 +54,8 @@ import {
   type Board,
   type Drag,
 } from './placement-canvas';
+
+const nodeKey = (node: Node) => `${node.cluster}/${node.name}`;
 
 // Width of the palette plus its margin, kept clear when the canvas fits its content.
 const PALETTE_INSET = 288;
@@ -161,17 +162,14 @@ function ModelPalette({
 function DiffCount({ count, kind }: { count: number; kind: 'added' | 'removed' }) {
   if (count === 0) return null;
   const added = kind === 'added';
-  const Icon = added ? PlusIcon : MinusIcon;
   return (
-    <span
-      className={`oai:inline-flex oai:items-center oai:gap-0.5 oai:rounded-md oai:px-1.5 oai:text-xs oai:leading-6 oai:font-semibold oai:tabular-nums ${
-        added ? 'oai:bg-success/12 oai:text-success' : 'oai:bg-destructive/10 oai:text-destructive'
-      }`}
+    <DiffBadge
+      added={added}
+      className="oai:rounded-md oai:leading-6 oai:font-semibold oai:tabular-nums"
     >
-      <Icon aria-hidden className="oai:size-3" />
       {count}
       <span className="oai:sr-only">{added ? ' to deploy' : ' to remove'}</span>
-    </span>
+    </DiffBadge>
   );
 }
 
@@ -260,9 +258,24 @@ export function PlacementPage() {
     }
   }, [deployments, models, nodes, deploymentsQuery.data, modelsQuery.data, nodesQuery.data]);
 
-  const layout = useMemo(
-    () => layoutBoard(nodes, (node) => slotsOn(node, deployments, models, plan).length),
+  // Built once per data or plan change: the layout, every card and every palette count read it.
+  const slots = useMemo(
+    () => new Map(nodes.map((node) => [nodeKey(node), slotsOn(node, deployments, models, plan)])),
     [nodes, deployments, models, plan],
+  );
+  const slotsOfNode = useCallback((node: Node) => slots.get(nodeKey(node)) ?? [], [slots]);
+  const placedCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const list of slots.values()) {
+      for (const s of list) {
+        if (s.kind !== 'removing' && s.model) counts.set(s.model.id, (counts.get(s.model.id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [slots]);
+  const layout = useMemo(
+    () => layoutBoard(nodes, (node) => slotsOfNode(node).length),
+    [nodes, slotsOfNode],
   );
   const editable = admin && !applying;
   const board = useMemo<Board>(
@@ -270,7 +283,7 @@ export function PlacementPage() {
       admin: editable,
       models,
       drag,
-      slotsOn: (node) => slotsOn(node, deployments, models, plan),
+      slotsOn: slotsOfNode,
       onDrop: (target) => {
         if (!drag) return;
         const lifted = drag.from ? unassign(plan, drag.from.slot, drag.from.node) : plan;
@@ -283,14 +296,9 @@ export function PlacementPage() {
       onUnassign: (node, slot) => setPlan(unassign(plan, slot, node)),
       onRestore: (deployment) => setPlan(restore(plan, deployment.id)),
     }),
-    [editable, drag, deployments, models, plan],
+    [editable, drag, deployments, models, plan, slotsOfNode],
   );
-  const placed = (model: Model) =>
-    nodes.reduce(
-      (count, node: Node) =>
-        count + board.slotsOn(node).filter((s) => s.kind !== 'removing' && s.model?.id === model.id).length,
-      0,
-    );
+  const placed = (model: Model) => placedCounts.get(model.id) ?? 0;
 
   // One at a time, removals first so their capacity is on its way back before anything new lands.
   // What fails stays in the plan (the shell toasts the reason) so it can be retried or dropped.

@@ -228,6 +228,17 @@ func (k *Keys) OwnerCounts(ctx context.Context) (map[string]int, error) {
 	return out, nil
 }
 
+// OwnerCount returns how many live keys owner has.
+func (k *Keys) OwnerCount(ctx context.Context, owner string) (int, error) {
+	var n int
+	err := k.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM api_keys WHERE revoked_at IS NULL AND owner = ?`, owner).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("auth: count keys of owner: %w", err)
+	}
+	return n, nil
+}
+
 // Revoke disables a key. Revoking an already revoked key succeeds; an
 // unknown id is a 404.
 func (k *Keys) Revoke(ctx context.Context, id string) error {

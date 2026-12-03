@@ -12,8 +12,7 @@ export function formatTime(ms: number | null): string {
   return ms === null ? 'never' : new Date(ms).toLocaleString();
 }
 
-/** Shared by the badge and the placement graph so both color a state alike. */
-export const DEPLOYMENT_TONES: Record<DeploymentState, StatusTone> = {
+const DEPLOYMENT_TONES: Record<DeploymentState, StatusTone> = {
   pending: 'info',
   scheduling: 'info',
   starting: 'info',
@@ -23,13 +22,26 @@ export const DEPLOYMENT_TONES: Record<DeploymentState, StatusTone> = {
   failed: 'destructive',
 };
 
+/** A state the lifecycle loop is still moving: the badge pulses and the list polls faster. */
+export const isTransient = (state: DeploymentState): boolean => DEPLOYMENT_TONES[state] === 'info';
+
 export function DeploymentStateBadge({ state }: { state: DeploymentState }) {
-  const changing = DEPLOYMENT_TONES[state] === 'info';
   return (
-    <StatusBadge tone={DEPLOYMENT_TONES[state]} pulse={changing}>
+    <StatusBadge tone={DEPLOYMENT_TONES[state]} pulse={isTransient(state)}>
       {state}
     </StatusBadge>
   );
+}
+
+/** What an OpenAI client takes as its base URL: the public URL plus the gateway's /v1 root. */
+export const baseUrl = (publicUrl: string): string => `${publicUrl.replace(/\/$/, '')}/v1`;
+
+/** A chat completion against the public endpoint, with `body` sent as written. */
+export function curlCommand(publicUrl: string, body: string): string {
+  return `curl ${baseUrl(publicUrl)}/chat/completions \\
+  -H "Authorization: Bearer <YOUR_API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '${body.replaceAll("'", "'\\''")}'`;
 }
 
 /** One argument per line, the way people paste them; blank lines are dropped. */

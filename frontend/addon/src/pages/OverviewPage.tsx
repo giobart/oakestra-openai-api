@@ -22,7 +22,7 @@ import { lazy, Suspense } from 'react';
 import { Link } from 'react-router';
 
 import { useCanUse, useIsAdmin, useOverview, useUsage } from '../api';
-import { formatCount } from '../lib';
+import { baseUrl, curlCommand, formatCount } from '../lib';
 import type { Overview } from '../types';
 
 // recharts stays out of the overview's first load; the card shows a skeleton until it arrives.
@@ -30,19 +30,14 @@ const UsageChart = lazy(() =>
   import('../components/usage-chart').then((m) => ({ default: m.UsageChart })),
 );
 
-/** What an OpenAI client takes as its base URL: the public URL plus the gateway's /v1 root. */
-function baseUrl(publicUrl: string): string {
-  return `${publicUrl.replace(/\/$/, '')}/v1`;
-}
-
 function curlSnippet(publicUrl: string): string {
-  return `curl ${baseUrl(publicUrl)}/chat/completions \\
-  -H "Authorization: Bearer <YOUR_API_KEY>" \\
-  -H "Content-Type: application/json" \\
-  -d '{
+  return curlCommand(
+    publicUrl,
+    `{
     "model": "auto",
     "messages": [{"role": "user", "content": "Hello!"}]
-  }'`;
+  }`,
+  );
 }
 
 function pythonSnippet(publicUrl: string): string {

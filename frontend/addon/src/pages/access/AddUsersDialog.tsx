@@ -33,7 +33,7 @@ import { defaultLimitText } from './model';
 const MAX_NAME = 128;
 
 /** Names typed or pasted in any common list shape: commas, spaces, semicolons or new lines. */
-export const splitNames = (text: string): string[] => [
+const splitNames = (text: string): string[] => [
   ...new Set(
     text
       .split(/[\s,;]+/)
@@ -64,8 +64,10 @@ export function AddUsersDialog({
   const [selected, setSelected] = useState<string[]>([]);
   const [typed, setTyped] = useState('');
   const [draft, setDraft] = useState<LimitDraft>(EMPTY_DRAFT);
-  const [failed, setFailed] = useState<SavedUser[]>([]);
-  const [savedCount, setSavedCount] = useState(0);
+  // The outcome of the last submit that left failures; empty otherwise.
+  const [outcome, setOutcome] = useState<SavedUser[]>([]);
+  const failed = outcome.filter((r) => r.error !== null);
+  const savedCount = outcome.length - failed.length;
 
   // Under "everyone" a row grants nothing new; it only carries a limit.
   const grants = data.policy !== 'everyone';
@@ -83,8 +85,7 @@ export function AddUsersDialog({
       setSelected([]);
       setTyped('');
       setDraft(EMPTY_DRAFT);
-      setFailed([]);
-      setSavedCount(0);
+      setOutcome([]);
     }
   }
 
@@ -137,8 +138,7 @@ export function AddUsersDialog({
                   }
                   // Keep only the failures selected, so a second submit retries just those.
                   const left = failures.map((f) => f.username);
-                  setFailed(failures);
-                  setSavedCount(results.length - failures.length);
+                  setOutcome(results);
                   setSelected(left);
                   setTyped(left.join('\n'));
                 },

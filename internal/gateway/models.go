@@ -81,10 +81,23 @@ func (g *Gateway) Complete(ctx context.Context, model string, msgs []scheduler.M
 		"stream":   json.RawMessage("false"),
 	}
 
-	ranked := g.rank(ctx, scheduler.Request{API: "chat.completions"}, eps, false)
+	in, err := http.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", http.NoBody)
+	if err != nil {
+		return "", err
+	}
+	// No client model name to keep, so every body is built for its engine.
+	bodies, err := newBodyCache(nil, "", fields, false)
+	if err != nil {
+		return "", err
+	}
+	ranked := g.rank(ctx, "chat.completions", fields, in.Header, eps, false)
 	var lastErr error
 	for _, e := range ranked[:min(g.opts.MaxAttempts, len(ranked))] {
-		resp, done, _, err := g.send(ctx, e, http.MethodPost, "/v1/chat/completions", "", http.Header{}, fields, false)
+		body, err := bodies.forModel(e.ModelName)
+		if err != nil {
+			return "", err
+		}
+		resp, done, err := g.send(ctx, e, in, body)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", ctx.Err()

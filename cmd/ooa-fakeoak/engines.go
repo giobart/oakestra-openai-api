@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra/oakestratest"
 )
 
@@ -65,7 +66,7 @@ func (e *engines) start(_ context.Context, d oakestratest.Deployment) error {
 	e.running[engineKey(d)] = func() { _ = srv.Close() }
 	e.mu.Unlock()
 	e.log.Info("fake engine started", "service", d.ServiceName, "instance", d.InstanceNumber,
-		"node", d.Node.CandidateName, "addr", addr, "model", r.served, "api_key", r.key != "")
+		"node", d.Node.Name(), "addr", addr, "model", r.served, "api_key", r.key != "")
 	return nil
 }
 
@@ -121,7 +122,7 @@ func newResponder(d oakestratest.Deployment) *responder {
 func (r *responder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// vLLM checks the key on /v1 only, so health probes work without it.
 	if strings.HasPrefix(req.URL.Path, "/v1/") && !r.authorized(req) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
 		return
 	}
 	switch {
@@ -137,7 +138,7 @@ func (r *responder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case req.Method == http.MethodPost && req.URL.Path == "/v1/embeddings":
 		r.embeddings(w, req)
 	default:
-		writeJSON(w, http.StatusNotFound, map[string]string{"detail": "Not Found"})
+		httpx.WriteJSON(w, http.StatusNotFound, map[string]string{"detail": "Not Found"})
 	}
 }
 
@@ -161,21 +162,15 @@ func cmdFlag(args []string, name string) string {
 	return ""
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
 // openAIError writes the error body recent vLLM versions return.
 func openAIError(w http.ResponseWriter, status int, typ, param, msg string) {
-	writeJSON(w, status, map[string]any{"error": map[string]any{
+	httpx.WriteJSON(w, status, map[string]any{"error": map[string]any{
 		"message": msg, "type": typ, "param": param, "code": status,
 	}})
 }
 
 func (r *responder) models(w http.ResponseWriter) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data": []map[string]any{{
 			"id": r.served, "object": "model", "created": time.Now().Unix(),
@@ -215,7 +210,7 @@ func (r *responder) reply(prompt string) string {
 	if len(prompt) > 80 {
 		prompt = prompt[:80] + "..."
 	}
-	return fmt.Sprintf("fake reply from %s on %s to: %s", r.served, r.d.Node.CandidateName, prompt)
+	return fmt.Sprintf("fake reply from %s on %s to: %s", r.served, r.d.Node.Name(), prompt)
 }
 
 func (r *responder) chat(w http.ResponseWriter, req *http.Request) {
@@ -232,7 +227,7 @@ func (r *responder) chat(w http.ResponseWriter, req *http.Request) {
 	text := r.reply(last)
 	id := "chatcmpl-fake-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	if !in.Stream {
-		writeJSON(w, http.StatusOK, map[string]any{
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"id": id, "object": "chat.completion", "created": time.Now().Unix(), "model": r.served,
 			"choices": []map[string]any{{"index": 0, "finish_reason": "stop",
 				"message": map[string]string{"role": "assistant", "content": text}}},
@@ -270,7 +265,7 @@ func (r *responder) completions(w http.ResponseWriter, req *http.Request) {
 	text := r.reply(prompt)
 	id := "cmpl-fake-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	if !in.Stream {
-		writeJSON(w, http.StatusOK, map[string]any{
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"id": id, "object": "text_completion", "created": time.Now().Unix(), "model": r.served,
 			"choices": []map[string]any{{"index": 0, "text": text, "finish_reason": "stop"}},
 			"usage":   usage(prompt, text),
@@ -365,7 +360,7 @@ func (r *responder) embeddings(w http.ResponseWriter, req *http.Request) {
 		data = append(data, map[string]any{"object": "embedding", "index": i, "embedding": vector(s)})
 		tokens += len(strings.Fields(s)) + 1
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"object": "list", "model": r.served, "data": data,
 		"usage": map[string]int{"prompt_tokens": tokens, "total_tokens": tokens},
 	})

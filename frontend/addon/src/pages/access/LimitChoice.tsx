@@ -2,7 +2,7 @@ import { ToggleGroup, ToggleGroupItem } from '@oakestra/ui';
 import { useId, useRef } from 'react';
 
 import { TokenInput } from '../../components/token-input';
-import { groupTokens, limitHint, parseTokens } from '../../tokens';
+import { groupTokens, parseTokens, tokensHint } from '../../tokens';
 import type { AccessUserInput, QuotaWindow } from '../../types';
 
 export type LimitMode = 'default' | 'custom' | 'unlimited';
@@ -54,11 +54,7 @@ export function LimitChoice({
       ? `Follows the default: ${defaultText}.`
       : draft.mode === 'unlimited'
         ? 'No limit, whatever the default says.'
-        : parsed !== null
-          ? limitHint(parsed, window)
-          : typed
-            ? 'Use a whole number, or a shorthand such as 500k or 1.5M.'
-            : 'Type an amount such as 500k or 1.5M.';
+        : tokensHint(draft.tokens, window);
 
   return (
     <div className="oai:space-y-2.5">

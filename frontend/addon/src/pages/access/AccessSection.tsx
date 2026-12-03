@@ -36,7 +36,7 @@ function AccessSkeleton() {
 
 export function AccessSection() {
   const access = useAccess();
-  const directory = useDirectory(true);
+  const directory = useDirectory();
   const me = useMe().data;
 
   if (access.isError) {

@@ -11,18 +11,16 @@ import (
 // Error codes used in the envelope. Clients branch on the code, never on
 // the message.
 const (
-	CodeBadRequest      = "bad_request"
-	CodeUnauthorized    = "unauthorized"
-	CodeForbidden       = "forbidden"
-	CodeNotFound        = "not_found"
-	CodeConflict        = "conflict"
-	CodeUnprocessable   = "unprocessable"
-	CodeTooLarge        = "too_large"
-	CodeRateLimited     = "rate_limited"
-	CodeUnavailable     = "unavailable"
-	CodeInternal        = "internal"
-	CodeInvalidState    = "invalid_state"
-	CodeUpstreamFailure = "upstream_failure"
+	CodeBadRequest    = "bad_request"
+	CodeUnauthorized  = "unauthorized"
+	CodeForbidden     = "forbidden"
+	CodeNotFound      = "not_found"
+	CodeConflict      = "conflict"
+	CodeUnprocessable = "unprocessable"
+	CodeTooLarge      = "too_large"
+	CodeUnavailable   = "unavailable"
+	CodeInternal      = "internal"
+	CodeInvalidState  = "invalid_state"
 )
 
 // Error is an error that knows how to present itself to an HTTP client.
@@ -33,9 +31,6 @@ type Error struct {
 	Code string
 	// Message is safe to show to the user.
 	Message string
-	// Type is only set on the OpenAI-compatible /v1 endpoints, where clients
-	// expect error.type (for example "invalid_request_error").
-	Type string
 	// Details is optional structured context, such as per-field validation
 	// errors.
 	Details any
@@ -52,6 +47,13 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
+// Wrap attaches err as the logged cause and returns e, so the constructors
+// below can carry a cause without callers spelling out the struct.
+func (e *Error) Wrap(err error) *Error {
+	e.Err = err
+	return e
+}
+
 // Envelope is the JSON body of every error response.
 type Envelope struct {
 	Error ErrorBody `json:"error"`
@@ -61,7 +63,6 @@ type Envelope struct {
 type ErrorBody struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
-	Type    string `json:"type,omitempty"`
 	Details any    `json:"details,omitempty"`
 }
 
@@ -99,6 +100,12 @@ func Conflict(format string, args ...any) *Error {
 // that fail validation.
 func Unprocessable(format string, args ...any) *Error {
 	return Errorf(http.StatusUnprocessableEntity, CodeUnprocessable, format, args...)
+}
+
+// InvalidState is a 409 invalid_state: the resource exists but is not in a
+// state that allows the operation.
+func InvalidState(format string, args ...any) *Error {
+	return Errorf(http.StatusConflict, CodeInvalidState, format, args...)
 }
 
 // Unavailable is a 503 unavailable.
@@ -150,7 +157,6 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	WriteJSON(w, he.Status, Envelope{Error: ErrorBody{
 		Code:    he.Code,
 		Message: he.Message,
-		Type:    he.Type,
 		Details: he.Details,
 	}})
 }

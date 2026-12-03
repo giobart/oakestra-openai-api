@@ -264,6 +264,10 @@ func UserFrom(ctx context.Context) (User, bool) {
 
 // WithUser returns ctx carrying u, for tests and handlers that need one.
 func WithUser(ctx context.Context, u User) context.Context {
+	// Handlers render Roles as a JSON array, so nil must never reach them.
+	if u.Roles == nil {
+		u.Roles = []string{}
+	}
 	return context.WithValue(ctx, userKey{}, u)
 }
 
@@ -280,7 +284,7 @@ func Require(mode config.AdminAuthMode, in *Introspector) httpx.Middleware {
 				next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), devUser)))
 				return
 			}
-			token, ok := bearer(r)
+			token, ok := httpx.BearerToken(r)
 			if !ok {
 				httpx.WriteError(w, r, httpx.Unauthorized("missing bearer token"))
 				return
@@ -290,10 +294,7 @@ func Require(mode config.AdminAuthMode, in *Introspector) httpx.Middleware {
 			case err == nil:
 				next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), u)))
 			case errors.Is(err, ErrIntrospectUnavailable):
-				httpx.WriteError(w, r, &httpx.Error{
-					Status: http.StatusServiceUnavailable, Code: httpx.CodeUnavailable,
-					Message: "cannot validate the token right now", Err: err,
-				})
+				httpx.WriteError(w, r, httpx.Unavailable("cannot validate the token right now").Wrap(err))
 			case r.Context().Err() != nil:
 				httpx.WriteError(w, r, r.Context().Err())
 			default:
@@ -316,17 +317,4 @@ func RequireAdmin(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		}
 	})
-}
-
-// BearerToken returns the request's bearer token, for handlers that call
-// the system manager on the user's behalf.
-func BearerToken(r *http.Request) (string, bool) { return bearer(r) }
-
-func bearer(r *http.Request) (string, bool) {
-	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	token = strings.TrimSpace(token)
-	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
-		return "", false
-	}
-	return token, true
 }

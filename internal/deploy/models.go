@@ -323,6 +323,10 @@ func sameEngine(a, b Model) bool {
 const modelSelect = `SELECT id, name, reference, engine_image, engine_args, command, container_port,
 	memory_mb, vgpus, auto, labels, created_at, updated_at FROM models `
 
+// errModelNotFound lets a caller that refers to a model, rather than asks
+// for one, tell a missing model apart without reading HTTP statuses.
+var errModelNotFound = errors.New("deploy: model not found")
+
 type scanner interface {
 	Scan(dest ...any) error
 }
@@ -330,7 +334,7 @@ type scanner interface {
 func getModel(ctx context.Context, q store.Querier, where, arg string) (Model, error) {
 	mod, err := scanModel(q.QueryRowContext(ctx, modelSelect+where, arg))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Model{}, httpx.NotFound("model %q not found", arg)
+		return Model{}, httpx.NotFound("model %q not found", arg).Wrap(errModelNotFound)
 	}
 	return mod, err
 }

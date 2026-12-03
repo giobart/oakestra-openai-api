@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"slices"
 	"strconv"
 	"time"
@@ -156,7 +155,7 @@ func (m *Manager) GetDeployment(ctx context.Context, id string) (Deployment, err
 // report a generic scheduling failure later.
 func (m *Manager) CreateDeployment(ctx context.Context, modelID, cluster, node string) (Deployment, error) {
 	mod, err := m.GetModel(ctx, modelID)
-	if he, ok := errors.AsType[*httpx.Error](err); ok && he.Status == http.StatusNotFound {
+	if errors.Is(err, errModelNotFound) {
 		return Deployment{}, httpx.Unprocessable("model %q does not exist", modelID)
 	}
 	if err != nil {
@@ -301,13 +300,12 @@ func (m *Manager) RetryDeployment(ctx context.Context, id string) (Deployment, e
 		return Deployment{}, err
 	}
 	if r.State != StateFailed {
-		return Deployment{}, httpx.Errorf(http.StatusConflict, httpx.CodeInvalidState,
+		return Deployment{}, httpx.InvalidState(
 			"only a failed deployment can be retried; this one is %s", r.State)
 	}
 	if r.serviceID != "" {
-		if err := m.oak.DeleteService(ctx, r.serviceID); err != nil && !errors.Is(err, oakestra.ErrNotFound) {
-			return Deployment{}, &httpx.Error{Status: http.StatusServiceUnavailable, Code: httpx.CodeUnavailable,
-				Message: fmt.Sprintf("cannot remove the failed service from Oakestra: %v", err), Err: err}
+		if err := m.oak.DeleteService(ctx, r.serviceID); err != nil {
+			return Deployment{}, httpx.Unavailable("cannot remove the failed service from Oakestra: %v", err).Wrap(err)
 		}
 	}
 	now := store.Millis(m.now())
@@ -318,7 +316,7 @@ func (m *Manager) RetryDeployment(ctx context.Context, id string) (Deployment, e
 		return Deployment{}, fmt.Errorf("deploy: retry deployment: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return Deployment{}, httpx.Errorf(http.StatusConflict, httpx.CodeInvalidState,
+		return Deployment{}, httpx.InvalidState(
 			"deployment %q changed state while retrying", id)
 	}
 	m.log.Info("deploy: deployment retried", "deployment", id)

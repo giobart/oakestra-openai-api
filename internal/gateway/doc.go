@@ -1,9 +1,12 @@
 // Package gateway is the public OpenAI-compatible listener. It authenticates
 // API keys, picks a ready engine for the requested model (or for "auto",
-// through a scheduler.Strategy), rewrites the model name, and streams the
-// engine's answer back unchanged. ServeChat is the same chat route without
-// the key check, for the admin playground; the caller names the dashboard
-// user with WithUser.
+// through a scheduler.Strategy), and streams the engine's answer back
+// unchanged. The request body is forwarded as sent unless it must change:
+// "auto" is replaced by the chosen model, and streams get
+// stream_options.include_usage so their tokens can be counted.
+//
+// ServeChat is the same chat route without the key check, for the admin
+// playground; the caller names the dashboard user with WithUser.
 //
 // Every request belongs to a user: the key's owner (from the Authenticator)
 // or the playground user. Before proxying, the gateway compares the tokens

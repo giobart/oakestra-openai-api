@@ -60,6 +60,29 @@ type Service struct {
 	NextInstanceNumber    int          `json:"next_instance_progressive_number"`
 }
 
+// LatestInstance returns the instance with the highest number, or nil.
+// Oakestra keeps replaced instances in the list, so only the newest one
+// describes the service's current attempt.
+func (s Service) LatestInstance() *Instance {
+	var latest *Instance
+	for i := range s.InstanceList {
+		if latest == nil || s.InstanceList[i].InstanceNumber > latest.InstanceNumber {
+			latest = &s.InstanceList[i]
+		}
+	}
+	return latest
+}
+
+// CurrentStatus returns the status and detail that describe the service
+// now. A rejected placement has no instance and leaves its verdict on the
+// service; once an instance exists, its status supersedes the service's.
+func (s Service) CurrentStatus() (status, detail string) {
+	if inst := s.LatestInstance(); inst != nil {
+		return inst.Status, inst.StatusDetail
+	}
+	return s.Status, s.StatusDetail
+}
+
 // Instance is one entry of Service.InstanceList.
 type Instance struct {
 	InstanceNumber  int       `json:"instance_number"`
@@ -162,6 +185,26 @@ type NodeResource struct {
 	// Active is computed by the abstractor from last_modified_timestamp.
 	Active       bool      `json:"active"`
 	LastModified Timestamp `json:"last_modified_timestamp"`
+}
+
+// Name is the node's name as direct constraints match it: candidate_name,
+// or the host name for a node engine that reported none.
+func (n NodeResource) Name() string {
+	if n.CandidateName != "" {
+		return n.CandidateName
+	}
+	return n.Host
+}
+
+// TotalMemoryMB estimates total memory from available memory and the used
+// percentage, since the node engine reports no total. It reads slightly
+// low, because "used" excludes buffers and cache that "available" also
+// leaves out.
+func (n NodeResource) TotalMemoryMB() int {
+	if n.MemoryPercent <= 0 || n.MemoryPercent >= 100 {
+		return n.MemoryMB
+	}
+	return int(math.Round(float64(n.MemoryMB) / (1 - n.MemoryPercent/100)))
 }
 
 // NodeResourceFields is the ?resources= value that makes the abstractor

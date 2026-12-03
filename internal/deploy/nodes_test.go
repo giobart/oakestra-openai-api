@@ -47,7 +47,7 @@ func TestNodes(t *testing.T) {
 		t.Errorf("refresh: %d nodes, want 3", len(nl.Nodes))
 	}
 	h.addNode("c1", oakestratest.NodeSpec{Name: "later"})
-	h.advance(11 * time.Second)
+	h.advance(nodeCacheTTL + time.Second)
 	if nl, _ := h.m.Nodes(t.Context()); len(nl.Nodes) != 4 {
 		t.Errorf("expired cache: %d nodes, want 4", len(nl.Nodes))
 	}
@@ -76,9 +76,9 @@ func TestTotalMemoryMB(t *testing.T) {
 		{1000, 0, 1000},
 		{1000, 100, 1000},
 	} {
-		got := totalMemoryMB(oakestra.NodeResource{MemoryMB: tt.available, MemoryPercent: tt.usedPct})
+		got := oakestra.NodeResource{MemoryMB: tt.available, MemoryPercent: tt.usedPct}.TotalMemoryMB()
 		if got != tt.want {
-			t.Errorf("totalMemoryMB(%d MB, %.1f%%) = %d, want %d", tt.available, tt.usedPct, got, tt.want)
+			t.Errorf("TotalMemoryMB(%d MB, %.1f%%) = %d, want %d", tt.available, tt.usedPct, got, tt.want)
 		}
 	}
 }

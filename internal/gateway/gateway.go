@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -259,7 +261,7 @@ func (g *Gateway) failed(e *ep) {
 	}
 }
 
-func (g *Gateway) candidate(e *ep) scheduler.Candidate {
+func candidate(e *ep) scheduler.Candidate {
 	return scheduler.Candidate{
 		DeploymentID: e.DeploymentID,
 		Model:        e.ModelName,
@@ -271,10 +273,10 @@ func (g *Gateway) candidate(e *ep) scheduler.Candidate {
 	}
 }
 
-func (g *Gateway) candidates(eps []*ep) []scheduler.Candidate {
+func candidates(eps []*ep) []scheduler.Candidate {
 	out := make([]scheduler.Candidate, len(eps))
 	for i, e := range eps {
-		out[i] = g.candidate(e)
+		out[i] = candidate(e)
 	}
 	return out
 }
@@ -295,16 +297,18 @@ func order(eps []*ep, ranked []scheduler.Candidate) []*ep {
 	return out
 }
 
-// rank orders eps for r. Explicit models always use least-inflight; "auto"
-// asks the configured strategy under a time budget and falls back to
-// least-inflight on error, timeout or an empty answer.
-func (g *Gateway) rank(ctx context.Context, r scheduler.Request, eps []*ep, auto bool) []*ep {
-	cands := g.candidates(eps)
-	if !auto {
+// rank orders eps for a request to api. Explicit models always use
+// least-inflight; "auto" asks the configured strategy under a time budget
+// and falls back to least-inflight on error, timeout or an empty answer.
+func (g *Gateway) rank(ctx context.Context, api string, fields map[string]json.RawMessage, h http.Header, eps []*ep, auto bool) []*ep {
+	cands := candidates(eps)
+	strat := *g.strategy.Load()
+	// The built-in least-inflight strategy ignores the request and cannot
+	// fail or stall, so it skips decoding the prompt and the guarded call.
+	if !auto || strat.Name() == scheduler.LeastInflight {
 		return order(eps, scheduler.RankLeastInflight(cands))
 	}
-	strat := *g.strategy.Load()
-	ranked, err := g.runStrategy(ctx, strat, r, cands)
+	ranked, err := g.runStrategy(ctx, strat, buildRequest(api, fields, h), cands)
 	if err == nil {
 		if out := order(eps, ranked); len(out) > 0 {
 			return out
@@ -316,11 +320,10 @@ func (g *Gateway) rank(ctx context.Context, r scheduler.Request, eps []*ep, auto
 	return order(eps, scheduler.RankLeastInflight(cands))
 }
 
-type strategyError string
-
-func (e strategyError) Error() string { return string(e) }
-
-const errNoCandidates = strategyError("strategy returned no usable candidates")
+var (
+	errNoCandidates     = errors.New("strategy returned no usable candidates")
+	errStrategyPanicked = errors.New("strategy panicked")
+)
 
 // runStrategy enforces the time budget even for a strategy that ignores its
 // context, and keeps a panicking strategy from taking the request down.
@@ -335,7 +338,7 @@ func (g *Gateway) runStrategy(ctx context.Context, s scheduler.Strategy, r sched
 	go func() {
 		defer func() {
 			if p := recover(); p != nil {
-				ch <- result{err: strategyError("strategy panicked")}
+				ch <- result{err: errStrategyPanicked}
 			}
 		}()
 		out, err := s.Rank(ctx, r, c)

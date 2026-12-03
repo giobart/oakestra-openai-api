@@ -28,7 +28,8 @@
 //   - Listing all applications needs the ADMIN role; a service account
 //     lists its own with GET /api/user/{name} (for its _id) and then
 //     GET /api/applications/{_id}.
-//   - Deleting a missing service answers 500, not 404.
+//   - Deleting a missing service answers 500, not 404; DeleteService
+//     confirms with a GET and reports success.
 //   - Direct placement constraints match candidate_name: "cluster" is the
 //     cluster's name, "node" the node's name (hostname), not their ids.
 //   - The SLA "virtualization" value is "container"; Oakestra stores it as

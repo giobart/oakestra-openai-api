@@ -16,8 +16,8 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
 
-// probeTimeout bounds one engine probe request. Probes run one after the
-// other inside a tick, so a black-holed node must not stall the loop.
+// probeTimeout bounds one engine probe request, so a black-holed node
+// cannot hold up the tick that probes it.
 const probeTimeout = 5 * time.Second
 
 // Options are the dependencies of a Manager.
@@ -182,17 +182,12 @@ func (m *Manager) publish(ctx context.Context, force bool) {
 }
 
 func (m *Manager) endpoints(ctx context.Context) ([]Endpoint, error) {
-	rows, err := m.db.QueryContext(ctx, rowSelect+` WHERE d.state = ? ORDER BY d.id`, StateReady)
+	rows, err := m.queryRows(ctx, `WHERE d.state = ?`, StateReady)
 	if err != nil {
-		return nil, fmt.Errorf("deploy: list endpoints: %w", err)
+		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	out := []Endpoint{}
-	for rows.Next() {
-		r, err := scanRow(rows)
-		if err != nil {
-			return nil, err
-		}
+	out := make([]Endpoint, 0, len(rows))
+	for _, r := range rows {
 		out = append(out, Endpoint{
 			DeploymentID: r.ID,
 			ModelID:      r.ModelID,
@@ -204,9 +199,6 @@ func (m *Manager) endpoints(ctx context.Context) ([]Endpoint, error) {
 			BaseURL:      r.baseURL(),
 			EngineKey:    r.engineKey,
 		})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("deploy: list endpoints: %w", err)
 	}
 	return out, nil
 }

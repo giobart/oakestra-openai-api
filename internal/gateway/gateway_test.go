@@ -498,7 +498,7 @@ func TestSetEndpointsKeepsCounters(t *testing.T) {
 	if d1.inflight.Load() != 3 || d1.ttftNS.Load() != int64(40*time.Millisecond) || d3.inflight.Load() != 0 {
 		t.Fatalf("d1=%d/%d d3=%d", d1.inflight.Load(), d1.ttftNS.Load(), d3.inflight.Load())
 	}
-	c := g.candidate(d1)
+	c := candidate(d1)
 	if c.InFlight != 3 || c.TTFT != 40*time.Millisecond || c.Model != "llama" || c.Node != "node-d1" {
 		t.Fatalf("candidate %+v", c)
 	}

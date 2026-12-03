@@ -28,9 +28,6 @@ type meResponse struct {
 func (a *API) me(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	u, _ := auth.UserFrom(ctx)
-	if u.Roles == nil {
-		u.Roles = []string{}
-	}
 	can, err := a.opts.Access.CanUse(ctx, u)
 	if err != nil {
 		httpx.WriteError(w, r, err)
@@ -41,7 +38,7 @@ func (a *API) me(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
-	used, err := a.usedTokens(ctx, u.Name, limit.Duration)
+	used, err := a.opts.Usage.UsedTokens(ctx, u.Name, limit.Duration)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -52,11 +49,12 @@ func (a *API) me(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *API) usedTokens(ctx context.Context, username string, window time.Duration) (int64, error) {
-	if a.opts.Usage == nil {
-		return 0, nil
-	}
-	return a.opts.Usage.UsedTokens(ctx, username, window)
+// defaultWindow is the window of the default quota, which the access page
+// reports usage over. An unknown window falls back to zero, as the access
+// store never saves one.
+func defaultWindow(q auth.QuotaDefault) time.Duration {
+	d, _ := auth.WindowDuration(q.Window)
+	return d
 }
 
 type accessUser struct {
@@ -89,12 +87,9 @@ func (a *API) accessState(ctx context.Context) (accessResponse, error) {
 	if err != nil {
 		return accessResponse{}, err
 	}
-	used := map[string]int64{}
-	if a.opts.Usage != nil {
-		window, _ := auth.WindowDuration(quota.Window)
-		if used, err = a.opts.Usage.UsedTokensByUser(ctx, window); err != nil {
-			return accessResponse{}, err
-		}
+	used, err := a.opts.Usage.UsedTokensByUser(ctx, defaultWindow(quota))
+	if err != nil {
+		return accessResponse{}, err
 	}
 
 	byName := map[string]auth.Grant{}
@@ -169,7 +164,7 @@ func (a *API) putAccessUser(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
-	keys, err := a.opts.Keys.OwnerCounts(ctx)
+	keys, err := a.opts.Keys.OwnerCount(ctx, g.Username)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
@@ -179,19 +174,12 @@ func (a *API) putAccessUser(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
-	out := accessUser{Grant: g, Keys: keys[g.Username]}
-	if a.opts.Usage != nil {
-		// The uncached sum, like GET /access, so this answer does not seed
-		// the gateway's quota cache with a value the admin page computed.
-		window, _ := auth.WindowDuration(quota.Window)
-		used, err := a.opts.Usage.UsedTokensByUser(ctx, window)
-		if err != nil {
-			httpx.WriteError(w, r, err)
-			return
-		}
-		out.UsedTokens = used[g.Username]
+	used, err := a.opts.Usage.UsedTokensUncached(ctx, g.Username, defaultWindow(quota))
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, accessUser{Grant: g, Keys: keys, UsedTokens: used})
 }
 
 func (a *API) deleteAccessUser(w http.ResponseWriter, r *http.Request) {
@@ -211,7 +199,7 @@ type directoryResponse struct {
 // list them is not an error: the UI then lets the admin type a name.
 func (a *API) directory(w http.ResponseWriter, r *http.Request) {
 	out := directoryResponse{Users: []auth.DirectoryUser{}}
-	token, ok := auth.BearerToken(r)
+	token, ok := httpx.BearerToken(r)
 	if a.opts.AuthMode == config.AdminAuthNone || a.opts.Introspector == nil || !ok {
 		httpx.WriteJSON(w, http.StatusOK, out)
 		return

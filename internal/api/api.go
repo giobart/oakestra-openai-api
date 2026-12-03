@@ -48,10 +48,10 @@ type Options struct {
 	// Gateway gets the new strategy when the settings change.
 	Gateway StrategySetter
 	// Chat serves the playground's chat completions. Only users with access
-	// reach it, and the request context names them (gateway.WithUser). If
-	// nil, the route is not registered.
+	// reach it, and the request context names them (gateway.WithUser).
+	// Required.
 	Chat http.HandlerFunc
-	// Usage serves the Usage page. If nil, the route is not registered.
+	// Usage serves the Usage page and the quota figures. Required.
 	Usage UsageReader
 	// SchedulerDeps is handed to every strategy built from the settings.
 	SchedulerDeps scheduler.Deps
@@ -91,40 +91,35 @@ func New(o Options) *API {
 // Handler serves every route below Prefix.
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
-	read := func(pattern string, h http.HandlerFunc) {
-		mux.Handle(pattern, h)
-	}
 	write := func(pattern string, h http.HandlerFunc) {
 		mux.Handle(pattern, auth.RequireAdmin(h))
 	}
 
-	read("GET "+Prefix+"/me", a.me)
-	read("GET "+Prefix+"/overview", a.overview)
+	mux.HandleFunc("GET "+Prefix+"/me", a.me)
+	mux.HandleFunc("GET "+Prefix+"/overview", a.overview)
 
-	read("GET "+Prefix+"/models", a.listModels)
+	mux.HandleFunc("GET "+Prefix+"/models", a.listModels)
 	write("POST "+Prefix+"/models", a.createModel)
-	read("GET "+Prefix+"/models/{id}", a.getModel)
+	mux.HandleFunc("GET "+Prefix+"/models/{id}", a.getModel)
 	write("PATCH "+Prefix+"/models/{id}", a.updateModel)
 	write("DELETE "+Prefix+"/models/{id}", a.deleteModel)
 
-	read("GET "+Prefix+"/nodes", a.nodes)
+	mux.HandleFunc("GET "+Prefix+"/nodes", a.nodes)
 
-	read("GET "+Prefix+"/deployments", a.listDeployments)
+	mux.HandleFunc("GET "+Prefix+"/deployments", a.listDeployments)
 	write("POST "+Prefix+"/deployments", a.createDeployment)
 	write("DELETE "+Prefix+"/deployments/{id}", a.deleteDeployment)
 	write("POST "+Prefix+"/deployments/{id}/retry", a.retryDeployment)
 
 	// Keys are per user: the handlers scope them to the caller unless the
 	// caller is an admin.
-	read("GET "+Prefix+"/keys", a.listKeys)
+	mux.HandleFunc("GET "+Prefix+"/keys", a.listKeys)
 	mux.Handle("POST "+Prefix+"/keys", a.opts.Access.RequireAccess(http.HandlerFunc(a.createKey)))
-	read("DELETE "+Prefix+"/keys/{id}", a.deleteKey)
+	mux.HandleFunc("DELETE "+Prefix+"/keys/{id}", a.deleteKey)
 
-	if a.opts.Usage != nil {
-		read("GET "+Prefix+"/usage", a.usage)
-	}
+	mux.HandleFunc("GET "+Prefix+"/usage", a.usage)
 
-	read("GET "+Prefix+"/settings", a.getSettings)
+	mux.HandleFunc("GET "+Prefix+"/settings", a.getSettings)
 	write("PUT "+Prefix+"/settings", a.putSettings)
 
 	// Admin only, reads included: they reveal other users' grants and usage.
@@ -136,9 +131,7 @@ func (a *API) Handler() http.Handler {
 
 	// It runs inference without an API key, so it needs access like a key
 	// does, and the user's quota applies.
-	if a.opts.Chat != nil {
-		mux.Handle("POST "+Prefix+"/playground/chat/completions", a.opts.Access.RequireAccess(http.HandlerFunc(a.playground)))
-	}
+	mux.Handle("POST "+Prefix+"/playground/chat/completions", a.opts.Access.RequireAccess(http.HandlerFunc(a.playground)))
 
 	// The catch-all also takes requests whose path exists with another
 	// method; a JSON 404 is more useful to the UI than net/http's plain 405.
@@ -173,6 +166,18 @@ type overview struct {
 
 func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// The Oakestra check can take its whole timeout while Oakestra is down,
+	// so it runs beside the local counts rather than after them.
+	oak := make(chan oakestraStatus, 1)
+	go func() {
+		checkCtx, cancel := context.WithTimeout(ctx, oakestraCheckTimeout)
+		defer cancel()
+		if err := a.opts.Deploy.CheckOakestra(checkCtx); err != nil {
+			oak <- oakestraStatus{Error: err.Error()}
+			return
+		}
+		oak <- oakestraStatus{Reachable: true}
+	}()
 	counts, err := a.opts.Deploy.Counts(ctx)
 	if err != nil {
 		httpx.WriteError(w, r, err)
@@ -192,14 +197,7 @@ func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Deployments.Total = counts.Deployments
 	out.Deployments.Ready = counts.Ready
-
-	checkCtx, cancel := context.WithTimeout(ctx, oakestraCheckTimeout)
-	defer cancel()
-	if err := a.opts.Deploy.CheckOakestra(checkCtx); err != nil {
-		out.Oakestra.Error = err.Error()
-	} else {
-		out.Oakestra.Reachable = true
-	}
+	out.Oakestra = <-oak
 	httpx.WriteJSON(w, http.StatusOK, out)
 }
 

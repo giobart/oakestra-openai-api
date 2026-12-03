@@ -63,7 +63,7 @@ function useBoard(): Board {
 // where each one runs when the canvas is zoomed out.
 const HUES = [212, 152, 32, 282, 352, 182, 52, 322];
 
-export function modelColor(modelId: string): string {
+function modelColor(modelId: string): string {
   let hash = 0;
   for (const char of modelId) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
   return `hsl(${HUES[hash % HUES.length]} 70% 50%)`;
@@ -135,10 +135,10 @@ export function dragProps(enabled: boolean, label: string, onStart: () => void, 
 // placeholder when the node is empty, so it is max(n, 1) * 36 + (max(n, 1) - 1) * 6.
 // Folding the missing last gap into the base gives 114 - 6 + max(n, 1) * 42.
 // Drag feedback is an absolutely positioned overlay, so a drag never changes a card's height.
-export const CARD_WIDTH = 300;
+const CARD_WIDTH = 300;
 const CARD_BASE_HEIGHT = 108;
 const SLOT_HEIGHT = 42;
-export const cardHeight = (slots: number) => CARD_BASE_HEIGHT + Math.max(slots, 1) * SLOT_HEIGHT;
+const cardHeight = (slots: number) => CARD_BASE_HEIGHT + Math.max(slots, 1) * SLOT_HEIGHT;
 
 export const GRAB = 'oai:cursor-grab oai:active:cursor-grabbing';
 
@@ -156,18 +156,25 @@ function Meter({ label, value, used }: { label: string; value: string; used: num
   );
 }
 
-/** "new" or "to remove": how a staged slot differs from what runs today. */
-function DiffTag({ kind }: { kind: 'added' | 'removing' }) {
-  const added = kind === 'added';
+/** A plus or minus pill for a staged change; the canvas and the apply bar size it apart. */
+export function DiffBadge({
+  added,
+  className,
+  children,
+}: {
+  added: boolean;
+  className: string;
+  children: React.ReactNode;
+}) {
   const Icon = added ? PlusIcon : MinusIcon;
   return (
     <span
-      className={`oai:inline-flex oai:shrink-0 oai:items-center oai:gap-0.5 oai:rounded-sm oai:px-1.5 oai:text-xs oai:leading-5 oai:font-medium ${
+      className={`oai:inline-flex oai:items-center oai:gap-0.5 oai:px-1.5 oai:text-xs ${
         added ? 'oai:bg-success/12 oai:text-success' : 'oai:bg-destructive/10 oai:text-destructive'
-      }`}
+      } ${className}`}
     >
       <Icon aria-hidden className="oai:size-3" />
-      {added ? 'new' : 'to remove'}
+      {children}
     </span>
   );
 }
@@ -209,7 +216,13 @@ function SlotChip({ node, slot }: { node: Node; slot: Slot }) {
         {name}
       </span>
       {slot.kind !== 'deployed' ? (
-        <DiffTag kind={slot.kind} />
+        // How a staged slot differs from what runs today.
+        <DiffBadge
+          added={slot.kind === 'added'}
+          className="oai:shrink-0 oai:rounded-sm oai:leading-5 oai:font-medium"
+        >
+          {slot.kind === 'added' ? 'new' : 'to remove'}
+        </DiffBadge>
       ) : deployed?.state === 'failed' && deployed.error ? (
         // A title attribute never reaches keyboard and touch users, so the error gets a
         // focusable trigger.
@@ -444,7 +457,7 @@ interface Box {
   height: number;
 }
 
-export type BoardItem =
+type BoardItem =
   | (Box & { kind: 'cluster'; name: string; workers: number })
   | (Box & { kind: 'worker'; node: Node });
 

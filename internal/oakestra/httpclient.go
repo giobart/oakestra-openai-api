@@ -286,12 +286,17 @@ func (c *HTTPClient) ListServices(ctx context.Context, appID string) ([]Service,
 
 // DeleteService implements Client. The system manager answers 500 "Job
 // not deleted" for a service that does not exist, so a 500 is checked with
-// a GET before it is reported.
+// a GET, and a service that is gone counts as deleted. A plain 404 means
+// the same: callers rely on a missing service never being an error, or a
+// deployment could stay in deleting forever.
 func (c *HTTPClient) DeleteService(ctx context.Context, serviceID string) error {
 	err := c.call(ctx, "delete service", http.MethodDelete, c.serviceURL(serviceID), nil, nil)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
 	if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.Status == http.StatusInternalServerError {
 		if _, getErr := c.GetService(ctx, serviceID); errors.Is(getErr, ErrNotFound) {
-			return getErr
+			return nil
 		}
 	}
 	return err

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"sync"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
@@ -30,30 +31,39 @@ func (m *Manager) tick(ctx context.Context) {
 	// Engines that take traffic are probed first: their steps only talk to
 	// the engine, so a slow Oakestra cannot delay taking a dead one out of
 	// rotation.
-	isServing := func(r row) bool { return r.State == StateReady || r.State == StateUnhealthy }
-	serving := make(map[string]bool)
-	for _, first := range []bool{true, false} {
-		for _, r := range rows {
-			if ctx.Err() != nil {
-				return
-			}
-			if isServing(r) != first {
-				continue
-			}
-			if first {
-				serving[r.ID] = true
-			}
-			m.step(ctx, r)
+	var serving, rest []row
+	for _, r := range rows {
+		if r.State == StateReady || r.State == StateUnhealthy {
+			serving = append(serving, r)
+		} else {
+			rest = append(rest, r)
 		}
 	}
+	probes := m.probeAll(ctx, serving)
+	alive := make(map[string]bool, len(serving))
+	for i, r := range serving {
+		if ctx.Err() != nil {
+			return
+		}
+		alive[r.ID] = true
+		m.stepServing(ctx, r, probes[i])
+	}
+	for _, r := range rest {
+		if ctx.Err() != nil {
+			return
+		}
+		m.step(ctx, r)
+	}
 	for id := range m.probeFailures {
-		if !serving[id] {
+		if !alive[id] {
 			delete(m.probeFailures, id)
 		}
 	}
 	m.publish(ctx, false)
 }
 
+// step advances a deployment that is not serving; serving ones are
+// handled by tick, which probes them together.
 func (m *Manager) step(ctx context.Context, r row) {
 	switch r.State {
 	case StatePending:
@@ -62,11 +72,8 @@ func (m *Manager) step(ctx context.Context, r row) {
 		m.stepScheduling(ctx, r)
 	case StateStarting:
 		m.stepStarting(ctx, r)
-	case StateReady, StateUnhealthy:
-		m.stepServing(ctx, r)
 	case StateDeleting:
 		m.stepDeleting(ctx, r)
-	case StateFailed:
 	default:
 		m.log.Warn("deploy: deployment in unknown state", "deployment", r.ID, "state", r.State)
 	}
@@ -82,74 +89,10 @@ func (m *Manager) stepPending(ctx context.Context, r row) {
 		m.note(ctx, r, err.Error())
 		return
 	}
-	var svc *oakestra.Service
-	if r.serviceID == "" {
-		appID, err := m.application(ctx)
-		if err != nil {
-			m.note(ctx, r, err.Error())
-			return
-		}
-		services, err := m.oak.ListServices(ctx, appID)
-		if errors.Is(err, oakestra.ErrNotFound) {
-			// The application was deleted behind our back; ensure it again.
-			m.forgetApplication(ctx)
-		}
-		if err != nil {
-			m.note(ctx, r, err.Error())
-			return
-		}
-		for i := range services {
-			if services[i].MicroserviceName == r.serviceName {
-				svc = &services[i]
-				m.log.Info("deploy: adopting existing service", "deployment", r.ID, "service", svc.ID)
-				break
-			}
-		}
-		if svc == nil {
-			node, err := m.placementNode(ctx, r)
-			if err != nil {
-				m.note(ctx, r, err.Error())
-				return
-			}
-			ms, err := oakestra.BuildMicroservice(m.serviceSpec(r, mod, node))
-			if err != nil {
-				m.transition(ctx, r, StateFailed, err.Error())
-				return
-			}
-			id, err := m.oak.CreateService(ctx, appID, ms)
-			if err != nil {
-				if errors.Is(err, oakestra.ErrInvalid) {
-					m.transition(ctx, r, StateFailed, err.Error())
-				} else {
-					m.note(ctx, r, err.Error())
-				}
-				return
-			}
-			svc = &oakestra.Service{ID: id}
-		}
-		if err := m.setServiceID(ctx, r.ID, svc.ID); err != nil {
-			m.note(ctx, r, err.Error())
-			return
-		}
-		r.serviceID = svc.ID
-	} else {
-		s, err := m.oak.GetService(ctx, r.serviceID)
-		if errors.Is(err, oakestra.ErrNotFound) {
-			// Removed in Oakestra since; the next tick creates it anew.
-			if err := m.setServiceID(ctx, r.ID, ""); err != nil {
-				m.note(ctx, r, err.Error())
-				return
-			}
-			m.note(ctx, r, fmt.Sprintf("service %s disappeared from Oakestra; creating it again", r.serviceID))
-			return
-		}
-		if err != nil {
-			m.note(ctx, r, err.Error())
-			return
-		}
-		svc = &s
+	svc, ok := m.ensureService(ctx, &r, mod)
+	if !ok {
+		return
 	}
-
 	// An instance or a scheduling verdict means DeployInstance already ran
 	// before a crash; asking again would place a second engine.
 	if len(svc.InstanceList) == 0 && !isFailure(svc.Status) {
@@ -159,6 +102,82 @@ func (m *Manager) stepPending(ctx context.Context, r row) {
 		}
 	}
 	m.transition(ctx, r, StateScheduling, "")
+}
+
+// ensureService returns r's service and stores its id in r. A row without
+// an id adopts the service with its name or creates one. It records the
+// outcome itself and reports false when the step cannot go on.
+func (m *Manager) ensureService(ctx context.Context, r *row, mod Model) (oakestra.Service, bool) {
+	if r.serviceID != "" {
+		svc, err := m.oak.GetService(ctx, r.serviceID)
+		if errors.Is(err, oakestra.ErrNotFound) {
+			// Removed in Oakestra since; the next tick creates it anew.
+			if err := m.setServiceID(ctx, r.ID, ""); err != nil {
+				m.note(ctx, *r, err.Error())
+				return oakestra.Service{}, false
+			}
+			m.note(ctx, *r, fmt.Sprintf("service %s disappeared from Oakestra; creating it again", r.serviceID))
+			return oakestra.Service{}, false
+		}
+		if err != nil {
+			m.note(ctx, *r, err.Error())
+			return oakestra.Service{}, false
+		}
+		return svc, true
+	}
+
+	appID, err := m.application(ctx)
+	if err != nil {
+		m.note(ctx, *r, err.Error())
+		return oakestra.Service{}, false
+	}
+	found, err := m.servicesNamed(ctx, appID, r.serviceName)
+	if err != nil {
+		m.note(ctx, *r, err.Error())
+		return oakestra.Service{}, false
+	}
+	var svc oakestra.Service
+	if len(found) > 0 {
+		svc = found[0]
+		m.log.Info("deploy: adopting existing service", "deployment", r.ID, "service", svc.ID)
+	} else {
+		id, ok := m.createService(ctx, *r, mod, appID)
+		if !ok {
+			return oakestra.Service{}, false
+		}
+		svc.ID = id
+	}
+	if err := m.setServiceID(ctx, r.ID, svc.ID); err != nil {
+		m.note(ctx, *r, err.Error())
+		return oakestra.Service{}, false
+	}
+	r.serviceID = svc.ID
+	return svc, true
+}
+
+// createService creates r's service and returns its id. Like
+// ensureService, it records a failure itself and then reports false.
+func (m *Manager) createService(ctx context.Context, r row, mod Model, appID string) (string, bool) {
+	node, err := m.placementNode(ctx, r)
+	if err != nil {
+		m.note(ctx, r, err.Error())
+		return "", false
+	}
+	ms, err := oakestra.BuildMicroservice(m.serviceSpec(r, mod, node))
+	if err != nil {
+		m.transition(ctx, r, StateFailed, err.Error())
+		return "", false
+	}
+	id, err := m.oak.CreateService(ctx, appID, ms)
+	switch {
+	case errors.Is(err, oakestra.ErrInvalid):
+		m.transition(ctx, r, StateFailed, err.Error())
+		return "", false
+	case err != nil:
+		m.note(ctx, r, err.Error())
+		return "", false
+	}
+	return id, true
 }
 
 func (m *Manager) stepScheduling(ctx context.Context, r row) {
@@ -171,7 +190,7 @@ func (m *Manager) stepScheduling(ctx context.Context, r row) {
 		m.note(ctx, r, err.Error())
 		return
 	}
-	if inst := latestInstance(svc); inst != nil && inst.Status == oakestra.StatusRunning {
+	if inst := svc.LatestInstance(); inst != nil && inst.Status == oakestra.StatusRunning {
 		m.transition(ctx, r, StateStarting, "")
 		return
 	}
@@ -181,7 +200,7 @@ func (m *Manager) stepScheduling(ctx context.Context, r row) {
 	}
 	if waited := m.now().Sub(r.stateSince); waited > m.cfg.ScheduleTimeout {
 		m.transition(ctx, r, StateFailed, fmt.Sprintf("Oakestra did not report the engine running within %s (status %q)",
-			m.cfg.ScheduleTimeout, serviceStatus(svc)))
+			m.cfg.ScheduleTimeout, currentStatus(svc)))
 		return
 	}
 	m.note(ctx, r, "")
@@ -213,10 +232,10 @@ func (m *Manager) stepStarting(ctx context.Context, r row) {
 	m.note(ctx, r, perr.Error())
 }
 
-// stepServing probes a ready or unhealthy engine. Neither state deletes or
-// redeploys anything; unhealthy only takes the engine out of routing.
-func (m *Manager) stepServing(ctx context.Context, r row) {
-	err := m.probeEngine(ctx, r)
+// stepServing applies the probe result of a ready or unhealthy engine.
+// Neither state deletes or redeploys anything; unhealthy only takes the
+// engine out of routing.
+func (m *Manager) stepServing(ctx context.Context, r row, err error) {
 	if err == nil {
 		delete(m.probeFailures, r.ID)
 		if r.State == StateUnhealthy {
@@ -240,7 +259,7 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 		// CreateService may have succeeded without the id reaching the row
 		// (a timeout after the server did the work, or a crash). Look the
 		// service up by its deterministic name so it is not left behind.
-		found, err := m.servicesNamed(ctx, r.serviceName)
+		found, err := m.orphanedServices(ctx, r.serviceName)
 		if err != nil {
 			m.note(ctx, r, err.Error())
 			return
@@ -248,7 +267,7 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 		ids = found
 	}
 	for _, id := range ids {
-		if err := m.oak.DeleteService(ctx, id); err != nil && !errors.Is(err, oakestra.ErrNotFound) {
+		if err := m.oak.DeleteService(ctx, id); err != nil {
 			m.note(ctx, r, err.Error())
 			return
 		}
@@ -262,37 +281,41 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 	m.log.Info("deploy: deployment removed", "deployment", r.ID, "model", r.ModelName)
 }
 
-// servicesNamed returns the ids of the application's services called name.
-// It never creates the application: as long as none was ever ensured, no
-// service can exist, and a deployment removed before its first step goes
-// away without needing Oakestra.
-func (m *Manager) servicesNamed(ctx context.Context, name string) ([]string, error) {
-	appID := m.appID
-	if appID == "" {
-		id, _, err := store.GetSettingAs[string](ctx, m.db, store.SettingOakestraAppID)
-		if err != nil {
-			return nil, err
-		}
-		appID = id
+// orphanedServices returns the ids of services called name that no row
+// recorded. It never creates the application: as long as none was ever
+// ensured, no service can exist, and a deployment removed before its first
+// step goes away without needing Oakestra.
+func (m *Manager) orphanedServices(ctx context.Context, name string) ([]string, error) {
+	appID, err := m.knownApplication(ctx)
+	if err != nil || appID == "" {
+		return nil, err
 	}
-	if appID == "" {
-		return nil, nil
-	}
-	services, err := m.oak.ListServices(ctx, appID)
+	services, err := m.servicesNamed(ctx, appID, name)
 	if errors.Is(err, oakestra.ErrNotFound) {
-		m.forgetApplication(ctx)
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
-	for _, s := range services {
-		if s.MicroserviceName == name {
-			ids = append(ids, s.ID)
-		}
+	ids := make([]string, len(services))
+	for i, s := range services {
+		ids[i] = s.ID
 	}
 	return ids, nil
+}
+
+// servicesNamed returns the application's services called name. When the
+// application was deleted behind our back it forgets the id, so the next
+// application call ensures it again, and returns oakestra.ErrNotFound.
+func (m *Manager) servicesNamed(ctx context.Context, appID, name string) ([]oakestra.Service, error) {
+	services, err := m.oak.ListServices(ctx, appID)
+	if errors.Is(err, oakestra.ErrNotFound) {
+		m.forgetApplication(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(services, func(s oakestra.Service) bool { return s.MicroserviceName != name }), nil
 }
 
 // placementNode returns the node r is pinned to, for the parts of the SLA
@@ -339,16 +362,8 @@ func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec 
 // application returns the id of the Oakestra application that owns every
 // engine service, creating the application on first use.
 func (m *Manager) application(ctx context.Context) (string, error) {
-	if m.appID != "" {
-		return m.appID, nil
-	}
-	id, ok, err := store.GetSettingAs[string](ctx, m.db, store.SettingOakestraAppID)
-	if err != nil {
-		return "", err
-	}
-	if ok && id != "" {
-		m.appID = id
-		return id, nil
+	if id, err := m.knownApplication(ctx); err != nil || id != "" {
+		return id, err
 	}
 	app, err := oakestra.NewApplication(m.cfg.AppName, m.cfg.AppNS, "LLM engines of the openai-api addon")
 	if err != nil {
@@ -363,6 +378,20 @@ func (m *Manager) application(ctx context.Context) (string, error) {
 	}
 	m.appID = info.ApplicationID
 	return m.appID, nil
+}
+
+// knownApplication returns the application id from memory or the
+// settings, or "" when no application was ensured yet.
+func (m *Manager) knownApplication(ctx context.Context) (string, error) {
+	if m.appID != "" {
+		return m.appID, nil
+	}
+	id, _, err := store.GetSettingAs[string](ctx, m.db, store.SettingOakestraAppID)
+	if err != nil {
+		return "", err
+	}
+	m.appID = id
+	return id, nil
 }
 
 func (m *Manager) forgetApplication(ctx context.Context) {
@@ -423,6 +452,27 @@ func (m *Manager) note(ctx context.Context, r row, errText string) {
 	}
 }
 
+// probeConcurrency bounds how many engines are probed at once. A probe
+// that hangs costs up to probeTimeout per path, so probing in turn would
+// let a few black-holed engines stall the whole tick.
+const probeConcurrency = 8
+
+// probeAll probes rs concurrently; the result for rs[i] is at index i.
+func (m *Manager) probeAll(ctx context.Context, rs []row) []error {
+	errs := make([]error, len(rs))
+	sem := make(chan struct{}, probeConcurrency)
+	var wg sync.WaitGroup
+	for i, r := range rs {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			errs[i] = m.probeEngine(ctx, r)
+		})
+	}
+	wg.Wait()
+	return errs
+}
+
 // probeEngine checks /health and /v1/models with the engine key. vLLM
 // answers /health before the model is registered, and /v1/models also
 // proves the key is accepted.
@@ -456,24 +506,9 @@ func (m *Manager) probeGet(ctx context.Context, url, key string) error {
 	return nil
 }
 
-func latestInstance(s oakestra.Service) *oakestra.Instance {
-	var latest *oakestra.Instance
-	for i := range s.InstanceList {
-		if latest == nil || s.InstanceList[i].InstanceNumber > latest.InstanceNumber {
-			latest = &s.InstanceList[i]
-		}
-	}
-	return latest
-}
-
-// failureReason returns why Oakestra gave up on the engine, or "". A
-// rejected placement has no instance and the verdict on the service, a
-// dead container shows on its instance.
+// failureReason returns why Oakestra gave up on the engine, or "".
 func failureReason(s oakestra.Service) string {
-	status, detail := s.Status, s.StatusDetail
-	if inst := latestInstance(s); inst != nil {
-		status, detail = inst.Status, inst.StatusDetail
-	}
+	status, detail := s.CurrentStatus()
 	if !isFailure(status) {
 		return ""
 	}
@@ -483,11 +518,9 @@ func failureReason(s oakestra.Service) string {
 	return status + ": " + detail
 }
 
-func serviceStatus(s oakestra.Service) string {
-	if inst := latestInstance(s); inst != nil {
-		return inst.Status
-	}
-	return s.Status
+func currentStatus(s oakestra.Service) string {
+	status, _ := s.CurrentStatus()
+	return status
 }
 
 // isFailure reports whether status means the engine will not come up

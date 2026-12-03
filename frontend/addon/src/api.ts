@@ -1,13 +1,15 @@
 import { addonQueryKey, useAddonApi, useNotify, type AddonApi } from '@oakestra/dashboard-sdk';
 import {
   keepPreviousData,
-  queryOptions,
+  type QueryClient,
   useMutation,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { ADDON_ID } from 'virtual:oakestra-addon';
+
+import { isTransient } from './lib';
 
 import type {
   AccessSettings,
@@ -57,7 +59,12 @@ async function errorFrom(response: Response): Promise<BackendError> {
   );
 }
 
-async function request<T>(api: AddonApi, path: string, init: RequestInit = {}): Promise<T> {
+/**
+ * Sends a call and turns every failure into a BackendError, except an abort, which the caller
+ * started and expects back as it is. Gateway errors have `error.message` like the admin envelope,
+ * so errorFrom handles both.
+ */
+async function send(api: AddonApi, path: string, init: RequestInit = {}): Promise<Response> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
   let response: Response;
@@ -68,30 +75,12 @@ async function request<T>(api: AddonApi, path: string, init: RequestInit = {}): 
     throw new BackendError(0, 'network', 'The OpenAI API backend is not reachable.');
   }
   if (!response.ok) throw await errorFrom(response);
-  const text = await response.text();
-  return (text ? JSON.parse(text) : undefined) as T;
+  return response;
 }
 
-/**
- * Sends a playground chat completion and returns the raw response so the caller can read a
- * streamed answer as it arrives. Gateway errors have `error.message` like the admin envelope, so
- * errorFrom handles both.
- */
-async function chat(api: AddonApi, body: ChatRequest, signal?: AbortSignal): Promise<Response> {
-  let response: Response;
-  try {
-    response = await api.fetch('/v1/playground/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
-    });
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    throw new BackendError(0, 'network', 'The OpenAI API backend is not reachable.');
-  }
-  if (!response.ok) throw await errorFrom(response);
-  return response;
+async function request<T>(api: AddonApi, path: string, init: RequestInit = {}): Promise<T> {
+  const text = await (await send(api, path, init)).text();
+  return (text ? JSON.parse(text) : undefined) as T;
 }
 
 const jsonBody = (method: string, body: unknown): RequestInit => ({
@@ -144,7 +133,9 @@ export function createClient(api: AddonApi) {
       request<void>(api, `/v1/access/users/${encodeURIComponent(username)}`, { method: 'DELETE' }),
     directory: (signal?: AbortSignal) =>
       request<Directory>(api, '/v1/access/directory', { signal }),
-    chat: (body: ChatRequest, signal?: AbortSignal) => chat(api, body, signal),
+    // The raw response, so the playground can read a streamed answer as it arrives.
+    chat: (body: ChatRequest, signal?: AbortSignal) =>
+      send(api, '/v1/playground/chat/completions', { ...jsonBody('POST', body), signal }),
     usage: (filter: UsageFilter, signal?: AbortSignal) => {
       const params = new URLSearchParams({ range: filter.range, group_by: filter.groupBy });
       if (filter.apiKeyId) params.set('api_key_id', filter.apiKeyId);
@@ -165,7 +156,6 @@ const key = (...parts: string[]) => addonQueryKey(ADDON_ID, ...parts);
 
 const POLL_FAST_MS = 3_000;
 const POLL_SLOW_MS = 15_000;
-const TRANSIENT = new Set(['pending', 'scheduling', 'starting', 'deleting']);
 
 export const useMe = () => {
   const client = useClient();
@@ -204,6 +194,20 @@ export const useOverview = () => {
   });
 };
 
+/**
+ * Only the overview's public_url, which does not change while the server runs, so this shares the
+ * overview cache without polling it (the overview check calls Oakestra on every fetch).
+ */
+export const usePublicUrl = () => {
+  const client = useClient();
+  return useQuery({
+    queryKey: key('overview'),
+    queryFn: ({ signal }) => client.overview(signal),
+    staleTime: Infinity,
+    select: (overview) => overview.public_url,
+  });
+};
+
 export const useModels = () => {
   const client = useClient();
   return useQuery({ queryKey: key('models'), queryFn: ({ signal }) => client.models(signal) });
@@ -225,7 +229,7 @@ export const useDeployments = () => {
     queryFn: ({ signal }) => client.deployments(signal),
     // Poll quickly only while something is changing, so an idle page stays quiet.
     refetchInterval: (query) =>
-      query.state.data?.some((d) => TRANSIENT.has(d.state)) ? POLL_FAST_MS : POLL_SLOW_MS,
+      query.state.data?.some((d) => isTransient(d.state)) ? POLL_FAST_MS : POLL_SLOW_MS,
   });
 };
 
@@ -236,9 +240,7 @@ export const useKeys = () => {
 
 export const useSettings = () => {
   const client = useClient();
-  return useQuery(
-    queryOptions({ queryKey: key('settings'), queryFn: ({ signal }) => client.settings(signal) }),
-  );
+  return useQuery({ queryKey: key('settings'), queryFn: ({ signal }) => client.settings(signal) });
 };
 
 export const useAccess = () => {
@@ -246,12 +248,11 @@ export const useAccess = () => {
   return useQuery({ queryKey: key('access'), queryFn: ({ signal }) => client.access(signal) });
 };
 
-export const useDirectory = (enabled: boolean) => {
+export const useDirectory = () => {
   const client = useClient();
   return useQuery({
     queryKey: key('access', 'directory'),
     queryFn: ({ signal }) => client.directory(signal),
-    enabled,
     staleTime: 60_000,
   });
 };
@@ -267,6 +268,9 @@ export const useUsage = (filter: UsageFilter) => {
     refetchInterval: 60_000,
   });
 };
+
+const invalidate = (queryClient: QueryClient, parts: string[]) =>
+  Promise.all(parts.map((part) => queryClient.invalidateQueries({ queryKey: key(part) })));
 
 // A failed mutation is toasted by the shell's MutationCache with meta.errorMessage as the title.
 // Leave errorMessage out when the caller renders the failure itself, so it is not shown twice.
@@ -285,9 +289,7 @@ function useApiMutation<V, R>(
     mutationFn: (variables: V) => run(client, variables),
     meta: options.errorMessage ? { errorMessage: options.errorMessage } : { silent: true },
     onSuccess: async (result, variables) => {
-      await Promise.all(
-        options.invalidate.map((part) => queryClient.invalidateQueries({ queryKey: key(part) })),
-      );
+      await invalidate(queryClient, options.invalidate);
       if (options.success) notify.success(options.success(result, variables));
     },
   });
@@ -336,18 +338,8 @@ export const useRetryDeployment = () =>
 
 // The create dialog shows failures inline (it keeps the secret on screen), so it opts out of the
 // shell's error toast.
-export function useCreateKey() {
-  const client = useClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (name: string) => client.createKey(name),
-    meta: { silent: true },
-    onSuccess: () =>
-      Promise.all(
-        ['keys', 'overview'].map((part) => queryClient.invalidateQueries({ queryKey: key(part) })),
-      ),
-  });
-}
+export const useCreateKey = () =>
+  useApiMutation((c, name: string) => c.createKey(name), { invalidate: ['keys', 'overview'] });
 
 export const useDeleteKey = () =>
   useApiMutation((c, k: Key) => c.deleteKey(k.id), {
@@ -430,9 +422,7 @@ export function useSaveAccessUsers() {
     onSuccess: async (results) => {
       const saved = results.filter((r) => r.error === null).length;
       if (saved === 0) return;
-      await Promise.all(
-        ACCESS_INVALIDATE.map((part) => queryClient.invalidateQueries({ queryKey: key(part) })),
-      );
+      await invalidate(queryClient, ACCESS_INVALIDATE);
       notify.success(saved === 1 ? 'User saved' : `${saved} users saved`);
     },
   });

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -14,8 +13,9 @@ import (
 )
 
 // nodeCacheTTL keeps the nodes page from hitting every cluster's
-// abstractor on each refresh, while staying fresh enough to click through.
-const nodeCacheTTL = 10 * time.Second
+// abstractor on each refresh. It outlasts the UI's 15 second poll, or every
+// poll would miss; placing a deployment refreshes the list anyway.
+const nodeCacheTTL = 20 * time.Second
 
 // Node is a worker node as the placement UI shows it.
 type Node struct {
@@ -50,7 +50,7 @@ type NodeList struct {
 	failedClusters []string
 }
 
-// Nodes returns the node list, cached for about ten seconds.
+// Nodes returns the node list, cached for up to nodeCacheTTL.
 func (m *Manager) Nodes(ctx context.Context) (NodeList, error) {
 	return m.nodeList(ctx, false)
 }
@@ -79,8 +79,7 @@ func (m *Manager) nodeList(ctx context.Context, fresh bool) (NodeList, error) {
 func (m *Manager) fetchNodes(ctx context.Context) (NodeList, error) {
 	clusters, err := m.oak.ListClusters(ctx)
 	if err != nil {
-		return NodeList{}, &httpx.Error{Status: http.StatusServiceUnavailable, Code: httpx.CodeUnavailable,
-			Message: fmt.Sprintf("cannot list Oakestra clusters: %v", err), Err: err}
+		return NodeList{}, httpx.Unavailable("cannot list Oakestra clusters: %v", err).Wrap(err)
 	}
 	type result struct {
 		nodes []oakestra.NodeResource
@@ -112,23 +111,19 @@ func (m *Manager) fetchNodes(ctx context.Context) (NodeList, error) {
 }
 
 func (m *Manager) nodeView(cluster string, n oakestra.NodeResource) Node {
-	name := n.CandidateName
-	if name == "" {
-		name = n.Host
-	}
 	drivers := make([]string, 0, len(n.CSIDrivers))
 	for _, d := range n.CSIDrivers {
 		drivers = append(drivers, d.Name)
 	}
 	return Node{
 		Cluster:       cluster,
-		Name:          name,
+		Name:          n.Name(),
 		IP:            n.IP,
 		Architecture:  n.Architecture,
 		Active:        n.Active,
 		VCPUs:         n.VCPUs,
 		MemoryMB:      n.MemoryMB,
-		MemoryTotalMB: totalMemoryMB(n),
+		MemoryTotalMB: n.TotalMemoryMB(),
 		VGPUs:         n.VGPUs,
 		VRAMMB:        int(math.Round(n.VRAMMB)),
 		CSIDrivers:    drivers,
@@ -140,13 +135,6 @@ func (m *Manager) nodeView(cluster string, n oakestra.NodeResource) Node {
 // it has GPUs but reports no VRAM, which is what nvidia-smi's N/A memory
 // fields on a GB10 turn into.
 func (n Node) UnifiedMemory() bool { return n.VGPUs > 0 && n.VRAMMB == 0 }
-
-func totalMemoryMB(n oakestra.NodeResource) int {
-	if n.MemoryPercent <= 0 || n.MemoryPercent >= 100 {
-		return n.MemoryMB
-	}
-	return int(math.Round(float64(n.MemoryMB) / (1 - n.MemoryPercent/100)))
-}
 
 func (nl NodeList) find(cluster, node string) (Node, bool) {
 	for _, n := range nl.Nodes {

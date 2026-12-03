@@ -78,7 +78,7 @@ func run() error {
 		MaxBodyBytes: int64(cfg.MaxBodyBytes),
 		DebugHeaders: cfg.DebugHeaders,
 		Logger:       logger,
-		KnownModel:   knownModel(ctx, db),
+		KnownModel:   knownModel(ctx, mgr),
 		Usage:        usage,
 	})
 	deps := scheduler.Deps{Complete: gw.Complete, Logger: logger}
@@ -148,8 +148,7 @@ func publicHandler(gw *gateway.Gateway, db *store.DB, logger *slog.Logger) http.
 	mux.Handle("GET /healthz", httpx.Healthz(version))
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		if err := db.PingContext(r.Context()); err != nil {
-			httpx.WriteError(w, r, &httpx.Error{Status: http.StatusServiceUnavailable,
-				Code: httpx.CodeUnavailable, Message: "database unavailable", Err: err})
+			httpx.WriteError(w, r, httpx.Unavailable("database unavailable").Wrap(err))
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ready"})
@@ -174,12 +173,11 @@ func notFound(w http.ResponseWriter, r *http.Request) {
 // ready deployment (503). The gateway asks only when nothing is routable
 // for the name, so a primary-key lookup per such request is cheap enough
 // and never stale.
-func knownModel(ctx context.Context, db *store.DB) func(string) bool {
+func knownModel(ctx context.Context, mgr *deploy.Manager) func(string) bool {
 	return func(name string) bool {
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		var one int
-		err := db.QueryRowContext(ctx, `SELECT 1 FROM models WHERE name = ?`, name).Scan(&one)
+		_, err := mgr.GetModelByName(ctx, name)
 		return err == nil
 	}
 }

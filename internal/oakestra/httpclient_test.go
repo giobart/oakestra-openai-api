@@ -163,8 +163,8 @@ func TestServiceLifecycle(t *testing.T) {
 	if err := e.client.DeleteService(ctx, sid); err != nil {
 		t.Fatalf("DeleteService: %v", err)
 	}
-	if err := e.client.DeleteService(ctx, sid); !errors.Is(err, oakestra.ErrNotFound) {
-		t.Fatalf("DeleteService(missing) = %v, want ErrNotFound", err)
+	if err := e.client.DeleteService(ctx, sid); err != nil {
+		t.Fatalf("DeleteService(missing) = %v, want nil", err)
 	}
 	if _, err := e.client.GetService(ctx, sid); !errors.Is(err, oakestra.ErrNotFound) {
 		t.Fatalf("GetService(missing) = %v, want ErrNotFound", err)
