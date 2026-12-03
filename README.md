@@ -233,7 +233,8 @@ and waits for you.
 
 ## Configuration
 
-All variables are optional except the service account. Durations use Go syntax (`5s`, `15m`).
+All variables are optional except the service account, and in a p2p network that one is not used
+either. Durations use Go syntax (`5s`, `15m`).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -242,9 +243,11 @@ All variables are optional except the service account. Durations use Go syntax (
 | `OOA_PUBLIC_URL` | empty | Base URL clients use for `/v1`, shown in the UI. The UI falls back to its own origin. |
 | `OOA_DATA_DIR` | `/data` | Directory of the SQLite database. |
 | `OOA_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
-| `OOA_OAKESTRA_API` | `http://system_manager:10000` | System manager base URL. |
-| `OOA_OAKESTRA_USER` | none, required | Service account user. |
-| `OOA_OAKESTRA_PASSWORD` | none, required | Service account password. |
+| `ORCHESTRATION_PLANE` | empty | Set by Oakestra on every addon container: `root`, `cluster` or `p2p`. `p2p` switches the addon to the node API socket; anything else means the system manager. |
+| `OAKESTRA_API_SOCKET` | empty | Set by Oakestra in a p2p network: the Unix socket of the local node's API. Required when the plane is `p2p`. |
+| `OOA_OAKESTRA_API` | `http://system_manager:10000` | System manager base URL. Not used in a p2p network. |
+| `OOA_OAKESTRA_USER` | none, required | Service account user. Not used in a p2p network. |
+| `OOA_OAKESTRA_PASSWORD` | none, required | Service account password. Not used in a p2p network. |
 | `OOA_OAKESTRA_ORG` | empty | Organization name at login; empty means root. |
 | `OOA_CLUSTER_ABSTRACTOR_PORT` | `11012` | Port of each cluster's resource abstractor, reached at the cluster IP. |
 | `OOA_CLUSTER_ABSTRACTOR_OVERRIDES` | empty | Abstractor base URL per cluster name or id, as `name=url,name2=url2`, for clusters whose advertised IP is not reachable. |
@@ -262,8 +265,8 @@ All variables are optional except the service account. Durations use Go syntax (
 | `OOA_MAX_ATTEMPTS` | `3` | Candidates tried per request when connecting fails before any response. |
 | `OOA_MAX_BODY_BYTES` | `16MiB` | Cap for `/v1` request bodies. Plain bytes or a `KiB`/`MiB`/`GiB` suffix. |
 | `OOA_DEBUG_HEADERS` | `false` | Adds deployment and node headers to `/v1` responses. Reveals topology. |
-| `OOA_AUTH_URL` | `http://system_manager:10000/api` | API base used to validate dashboard tokens (`GET <url>/user/<sub>`). |
-| `OOA_ADMIN_AUTH` | `introspect` | `introspect`, or `none` which treats every admin request as Admin. Tests only. |
+| `OOA_AUTH_URL` | `http://system_manager:10000/api` | API base used to validate dashboard tokens (`GET <url>/user/<sub>`). Not used in a p2p network. |
+| `OOA_ADMIN_AUTH` | `introspect`, or `headers` in a p2p network | `introspect` validates the dashboard token with the system manager. `headers` takes the user from `X-Oakestra-User` and `X-Oakestra-Roles`, which a p2p node sets; it is refused outside a p2p network. `none` treats every admin request as Admin. Tests only. |
 
 The server logs a warning at start for `OOA_ADMIN_AUTH=none`, for Admin/Admin as service account
 and for `OOA_DEBUG_HEADERS=true`. `deploy/env.example` lists the same variables.
@@ -368,6 +371,40 @@ Add a test next to the file; strategies are plain functions over `Request` and `
    - Engines are published on host ports `18000-18999` (`OOA_ENGINE_PORT_RANGE`). Make them reachable
      from the root host and firewalled from everyone else.
 4. In the placement page, only nodes that advertise the modelpack driver can be chosen.
+
+### Running in a p2p network
+
+The same `oakestra-addon.json` installs in a p2p (clusterless) network: its `scope` lists `p2p`.
+On any node of the network:
+
+```sh
+sudo NodeEngine addons install oakestra-addon.json
+```
+
+What differs from a root orchestrator:
+
+- No service account. Oakestra sets `ORCHESTRATION_PLANE=p2p` and mounts a Unix socket of the
+  local node's API into the addon's containers (`OAKESTRA_API_SOCKET`). The addon deploys and
+  removes engines through it, and the node lets it change only the services it created. The
+  `OOA_OAKESTRA_*` and `OOA_AUTH_URL` values of the definition are ignored, so their placeholders
+  can stay.
+- The network is listed as one cluster named `p2p`. Nodes are named by their node id, because that
+  is what pins a service to a node there and host names need not be unique.
+- No token validation by the addon. The node that passes a request to the addon UI has verified the
+  user's token and names the user in `X-Oakestra-User` and `X-Oakestra-Roles`. The user list for
+  granting access is not available, so the admin types the user name.
+- An engine whose node is away is not failed by Oakestra: the service waits as `PENDING` and starts
+  when the node is back. The deployment fails here after `OOA_SCHEDULE_TIMEOUT` like any other
+  engine that does not come up; press Retry once the node is back.
+- The addon's own data volume lives on the node that hosts the `ooa` service. If that node is lost
+  the network starts the addon elsewhere with an empty database.
+- `OOA_PUBLIC_URL` and the client's base URL are the address of the node that hosts the `ooa`
+  service, port 8095. The dashboard UI and the admin API are relayed through the network and work
+  from a remote portal; the public `/v1` endpoint is not relayed, so clients must reach that node.
+- The same preparation of worker nodes applies (step 3 above). All nodes of the network must run a
+  node engine that supports pinning a service to a node (`direct` constraint) in p2p mode.
+
+This path has run only against a fake node in tests, not on a real p2p network.
 
 ### Known limitations
 

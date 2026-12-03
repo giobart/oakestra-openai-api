@@ -204,6 +204,56 @@ func TestMiddleware(t *testing.T) {
 	}
 }
 
+// In a p2p network the node names the user; no token is looked at and no
+// system manager is asked.
+func TestMiddlewareTakesTheUserFromTheNodeHeaders(t *testing.T) {
+	get := func(user, roles string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/admin/v1/me", http.NoBody)
+		r.Header.Set("Authorization", "Bearer "+jwt("mallory"))
+		if user != "" {
+			r.Header.Set(HeaderUser, user)
+		}
+		if roles != "" {
+			r.Header.Set(HeaderRoles, roles)
+		}
+		return r
+	}
+	rec := serve(t, config.AdminAuthHeaders, nil, true, get("alice", "Application_Provider, Admin"))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `{"name":"alice","roles":["Application_Provider","Admin"],"admin":true}`) {
+		t.Fatalf("admin: %d %s", rec.Code, rec.Body)
+	}
+	rec = serve(t, config.AdminAuthHeaders, nil, false, get("bob", ""))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `{"name":"bob","roles":[],"admin":false}`) {
+		t.Fatalf("user without roles: %d %s", rec.Code, rec.Body)
+	}
+	for _, tt := range []struct {
+		name        string
+		user, roles string
+		want        int
+	}{
+		{"no user", "", "Admin", 401},
+		{"blank user", "  ", "Admin", 401},
+		{"lesser role", "bob", "Organization_Admin,Application_Provider", 403},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+			Require(config.AdminAuthHeaders, nil)(RequireAdmin(h)).ServeHTTP(rec, get(tt.user, tt.roles))
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d (%s)", rec.Code, tt.want, rec.Body)
+			}
+		})
+	}
+	// Outside headers mode the headers mean nothing: a caller could set them.
+	r := get("alice", "Admin")
+	r.Header.Del("Authorization")
+	rec = httptest.NewRecorder()
+	Require(config.AdminAuthIntrospect, NewIntrospector("http://127.0.0.1:1/api", nil))(http.NotFoundHandler()).ServeHTTP(rec, r)
+	if rec.Code != 401 {
+		t.Fatalf("headers honoured in introspect mode: %d", rec.Code)
+	}
+}
+
 func TestRequireAdminWithoutUser(t *testing.T) {
 	rec := httptest.NewRecorder()
 	RequireAdmin(http.NotFoundHandler()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", http.NoBody))

@@ -22,9 +22,17 @@ const (
 	// AdminAuthIntrospect validates the dashboard token by calling
 	// GET {OOA_AUTH_URL}/user/<sub> with it.
 	AdminAuthIntrospect AdminAuthMode = "introspect"
+	// AdminAuthHeaders takes the user from the X-Oakestra-User and
+	// X-Oakestra-Roles headers, which a p2p node sets on every request it
+	// passes to the addon UI. Only valid in a p2p network.
+	AdminAuthHeaders AdminAuthMode = "headers"
 	// AdminAuthNone treats every admin request as an Admin. Tests only.
 	AdminAuthNone AdminAuthMode = "none"
 )
+
+// PlaneP2P is the ORCHESTRATION_PLANE value of an addon installed in a p2p
+// network. Any other value, or none, means a root or cluster orchestrator.
+const PlaneP2P = "p2p"
 
 // Config is the server's configuration.
 type Config struct {
@@ -40,6 +48,14 @@ type Config struct {
 	DataDir string `env:"OOA_DATA_DIR" envDefault:"/data"`
 	// LogLevel is debug, info, warn or error.
 	LogLevel slog.Level `env:"OOA_LOG_LEVEL" envDefault:"info"`
+
+	// Plane says where Oakestra installed the addon: root, cluster or p2p.
+	// Oakestra sets it; it is not an OOA_ variable because every addon gets
+	// the same one.
+	Plane string `env:"ORCHESTRATION_PLANE"`
+	// APISocket is the Unix socket of the local node's API in a p2p
+	// network, also set by Oakestra.
+	APISocket string `env:"OAKESTRA_API_SOCKET"`
 
 	Oakestra Oakestra
 
@@ -94,9 +110,15 @@ type Config struct {
 	// AuthURL is the system-manager API base used to introspect dashboard
 	// tokens (GET {AuthURL}/user/<sub>).
 	AuthURL string `env:"OOA_AUTH_URL" envDefault:"http://system_manager:10000/api"`
-	// AdminAuth is introspect (default) or none (tests only).
-	AdminAuth AdminAuthMode `env:"OOA_ADMIN_AUTH" envDefault:"introspect"`
+	// AdminAuth is introspect, headers or none (tests only). Unset, it is
+	// headers in a p2p network and introspect everywhere else, so one addon
+	// definition works on both.
+	AdminAuth AdminAuthMode `env:"OOA_ADMIN_AUTH"`
 }
+
+// P2P reports whether the addon runs in a p2p network, where it reaches
+// Oakestra through the node's socket and there is no system manager.
+func (c Config) P2P() bool { return c.Plane == PlaneP2P }
 
 // Oakestra holds the service-account connection to the root orchestrator.
 // It is a service account because the deployment loop runs without a user
@@ -124,6 +146,12 @@ func parse(opts env.Options) (Config, error) {
 	var c Config
 	if err := env.ParseWithOptions(&c, opts); err != nil {
 		return Config{}, fmt.Errorf("config: %w", explainParseError(err, reflect.TypeFor[Config]()))
+	}
+	if c.AdminAuth == "" {
+		c.AdminAuth = AdminAuthIntrospect
+		if c.P2P() {
+			c.AdminAuth = AdminAuthHeaders
+		}
 	}
 	if err := c.Validate(); err != nil {
 		return Config{}, err
@@ -154,14 +182,22 @@ func (c Config) Validate() error {
 	if c.DataDir == "" {
 		add("OOA_DATA_DIR is empty")
 	}
-	if err := checkHTTPURL(c.Oakestra.API); err != nil {
-		add("OOA_OAKESTRA_API: %v", err)
-	}
-	if c.Oakestra.User == "" {
-		add("OOA_OAKESTRA_USER is required")
-	}
-	if c.Oakestra.Password == "" {
-		add("OOA_OAKESTRA_PASSWORD is required")
+	if c.P2P() {
+		// The service account and the system manager URL are not used: the
+		// socket identifies the addon to the node.
+		if !strings.HasPrefix(c.APISocket, "/") {
+			add("OAKESTRA_API_SOCKET %q must be an absolute path when ORCHESTRATION_PLANE is p2p", c.APISocket)
+		}
+	} else {
+		if err := checkHTTPURL(c.Oakestra.API); err != nil {
+			add("OOA_OAKESTRA_API: %v", err)
+		}
+		if c.Oakestra.User == "" {
+			add("OOA_OAKESTRA_USER is required")
+		}
+		if c.Oakestra.Password == "" {
+			add("OOA_OAKESTRA_PASSWORD is required")
+		}
 	}
 	if c.ClusterAbstractorPort <= 0 || c.ClusterAbstractorPort > 65535 {
 		add("OOA_CLUSTER_ABSTRACTOR_PORT %d is not a port", c.ClusterAbstractorPort)
@@ -215,12 +251,20 @@ func (c Config) Validate() error {
 	}
 	switch c.AdminAuth {
 	case AdminAuthIntrospect:
-		if err := checkHTTPURL(c.AuthURL); err != nil {
+		if c.P2P() {
+			add("OOA_ADMIN_AUTH=introspect needs a system manager, and a p2p network has none; use headers")
+		} else if err := checkHTTPURL(c.AuthURL); err != nil {
 			add("OOA_AUTH_URL: %v", err)
+		}
+	case AdminAuthHeaders:
+		// Outside a p2p network nothing overwrites the headers, so whoever
+		// reaches the UI could name themselves an Admin.
+		if !c.P2P() {
+			add("OOA_ADMIN_AUTH=headers is only valid when ORCHESTRATION_PLANE is p2p")
 		}
 	case AdminAuthNone:
 	default:
-		add("OOA_ADMIN_AUTH must be introspect or none, got %q", c.AdminAuth)
+		add("OOA_ADMIN_AUTH must be introspect, headers or none, got %q", c.AdminAuth)
 	}
 
 	if len(errs) == 0 {

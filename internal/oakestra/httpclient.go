@@ -339,7 +339,13 @@ func (c *HTTPClient) call(ctx context.Context, op, method, u string, body, out a
 // send performs one request. bearer may be empty for unauthenticated
 // endpoints.
 func (c *HTTPClient) send(ctx context.Context, op, method, u, bearer string, body, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	return sendJSON(ctx, c.hc, c.opts.Timeout, op, method, u, bearer, body, out)
+}
+
+// sendJSON performs one JSON request for either client: it encodes body,
+// turns a non-2xx answer into an *APIError and decodes the rest into out.
+func sendJSON(ctx context.Context, hc *http.Client, timeout time.Duration, op, method, u, bearer string, body, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var rd io.Reader
@@ -362,7 +368,7 @@ func (c *HTTPClient) send(ctx context.Context, op, method, u, bearer string, bod
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 
-	resp, err := c.hc.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		// Network failures and timeouts are reported as unavailable so
 		// callers can treat "Oakestra is down" uniformly.
