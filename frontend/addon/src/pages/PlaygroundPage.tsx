@@ -172,7 +172,15 @@ function AssistantTurn({ turn, running }: { turn: Turn; running: boolean }) {
         {turn.content || waiting ? (
           <Bubble variant="ghost">
             <BubbleContent data-testid="assistant-message" className="oai:whitespace-pre-wrap">
-              {waiting ? <span className="oai:shimmer">Thinking</span> : turn.content}
+              {waiting ? (
+                // The default highlight is the text color at low alpha, which is hard to see on
+                // normal text. Muted text with a foreground highlight shows up in both themes.
+                <span className="oai:shimmer oai:text-muted-foreground oai:[--shimmer-color:var(--foreground)]">
+                  Thinking
+                </span>
+              ) : (
+                turn.content
+              )}
             </BubbleContent>
           </Bubble>
         ) : null}
