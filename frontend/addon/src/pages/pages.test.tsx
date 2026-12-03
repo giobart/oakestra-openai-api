@@ -17,7 +17,7 @@ import {
   userMe,
 } from '../../test/backend';
 import { readChatStream } from '../chat-stream';
-import { assign, capacity, dropBlocker, EMPTY_PLAN, prune, slotsOn } from '../placement-plan';
+import { assign, capacity, dropBlocker, EMPTY_PLAN, prune, routeOf, slotsOn, unassign } from '../placement-plan';
 import type { AccessSettings, AccessUser, Deployment, Directory, Model } from '../types';
 import { KeysPage } from './KeysPage';
 import { ModelsPage } from './ModelsPage';
@@ -259,6 +259,22 @@ describe('PlacementPage', () => {
     expect((await screen.findByRole('tooltip')).textContent).toContain('image pull failed');
   });
 
+  it('shows the API as the entry point with a route to every node serving a model', async () => {
+    const { addonFetch } = createBackend(routes([]));
+    render(<PlacementPage />, addonFetch);
+    const gateway = within(await screen.findByTestId('gateway'));
+    expect(gateway.getByText('no routes')).toBeTruthy();
+    expect(screen.queryByTestId('routes')).toBeNull();
+
+    const user = userEvent.setup();
+    const good = within(await screen.findByTestId('node-worker-1'));
+    await user.click(await good.findByRole('button', { name: 'Add a model to worker-1' }));
+    await user.click(await screen.findByRole('menuitem', { name: new RegExp(model.name) }));
+    // A staged placement draws a planned route but is not counted as one yet.
+    expect(screen.getByTestId('routes').querySelectorAll('circle')).toHaveLength(2);
+    expect(gateway.getByText('no routes')).toBeTruthy();
+  });
+
   it('places a model from the node menu without dragging', async () => {
     const { addonFetch } = createBackend(routes([]));
     render(<PlacementPage />, addonFetch);
@@ -332,6 +348,18 @@ describe('placement plan', () => {
   const worker = node();
   const big: Model = { ...model, id: 'm2', name: 'big', memory_mb: 40000, vgpus: 0 };
   const ready: Deployment = { ...deployment, state: 'ready', error: '' };
+
+  it('routes to a node only while a model there is ready, and marks the ones on their way', () => {
+    const slots = (deployments: Deployment[], plan = EMPTY_PLAN) => slotsOn(worker, deployments, [model], plan);
+    expect(routeOf(slots([]))).toBeNull();
+    expect(routeOf(slots([deployment]))).toBeNull();
+    expect(routeOf(slots([ready]))).toBe('live');
+    // Still served until the removal is applied.
+    const removing = unassign(EMPTY_PLAN, { kind: 'deployed', model, deployment: ready }, worker);
+    expect(routeOf(slots([ready], removing))).toBe('live');
+    expect(routeOf(slots([{ ...ready, state: 'starting' }]))).toBe('planned');
+    expect(routeOf(slots([], assign(EMPTY_PLAN, model, worker, [])))).toBe('planned');
+  });
 
   it('counts planned models against free memory and GPUs', () => {
     const plan = assign(EMPTY_PLAN, model, worker, []);

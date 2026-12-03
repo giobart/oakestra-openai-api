@@ -105,6 +105,22 @@ export function dropBlocker(node: Node, model: Model, slots: readonly Slot[]): s
   return null;
 }
 
+/**
+ * `live` while a model on the node is ready, since only ready deployments get traffic (a staged
+ * removal still counts until applied). `planned` while one is starting or staged.
+ */
+export type Route = 'live' | 'planned';
+
+const STARTING = new Set(['pending', 'scheduling', 'starting']);
+
+export function routeOf(slots: readonly Slot[]): Route | null {
+  if (slots.some((slot) => slot.kind !== 'added' && slot.deployment.state === 'ready')) return 'live';
+  const coming = slots.some(
+    (slot) => slot.kind === 'added' || (slot.kind === 'deployed' && STARTING.has(slot.deployment.state)),
+  );
+  return coming ? 'planned' : null;
+}
+
 /** Puts a model on a node. Dropping back a model that was planned for removal just keeps it. */
 export function assign(plan: Plan, model: Model, node: Node, deployments: readonly Deployment[]): Plan {
   const existing = deployments.find((d) => d.model_id === model.id && sameNode(d, node));

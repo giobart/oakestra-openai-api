@@ -27,13 +27,16 @@ import {
   useIsAdmin,
   useModels,
   useNodes,
+  usePublicUrl,
 } from '../api';
+import { baseUrl } from '../lib';
 import {
   assign,
   EMPTY_PLAN,
   planSize,
   prune,
   restore,
+  routeOf,
   slotsOn,
   unassign,
   type Plan,
@@ -46,12 +49,15 @@ import {
   DiffBadge,
   dragProps,
   formatResources,
+  GatewayCard,
   GRAB,
   layoutBoard,
+  RouteLines,
   Swatch,
   useDropTarget,
   WorkerCard,
   type Board,
+  type Box,
   type Drag,
 } from './placement-canvas';
 
@@ -173,6 +179,14 @@ function DiffCount({ count, kind }: { count: number; kind: 'added' | 'removed' }
   );
 }
 
+function BoardBox({ box, children }: { box: Box; children: React.ReactNode }) {
+  return (
+    <div className="oai:absolute" style={{ left: box.x, top: box.y, width: box.width, height: box.height }}>
+      {children}
+    </div>
+  );
+}
+
 /** Only shown while there is something to apply. */
 function ApplyBar({
   plan,
@@ -277,6 +291,18 @@ export function PlacementPage() {
     () => layoutBoard(nodes, (node) => slotsOfNode(node).length),
     [nodes, slotsOfNode],
   );
+  const routes = useMemo(
+    () =>
+      layout.items.flatMap((item) => {
+        if (item.kind !== 'worker') return [];
+        const route = routeOf(slotsOfNode(item.node));
+        return route ? [{ card: item, route }] : [];
+      }),
+    [layout, slotsOfNode],
+  );
+  const publicUrl = usePublicUrl().data;
+  // No scheme, to save width.
+  const endpoint = publicUrl ? baseUrl(publicUrl).replace(/^https?:\/\//, '') : '/v1';
   const editable = admin && !applying;
   const board = useMemo<Board>(
     () => ({
@@ -391,19 +417,35 @@ export function PlacementPage() {
                   </>
                 }
               >
-                {layout.items.map((item) => (
-                  <div
-                    key={item.kind === 'cluster' ? `cluster:${item.name}` : `${item.node.cluster}/${item.node.name}`}
-                    className="oai:absolute"
-                    style={{ left: item.x, top: item.y, width: item.width, height: item.height }}
-                  >
-                    {item.kind === 'cluster' ? (
+                {/* On top so the ports on the card edges show. Routes only use the gaps, so they
+                    never cover a card. */}
+                {layout.items.map((item) =>
+                  item.kind === 'cluster' ? (
+                    <BoardBox key={`cluster:${item.name}`} box={item}>
                       <ClusterFrame name={item.name} workers={item.workers} />
-                    ) : (
+                    </BoardBox>
+                  ) : null,
+                )}
+                <BoardBox box={layout.gateway}>
+                  <GatewayCard
+                    endpoint={endpoint}
+                    live={routes.filter((r) => r.route === 'live').length}
+                    planned={routes.filter((r) => r.route === 'planned').length}
+                  />
+                </BoardBox>
+                {layout.items.map((item) =>
+                  item.kind === 'worker' ? (
+                    <BoardBox key={`${item.node.cluster}/${item.node.name}`} box={item}>
                       <WorkerCard node={item.node} />
-                    )}
-                  </div>
-                ))}
+                    </BoardBox>
+                  ) : null,
+                )}
+                <RouteLines
+                  gateway={layout.gateway}
+                  routes={routes}
+                  width={layout.width}
+                  height={layout.height}
+                />
               </Canvas>
             </BoardContext>
           </div>

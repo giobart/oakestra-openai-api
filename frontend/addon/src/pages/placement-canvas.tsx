@@ -15,6 +15,7 @@ import {
   BoxesIcon,
   CirclePlusIcon,
   MinusIcon,
+  NetworkIcon,
   PlusIcon,
   PowerOffIcon,
   RotateCwIcon,
@@ -26,7 +27,7 @@ import { createContext, useContext, useState, type DragEvent } from 'react';
 
 import { useRetryDeployment } from '../api';
 import { DeploymentStateBadge, formatMb } from '../lib';
-import { capacity, dropBlocker, nodeBlocker, type Slot } from '../placement-plan';
+import { capacity, dropBlocker, nodeBlocker, type Route, type Slot } from '../placement-plan';
 import type { Deployment, Model, Node } from '../types';
 import { Hint } from './Canvas';
 
@@ -439,10 +440,16 @@ export function ClusterFrame({ name, workers }: { name: string; workers: number 
       className="oai:h-full oai:rounded-2xl oai:border oai:bg-background/70 oai:px-5 oai:pt-4 oai:shadow-xs"
     >
       {/* Click-through, so grabbing the title pans like the rest of the frame. */}
-      <header className="oai:pointer-events-none oai:flex oai:h-6 oai:items-center oai:gap-2">
-        <BoxesIcon aria-hidden className="oai:size-4 oai:text-muted-foreground" />
-        <h2 className="oai:text-sm oai:font-semibold">{name}</h2>
-        <span className="oai:rounded-full oai:bg-muted oai:px-2 oai:text-xs oai:leading-5 oai:text-muted-foreground oai:tabular-nums">
+      <header className="oai:pointer-events-none oai:flex oai:h-6 oai:items-center oai:justify-between oai:gap-2">
+        {/* Routes pass through the header into the first row, so the name stops before the
+            first card's center and the count goes on the right. */}
+        <span className="oai:flex oai:min-w-0 oai:items-center oai:gap-2" style={{ maxWidth: CARD_WIDTH / 2 - 12 }}>
+          <BoxesIcon aria-hidden className="oai:size-4 oai:shrink-0 oai:text-muted-foreground" />
+          <h2 className="oai:truncate oai:text-sm oai:font-semibold" title={name}>
+            {name}
+          </h2>
+        </span>
+        <span className="oai:shrink-0 oai:rounded-full oai:bg-muted oai:px-2 oai:text-xs oai:leading-5 oai:text-muted-foreground oai:tabular-nums">
           {workers} {workers === 1 ? 'worker' : 'workers'}
         </span>
       </header>
@@ -450,7 +457,7 @@ export function ClusterFrame({ name, workers }: { name: string; workers: number 
   );
 }
 
-interface Box {
+export interface Box {
   x: number;
   y: number;
   width: number;
@@ -459,7 +466,9 @@ interface Box {
 
 type BoardItem =
   | (Box & { kind: 'cluster'; name: string; workers: number })
-  | (Box & { kind: 'worker'; node: Node });
+  | (Box & { kind: 'worker'; node: Node; row: number; gutterX: number });
+
+export type WorkerItem = Extract<BoardItem, { kind: 'worker' }>;
 
 const FRAME_PADDING = 20;
 // 1px border + pt-4 + the h-6 title, then 16px before the first row of cards.
@@ -467,44 +476,253 @@ const FRAME_HEADER = 57;
 const GAP = 20;
 const FRAME_GAP = 56;
 
+// Fixed box like the worker cards; GatewayCard fills it with h-full.
+const GATEWAY_WIDTH = 320;
+const GATEWAY_HEIGHT = 96;
+// Routes fan out half way down this gap, so it needs room for a rounded corner on each side.
+const GATEWAY_GAP = 72;
+
 /**
- * Lays clusters out side by side as frames with their workers in a grid, in canvas coordinates.
- * Depends on the data only, so a card grows in place when a model lands on it.
+ * Lays the gateway out centered on top and the clusters side by side below it as frames with
+ * their workers in a grid, in canvas coordinates. Depends on the data only, so a card grows in
+ * place when a model lands on it.
  */
 export function layoutBoard(
   nodes: readonly Node[],
   slotCount: (node: Node) => number,
-): { items: BoardItem[]; width: number; height: number } {
+): { items: BoardItem[]; gateway: Box; width: number; height: number } {
   const clusters = new Map<string, Node[]>();
   for (const node of nodes) clusters.set(node.cluster, [...(clusters.get(node.cluster) ?? []), node]);
 
+  const top = GATEWAY_HEIGHT + GATEWAY_GAP;
   const items: BoardItem[] = [];
   let x = 0;
   let tallest = 0;
   for (const [cluster, workers] of [...clusters].sort(([a], [b]) => a.localeCompare(b))) {
     const columns = workers.length <= 1 ? 1 : workers.length <= 4 ? 2 : 3;
     const cards: BoardItem[] = [];
-    let y = FRAME_HEADER;
+    let y = top + FRAME_HEADER;
     for (let start = 0; start < workers.length; start += columns) {
       const row = workers.slice(start, start + columns);
       row.forEach((node, column) => {
+        const cardX = x + FRAME_PADDING + column * (CARD_WIDTH + GAP);
         cards.push({
           kind: 'worker',
           node,
-          x: x + FRAME_PADDING + column * (CARD_WIDTH + GAP),
+          x: cardX,
           y,
           width: CARD_WIDTH,
           height: cardHeight(slotCount(node)),
+          row: start / columns,
+          // The strip left of a card is free in every row (frame padding or the gap between
+          // columns), so a route to a lower row drops down there without crossing a card.
+          gutterX: cardX - (column === 0 ? FRAME_PADDING : GAP) / 2,
         });
       });
       y += Math.max(...row.map((node) => cardHeight(slotCount(node)))) + GAP;
     }
     const width = 2 * FRAME_PADDING + columns * CARD_WIDTH + (columns - 1) * GAP;
-    const height = y - GAP + FRAME_PADDING;
-    items.push({ kind: 'cluster', name: cluster, workers: workers.length, x, y: 0, width, height });
+    const height = y - GAP + FRAME_PADDING - top;
+    items.push({ kind: 'cluster', name: cluster, workers: workers.length, x, y: top, width, height });
     items.push(...cards);
     tallest = Math.max(tallest, height);
     x += width + FRAME_GAP;
   }
-  return { items, width: Math.max(x - FRAME_GAP, 0), height: tallest };
+  const clustersWidth = Math.max(x - FRAME_GAP, 0);
+  const width = Math.max(clustersWidth, GATEWAY_WIDTH);
+  // Center the narrower of the two.
+  const shift = (width - clustersWidth) / 2;
+  if (shift > 0) {
+    for (const item of items) {
+      item.x += shift;
+      if (item.kind === 'worker') item.gutterX += shift;
+    }
+  }
+  const gateway = { x: (width - GATEWAY_WIDTH) / 2, y: 0, width: GATEWAY_WIDTH, height: GATEWAY_HEIGHT };
+  return { items, gateway, width, height: top + tallest };
+}
+
+type Point = readonly [number, number];
+
+/** A polyline through `points` with its corners rounded, as an SVG path. */
+function roundedPath(points: readonly Point[], radius: number): string {
+  // Straight runs through a point and zero-length legs would give degenerate corners.
+  const pts = points.filter((p, i) => {
+    const prev = points[i - 1];
+    if (prev && prev[0] === p[0] && prev[1] === p[1]) return false;
+    const next = points[i + 1];
+    if (!prev || !next) return true;
+    return (p[0] - prev[0]) * (next[1] - p[1]) !== (p[1] - prev[1]) * (next[0] - p[0]);
+  });
+  const at = (i: number) => pts[i] as Point;
+  let d = `M${at(0)[0]} ${at(0)[1]}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [px, py] = at(i - 1);
+    const [cx, cy] = at(i);
+    const [nx, ny] = at(i + 1);
+    const into = Math.hypot(cx - px, cy - py);
+    const out = Math.hypot(nx - cx, ny - cy);
+    // An inner leg is shared by two corners, so each may only take half of it.
+    const r = Math.min(radius, i === 1 ? into : into / 2, i === pts.length - 2 ? out : out / 2);
+    const ax = cx - ((cx - px) / into) * r;
+    const ay = cy - ((cy - py) / into) * r;
+    const bx = cx + ((nx - cx) / out) * r;
+    const by = cy + ((ny - cy) / out) * r;
+    d += ` L${ax} ${ay} Q${cx} ${cy} ${bx} ${by}`;
+  }
+  const [lx, ly] = at(pts.length - 1);
+  return `${d} L${lx} ${ly}`;
+}
+
+/** Where a route meets a worker card: the middle of its top edge. */
+const portOf = (card: WorkerItem): Point => [card.x + card.width / 2, card.y];
+
+/**
+ * Gateway down to the shared run, then into the top of the card. First-row cards are reached
+ * straight from the run. Lower rows have cards above them, so their route goes down the gutter
+ * left of the column and turns in through the gap above the row.
+ */
+function routePath(gateway: Box, card: WorkerItem): string {
+  const start: Point = [gateway.x + gateway.width / 2, gateway.y + gateway.height];
+  const run = start[1] + GATEWAY_GAP / 2;
+  const port = portOf(card);
+  const branch = card.y - GAP / 2;
+  const points: Point[] =
+    card.row === 0
+      ? [start, [start[0], run], [port[0], run], port]
+      : [start, [start[0], run], [card.gutterX, run], [card.gutterX, branch], [port[0], branch], port];
+  return roundedPath(points, 12);
+}
+
+/**
+ * Lines from the gateway to every node it routes to. Each kind of line is a single path: all
+ * routes start at the gateway, so dashes stay in phase where routes overlap.
+ */
+export function RouteLines({
+  gateway,
+  routes,
+  width,
+  height,
+}: {
+  gateway: Box;
+  routes: readonly { card: WorkerItem; route: Route }[];
+  width: number;
+  height: number;
+}) {
+  if (routes.length === 0) return null;
+  const live = routes.filter((r) => r.route === 'live');
+  const planned = routes.filter((r) => r.route === 'planned');
+  const path = (list: typeof routes) => list.map((r) => routePath(gateway, r.card)).join(' ');
+  const origin: Point = [gateway.x + gateway.width / 2, gateway.y + gateway.height];
+  return (
+    <svg
+      aria-hidden
+      data-testid="routes"
+      width={width}
+      height={height}
+      className="oai:pointer-events-none oai:absolute oai:top-0 oai:left-0 oai:overflow-visible"
+      fill="none"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {planned.length > 0 ? (
+        <path
+          d={path(planned)}
+          className="oai:stroke-muted-foreground/45"
+          strokeWidth={1.5}
+          strokeDasharray="5 5"
+        />
+      ) : null}
+      {live.length > 0 ? (
+        // Same green as the ready badge.
+        <g className="oai:text-success">
+          <path d={path(live)} stroke="currentColor" strokeOpacity={0.5} strokeWidth={2} />
+          <path
+            d={path(live)}
+            stroke="currentColor"
+            strokeWidth={3}
+            strokeDasharray="1 23"
+            className="oai:route-flow"
+          />
+        </g>
+      ) : null}
+      {routes.map(({ card, route }) => {
+        const [cx, cy] = portOf(card);
+        return (
+          <circle
+            key={`${card.node.cluster}/${card.node.name}`}
+            cx={cx}
+            cy={cy}
+            r={4}
+            strokeWidth={2}
+            className={`oai:fill-card ${route === 'live' ? 'oai:stroke-success' : 'oai:stroke-muted-foreground/60'}`}
+          />
+        );
+      })}
+      <circle
+        cx={origin[0]}
+        cy={origin[1]}
+        r={4.5}
+        strokeWidth={2}
+        className={`oai:fill-card ${live.length > 0 ? 'oai:stroke-success' : 'oai:stroke-muted-foreground/60'}`}
+      />
+    </svg>
+  );
+}
+
+/** A sample of each kind of line, for the gateway's legend. */
+function LineSample({ live }: { live: boolean }) {
+  return (
+    <svg aria-hidden width="18" height="6" className="oai:shrink-0 oai:overflow-visible">
+      <line
+        x1="1"
+        y1="3"
+        x2="17"
+        y2="3"
+        strokeLinecap="round"
+        strokeWidth={live ? 2 : 1.5}
+        strokeDasharray={live ? undefined : '3 3'}
+        className={live ? 'oai:stroke-success' : 'oai:stroke-muted-foreground/60'}
+      />
+    </svg>
+  );
+}
+
+/** The public API, where requests come in before the gateway picks a node. */
+export function GatewayCard({ endpoint, live, planned }: { endpoint: string; live: number; planned: number }) {
+  return (
+    <section
+      aria-label="API gateway"
+      data-testid="gateway"
+      className="oai:flex oai:h-full oai:flex-col oai:overflow-hidden oai:rounded-xl oai:border oai:bg-card oai:shadow-md"
+    >
+      <div className="oai:flex oai:flex-1 oai:items-center oai:gap-3 oai:px-3">
+        <span
+          aria-hidden
+          className="oai:flex oai:size-9 oai:shrink-0 oai:items-center oai:justify-center oai:rounded-lg oai:bg-primary/10 oai:text-primary oai:ring-1 oai:ring-primary/20 oai:ring-inset"
+        >
+          <NetworkIcon className="oai:size-4.5" />
+        </span>
+        <div className="oai:min-w-0 oai:flex-1">
+          <h2 className="oai:truncate oai:text-sm oai:leading-5 oai:font-semibold">OpenAI API</h2>
+          <p className="oai:truncate oai:font-mono oai:text-[11px] oai:leading-4 oai:text-muted-foreground" title={endpoint}>
+            {endpoint}
+          </p>
+        </div>
+        <StatusBadge tone={live > 0 ? 'success' : 'neutral'} pulse={live === 0 && planned > 0}>
+          {live === 0 ? 'no routes' : `${live} ${live === 1 ? 'route' : 'routes'}`}
+        </StatusBadge>
+      </div>
+      <div className="oai:flex oai:h-8 oai:items-center oai:justify-center oai:gap-4 oai:border-t oai:bg-muted/40 oai:px-3 oai:text-[11px] oai:text-muted-foreground">
+        <span className="oai:flex oai:items-center oai:gap-1.5">
+          <LineSample live />
+          Serving
+        </span>
+        <span className="oai:flex oai:items-center oai:gap-1.5">
+          <LineSample live={false} />
+          Starting or staged
+        </span>
+      </div>
+    </section>
+  );
 }
