@@ -16,9 +16,16 @@ import {
   usageReport,
   userMe,
 } from '../../test/backend';
-import { readChatStream } from '../chat-stream';
+import { readChatStream, splitThinking } from '../chat-stream';
 import { assign, capacity, dropBlocker, EMPTY_PLAN, prune, routeOf, slotsOn, unassign } from '../placement-plan';
-import type { AccessSettings, AccessUser, Deployment, Directory, Model } from '../types';
+import type {
+  AccessSettings,
+  AccessUser,
+  Deployment,
+  Directory,
+  Model,
+  ModelInspection,
+} from '../types';
 import { KeysPage } from './KeysPage';
 import { ModelsPage } from './ModelsPage';
 import { OverviewPage } from './OverviewPage';
@@ -128,9 +135,124 @@ describe('ModelsPage', () => {
       engine_args: [],
       command: null,
       memory_mb: 7680,
-      vgpus: 0,
+      vgpus: 1,
       auto: true,
     });
+  });
+
+  const inspection: ModelInspection = {
+    model: {
+      repository: 'qwen3-27b',
+      family: 'qwen3.5',
+      param_size: '27b',
+      precision: 'fp8',
+      model_type: 'qwen3_5',
+      weights_bytes: 30866866928,
+      max_context: 262144,
+      kv_bytes_per_token: 65536,
+      reasoning: true,
+      tool_calls: 'xml',
+    },
+    recommended: {
+      memory_mb: 38 * 1024,
+      vgpus: 1,
+      context_length: 32768,
+      engine_args: ['--reasoning-parser=qwen3', '--enable-auto-tool-choice', '--tool-call-parser=qwen3_coder'],
+    },
+  };
+
+  it('fills in a new model from its artifact and checks it against the nodes', async () => {
+    const backend = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/models': () => ({ models: [] }),
+      'GET /v1/deployments': () => ({ deployments: [] }),
+      'GET /v1/nodes': () => ({
+        nodes: [node({ name: 'spark', memory_mb: 100_000, memory_total_mb: 124_000 })],
+        warnings: [],
+      }),
+      'POST /v1/models/inspect': () => inspection,
+      'POST /v1/models': () => created(model),
+    });
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.type(screen.getByLabelText('ModelPack reference'), 'ghcr.io/org/qwen3-27b:v1');
+
+    const details = await screen.findByRole('status', { name: 'Model details' });
+    expect(within(details).getByText('qwen3.5 · 27b · fp8')).toBeTruthy();
+    expect(within(details).getByText('29 GB weights')).toBeTruthy();
+    expect(within(details).getByText('256k context')).toBeTruthy();
+    expect(within(details).getByText('Thinking')).toBeTruthy();
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('qwen3-27b');
+    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('38');
+    expect(await screen.findByText(/Fits on spark\./)).toBeTruthy();
+    // Applied already, so there is nothing to offer.
+    expect(screen.queryByRole('button', { name: 'Use recommended' })).toBeNull();
+    expect(backend.calls.filter((c) => c.path === '/v1/models/inspect')).toHaveLength(1);
+    expect(backend.calls.find((c) => c.path === '/v1/models/inspect')?.body).toEqual({
+      reference: 'ghcr.io/org/qwen3-27b:v1',
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Create model' }));
+    await waitFor(() =>
+      expect(backend.calls.some((c) => c.method === 'POST' && c.path === '/v1/models')).toBe(true),
+    );
+    expect(backend.calls.find((c) => c.path === '/v1/models' && c.method === 'POST')?.body).toMatchObject({
+      name: 'qwen3-27b',
+      memory_mb: 38 * 1024,
+      vgpus: 1,
+      engine_args: inspection.recommended.engine_args,
+    });
+  });
+
+  it('keeps what the user typed and offers the recommendation instead', async () => {
+    const backend = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/models': () => ({ models: [] }),
+      'GET /v1/deployments': () => ({ deployments: [] }),
+      'GET /v1/nodes': () => ({
+        nodes: [node({ name: 'small', memory_total_mb: 16_384 }), node({ name: 'cpu', vgpus: 0 })],
+        warnings: [],
+      }),
+      'POST /v1/models/inspect': () => inspection,
+    });
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.type(screen.getByLabelText('Name'), 'mine');
+    await user.type(screen.getByLabelText('Memory'), '64');
+    await user.type(screen.getByLabelText('ModelPack reference'), 'ghcr.io/org/qwen3-27b:v1');
+
+    await screen.findByRole('status', { name: 'Model details' });
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('mine');
+    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('64');
+    const warning = screen.getByText('No node can run this model').closest('[role="alert"]');
+    expect(warning?.textContent).toMatch(/small has room for 14 GB\./);
+    expect(warning?.textContent).toMatch(/cpu has no GPU\./);
+
+    await user.click(screen.getByRole('button', { name: 'Use recommended' }));
+    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('38');
+    expect(screen.queryByRole('button', { name: 'Use recommended' })).toBeNull();
+  });
+
+  it('says why a model cannot be read and leaves the form alone', async () => {
+    const backend = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/models': () => ({ models: [] }),
+      'GET /v1/deployments': () => ({ deployments: [] }),
+      'GET /v1/nodes': () => ({ nodes: [], warnings: [] }),
+      'POST /v1/models/inspect': () =>
+        new Response(
+          JSON.stringify({ error: { code: 'unprocessable', message: 'ghcr.io/org/x:v1 does not exist or is private' } }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.type(screen.getByLabelText('ModelPack reference'), 'ghcr.io/org/x:v1');
+    expect(await screen.findByText(/Could not read the model: .*does not exist or is private/)).toBeTruthy();
+    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('');
   });
 
   it('refuses the reserved name auto before calling the backend', async () => {
@@ -853,6 +975,70 @@ describe('PlaygroundPage', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('no deployment is ready');
   });
 
+  it('folds the thinking away once the answer starts and keeps it out of the history', async () => {
+    const { addonFetch, calls } = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/overview': () => overviewBody,
+      'GET /v1/models': () => ({ models: [model] }),
+      'GET /v1/deployments': () => ({ deployments: [ready] }),
+      'POST /v1/playground/chat/completions': () =>
+        sse([
+          { model: 'qwen-7b', choices: [{ delta: { reasoning: 'The user greets. ' } }] },
+          { choices: [{ delta: { reasoning: 'Greet back.' } }] },
+          { choices: [{ delta: { content: 'Hello!' } }] },
+        ]),
+    });
+    render(<PlaygroundPage />, addonFetch);
+    const user = userEvent.setup();
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'Hi{Enter}');
+    await waitFor(() => expect(screen.getByTestId('assistant-message').textContent).toBe('Hello!'));
+
+    const trigger = await screen.findByRole('button', { name: /Thought/ });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    await user.click(trigger);
+    expect(screen.getByTestId('assistant-reasoning').textContent).toBe('The user greets. Greet back.');
+
+    await user.type(input, 'Again{Enter}');
+    await waitFor(() => expect(screen.getAllByTestId('assistant-message')).toHaveLength(2));
+    const sent = calls.filter((c) => c.path === '/v1/playground/chat/completions').map((c) => c.body);
+    expect(sent[1]).toMatchObject({
+      messages: [
+        { role: 'user', content: 'Hi' },
+        { role: 'assistant', content: 'Hello!' },
+        { role: 'user', content: 'Again' },
+      ],
+    });
+  });
+
+  it('separates <think> text from an engine without a reasoning parser and can turn thinking off', async () => {
+    const { addonFetch, calls } = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/overview': () => overviewBody,
+      'GET /v1/models': () => ({ models: [model] }),
+      'GET /v1/deployments': () => ({ deployments: [ready] }),
+      'POST /v1/playground/chat/completions': () =>
+        sse([
+          { model: 'qwen-7b', choices: [{ delta: { content: 'Count the words.</th' } }] },
+          { choices: [{ delta: { content: 'ink>\n\nHello there!' } }] },
+        ]),
+    });
+    render(<PlaygroundPage />, addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /Parameters/ }));
+    await user.click(screen.getByRole('switch', { name: 'Think before answering' }));
+    await user.keyboard('{Escape}');
+    await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Hi{Enter}');
+
+    await waitFor(() =>
+      expect(screen.getByTestId('assistant-message').textContent).toBe('Hello there!'),
+    );
+    await user.click(screen.getByRole('button', { name: /Thought/ }));
+    expect(screen.getByTestId('assistant-reasoning').textContent).toBe('Count the words.');
+    const sent = calls.find((c) => c.path === '/v1/playground/chat/completions')?.body;
+    expect(sent).toMatchObject({ chat_template_kwargs: { enable_thinking: false } });
+  });
+
   it('points to placement while no model is ready', async () => {
     const { addonFetch } = createBackend({
       'GET /v1/me': () => adminMe,
@@ -880,9 +1066,30 @@ describe('readChatStream', () => {
     expect(out).toEqual(['a', 'b']);
   });
 
+  it('reads reasoning under both field names', async () => {
+    const body = new Response(
+      'data: {"choices":[{"delta":{"reasoning_content":"a"}}]}\n\ndata: {"choices":[{"delta":{"reasoning":"b"}}]}\n\n',
+    ).body!;
+    const out: string[] = [];
+    for await (const chunk of readChatStream(body)) if (chunk.reasoning) out.push(chunk.reasoning);
+    expect(out).toEqual(['a', 'b']);
+  });
+
   it('throws an error event from the engine', async () => {
     const body = new Response('data: {"error":{"message":"out of memory"}}\n\n').body!;
     await expect(readChatStream(body).next()).rejects.toThrow('out of memory');
+  });
+});
+
+describe('splitThinking', () => {
+  it.each([
+    ['plain answer', 'Hello', { reasoning: '', content: 'Hello' }],
+    ['tagged block', '<think>\nhmm\n</think>\n\nHello', { reasoning: 'hmm', content: 'Hello' }],
+    ['opened by the template', 'hmm</think>Hello', { reasoning: 'hmm', content: 'Hello' }],
+    ['still thinking', '<think>hm', { reasoning: 'hm', content: '' }],
+    ['quoted tags in an answer', 'Use <think> and </think> tags.', { reasoning: '', content: 'Use <think> and </think> tags.' }],
+  ])('%s', (_, text, want) => {
+    expect(splitThinking(text)).toEqual(want);
   });
 });
 

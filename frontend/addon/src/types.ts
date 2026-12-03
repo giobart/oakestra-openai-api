@@ -88,6 +88,37 @@ export interface Model {
   updated_at: number;
 }
 
+/** What a ModelPack artifact says about its model (POST /models/inspect). */
+export interface ModelInfo {
+  /** Last path element of the reference. */
+  repository: string;
+  name?: string;
+  family?: string;
+  param_size?: string;
+  precision?: string;
+  model_type?: string;
+  weights_bytes: number;
+  /** The model's own context length in tokens. */
+  max_context?: number;
+  kv_bytes_per_token?: number;
+  reasoning: boolean;
+  /** Tool call format of the chat template, if it has tool calls. */
+  tool_calls?: 'json' | 'xml';
+}
+
+export interface ModelRecommendation {
+  memory_mb: number;
+  vgpus: number;
+  /** The context memory_mb was sized for; more memory gives the engine a longer one. */
+  context_length: number;
+  engine_args: string[];
+}
+
+export interface ModelInspection {
+  model: ModelInfo;
+  recommended: ModelRecommendation;
+}
+
 export interface ModelInput {
   name: string;
   reference: string;
@@ -111,6 +142,8 @@ export interface Node {
   vcpus: number;
   /** Available, not total. */
   memory_mb: number;
+  /** Estimated from available memory and the used share; reads slightly low. */
+  memory_total_mb: number;
   vgpus: number;
   vram_mb: number;
   csi_drivers: string[];
@@ -181,6 +214,8 @@ export interface ChatRequest {
   temperature?: number;
   max_tokens?: number;
   stream_options?: { include_usage: boolean };
+  /** Passed to the model's chat template; `enable_thinking: false` turns thinking off. */
+  chat_template_kwargs?: { enable_thinking: boolean };
 }
 
 export interface ChatUsage {

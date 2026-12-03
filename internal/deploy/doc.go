@@ -24,6 +24,14 @@
 // of the node's RAM. Creating a service therefore waits for a node listing
 // of its cluster.
 //
+// Every vLLM argv without a --max-model-len also gets --max-model-len=auto
+// (FitContextLength), on any node: vLLM's default is the model's full
+// context, and a KV cache for that may not fit next to the weights.
+//
+// Recommend sizes a new model from what its ModelPack artifact says
+// (memory, GPUs, vLLM parsers); the API serves it to the model dialog and
+// nothing stores it.
+//
 // Only ready rows are routable. Manager.OnChange tells the gateway about the
 // routable set; deploy never imports the gateway.
 package deploy

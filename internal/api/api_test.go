@@ -16,6 +16,7 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra/oakestratest"
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
@@ -402,6 +403,7 @@ func TestAdminGate(t *testing.T) {
 	}
 	for _, c := range []struct{ method, path, body string }{
 		{http.MethodPost, "/models", `{"name":"m","reference":"r","memory_mb":1}`},
+		{http.MethodPost, "/models/inspect", `{"reference":"ghcr.io/org/m:v1"}`},
 		{http.MethodPatch, "/models/m_1", `{"auto":false}`},
 		{http.MethodDelete, "/models/m_1", ""},
 		{http.MethodPost, "/deployments", `{"model_id":"m","cluster":"c1","node":"good"}`},
@@ -431,6 +433,39 @@ func TestAdminGate(t *testing.T) {
 	}
 	e.token = jwt("mallory")
 	e.want(e.do(http.MethodGet, "/me", ""), http.StatusUnauthorized)
+}
+
+type fakeInspector struct{ got string }
+
+func (f *fakeInspector) Inspect(_ context.Context, ref string) (modelpack.Info, error) {
+	f.got = ref
+	if ref == "bad" {
+		return modelpack.Info{}, httpx.Unprocessable("bad is not a ModelPack model")
+	}
+	return modelpack.Info{Repository: "m", ModelType: "qwen3", WeightsBytes: 8 << 30, ToolCalls: "json"}, nil
+}
+
+func TestInspectModel(t *testing.T) {
+	e := newEnv(t, nil)
+	e.want(e.do(http.MethodPost, "/models/inspect", `{"reference":"ghcr.io/org/m:v1"}`), http.StatusServiceUnavailable)
+
+	insp := &fakeInspector{}
+	e.rebuild(func(o *Options) { o.Inspector = insp })
+	body := e.want(e.do(http.MethodPost, "/models/inspect", `{"reference":"ghcr.io/org/m:v1"}`), http.StatusOK)
+	if insp.got != "ghcr.io/org/m:v1" {
+		t.Errorf("inspected %q", insp.got)
+	}
+	model, _ := body["model"].(map[string]any)
+	rec, _ := body["recommended"].(map[string]any)
+	if model["repository"] != "m" || rec["vgpus"] != 1.0 || rec["memory_mb"] != 13.0*1024 {
+		t.Errorf("body = %v", body)
+	}
+	if args, _ := rec["engine_args"].([]any); len(args) != 2 {
+		t.Errorf("engine_args = %v", rec["engine_args"])
+	}
+	if b := e.want(e.do(http.MethodPost, "/models/inspect", `{"reference":"bad"}`), http.StatusUnprocessableEntity); errCode(b) != "unprocessable" {
+		t.Errorf("bad reference = %v", b)
+	}
 }
 
 func TestUnknownRouteIsJSON404(t *testing.T) {

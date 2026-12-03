@@ -83,6 +83,7 @@ export const node = (overrides: Partial<Node> = {}): Node => ({
   active: true,
   vcpus: 8,
   memory_mb: 32768,
+  memory_total_mb: 65536,
   vgpus: 1,
   vram_mb: 0,
   csi_drivers: [],

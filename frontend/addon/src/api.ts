@@ -25,6 +25,7 @@ import type {
   Me,
   Model,
   ModelInput,
+  ModelInspection,
   NodesResponse,
   Overview,
   Settings,
@@ -97,6 +98,11 @@ export function createClient(api: AddonApi) {
       request<{ models: Model[] }>(api, '/v1/models', { signal }).then((r) => r.models),
     createModel: (input: ModelInput) =>
       request<Model>(api, '/v1/models', jsonBody('POST', input)),
+    inspectModel: (reference: string, signal?: AbortSignal) =>
+      request<ModelInspection>(api, '/v1/models/inspect', {
+        ...jsonBody('POST', { reference }),
+        signal,
+      }),
     updateModel: (id: string, input: Partial<ModelInput>) =>
       request<Model>(api, `/v1/models/${encodeURIComponent(id)}`, jsonBody('PATCH', input)),
     deleteModel: (id: string) =>
@@ -219,6 +225,21 @@ export const useNodes = () => {
     queryKey: key('nodes'),
     queryFn: ({ signal }) => client.nodes(signal),
     refetchInterval: POLL_SLOW_MS,
+  });
+};
+
+/**
+ * Reads a model artifact from its registry. A reference only changes when the user edits it, and
+ * a failure (a private or mistyped model) is an answer to show, not something to retry.
+ */
+export const useModelInspection = (reference: string) => {
+  const client = useClient();
+  return useQuery({
+    queryKey: key('inspect', reference),
+    queryFn: ({ signal }) => client.inspectModel(reference, signal),
+    enabled: reference !== '',
+    staleTime: Infinity,
+    retry: false,
   });
 };
 

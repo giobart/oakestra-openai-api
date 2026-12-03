@@ -6,7 +6,9 @@
 // user's own API keys. Non-admins see and revoke only their own keys and see
 // only their own usage. GET /usage buckets the gateway's usage records for
 // the Usage page and names the API keys in them. /access is where admins set
-// the access policy, the default quota and per-user grants.
+// the access policy, the default quota and per-user grants. POST
+// /models/inspect changes nothing but is admin only all the same: it makes
+// the server fetch from a registry the caller names.
 package api
 
 import (
@@ -21,6 +23,7 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
@@ -58,6 +61,9 @@ type Options struct {
 	// Scheduler is the setting currently in effect, as returned by
 	// LoadScheduler at startup.
 	Scheduler SchedulerSetting
+	// Inspector reads ModelPack artifacts for the model dialog's
+	// recommendations. Optional: without it the inspect route answers 503.
+	Inspector ModelInspector
 
 	AuthMode     config.AdminAuthMode
 	Introspector *auth.Introspector
@@ -65,6 +71,11 @@ type Options struct {
 	PublicURL string
 	Version   string
 	Logger    *slog.Logger
+}
+
+// ModelInspector reads what a ModelPack artifact says about its model.
+type ModelInspector interface {
+	Inspect(ctx context.Context, reference string) (modelpack.Info, error)
 }
 
 // API is the admin API.
@@ -100,6 +111,9 @@ func (a *API) Handler() http.Handler {
 
 	mux.HandleFunc("GET "+Prefix+"/models", a.listModels)
 	write("POST "+Prefix+"/models", a.createModel)
+	// Admin only although it changes nothing: it makes the server fetch
+	// from a registry the caller names.
+	write("POST "+Prefix+"/models/inspect", a.inspectModel)
 	mux.HandleFunc("GET "+Prefix+"/models/{id}", a.getModel)
 	write("PATCH "+Prefix+"/models/{id}", a.updateModel)
 	write("DELETE "+Prefix+"/models/{id}", a.deleteModel)
@@ -245,6 +259,35 @@ func (a *API) updateModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, m)
+}
+
+// inspectTimeout bounds the registry round trips behind one inspection;
+// the dialog waits for it while the user fills in the form.
+const inspectTimeout = 30 * time.Second
+
+func (a *API) inspectModel(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Reference string `json:"reference"`
+	}
+	if err := httpx.ReadJSON(r, &in); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	if a.opts.Inspector == nil {
+		httpx.WriteError(w, r, httpx.Unavailable("model inspection is not configured"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), inspectTimeout)
+	defer cancel()
+	info, err := a.opts.Inspector.Inspect(ctx, in.Reference)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"model":       info,
+		"recommended": deploy.Recommend(info),
+	})
 }
 
 func (a *API) deleteModel(w http.ResponseWriter, r *http.Request) {

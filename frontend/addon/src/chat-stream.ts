@@ -4,12 +4,21 @@ export interface ChatChunk {
   /** Model name from the engine's response. For "auto" this is the model that answered. */
   model?: string;
   content?: string;
+  /** What the model thought before answering, when the engine separates it (a reasoning parser). */
+  reasoning?: string;
   usage?: ChatUsage;
+}
+
+interface ChoicePart {
+  content?: string | null;
+  /** The older name of the field, which some servers still send. */
+  reasoning_content?: string | null;
+  reasoning?: string | null;
 }
 
 interface CompletionPayload {
   model?: string;
-  choices?: { delta?: { content?: string | null }; message?: { content?: string | null } }[];
+  choices?: { delta?: ChoicePart; message?: ChoicePart }[];
   usage?: ChatUsage | null;
   error?: { message?: string };
 }
@@ -19,8 +28,42 @@ function toChunk(payload: CompletionPayload): ChatChunk {
   // the HTTP status was already 200 by then.
   if (payload.error) throw new Error(payload.error.message || 'The engine reported an error.');
   const choice = payload.choices?.[0];
-  const content = choice?.delta?.content ?? choice?.message?.content;
-  return { model: payload.model, content: content ?? undefined, usage: payload.usage ?? undefined };
+  const part = choice?.delta ?? choice?.message;
+  return {
+    model: payload.model,
+    content: part?.content ?? undefined,
+    reasoning: part?.reasoning ?? part?.reasoning_content ?? undefined,
+    usage: payload.usage ?? undefined,
+  };
+}
+
+const THINK_OPEN = '<think>';
+const THINK_CLOSE = '</think>';
+
+/**
+ * Splits a reply from an engine without a reasoning parser into thinking and answer. Chat
+ * templates that open the <think> block in the prompt (Qwen3 with thinking on) leave only the
+ * closing tag in the reply, so text before a lone </think> is thinking too. While a reply that
+ * started with <think> is still streaming, all of it is thinking so far.
+ */
+export function splitThinking(text: string): { reasoning: string; content: string } {
+  const close = text.indexOf(THINK_CLOSE);
+  if (close >= 0) {
+    const before = text.slice(0, close);
+    const open = before.indexOf(THINK_OPEN);
+    // A <think> block in the middle of an answer is quoted text, not thinking.
+    if (open < 0 || before.slice(0, open).trim() === '') {
+      return {
+        reasoning: (open < 0 ? before : before.slice(open + THINK_OPEN.length)).trim(),
+        content: text.slice(close + THINK_CLOSE.length).trimStart(),
+      };
+    }
+  }
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith(THINK_OPEN)) {
+    return { reasoning: trimmed.slice(THINK_OPEN.length).trimStart(), content: '' };
+  }
+  return { reasoning: '', content: text };
 }
 
 /** Reads an OpenAI chat completion event stream, one chunk per `data:` event. */

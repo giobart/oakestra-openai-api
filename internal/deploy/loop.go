@@ -341,7 +341,7 @@ func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec 
 		Name:          r.serviceName,
 		Namespace:     m.cfg.AppNS,
 		Image:         mod.EngineImage,
-		Command:       CapUnifiedMemory(EngineArgv(mod, m.cfg.ModelMountPath, r.engineKey), mod, node),
+		Command:       FitContextLength(CapUnifiedMemory(EngineArgv(mod, m.cfg.ModelMountPath, r.engineKey), mod, node)),
 		HostPort:      r.hostPort,
 		ContainerPort: mod.ContainerPort,
 		MemoryMB:      mod.MemoryMB,

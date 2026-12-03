@@ -139,6 +139,14 @@ routing as `/v1/chat/completions` but needs no API key. Its usage counts against
 limit. Each reply shows latency and token counts. "Copy" puts the conversation on the clipboard as
 a curl command for the public endpoint.
 
+A model's thinking shows above its answer as a "Thinking" line that is open while the model thinks
+and folds into "Thought" with the time it took once the answer starts. The playground reads the
+`reasoning` (or `reasoning_content`) field an engine with a reasoning parser sends, and for an
+engine without one it splits a `<think>...</think>` block off the reply. Thinking is never sent
+back to the model with the conversation. "Think before answering" under Parameters sends
+`chat_template_kwargs: {"enable_thinking": false}` when switched off, which models with a thinking
+mode (Qwen3 and others) honor and other models ignore.
+
 ### Usage
 
 The Usage page shows requests, tokens, error rate, average time to first token and output speed for
@@ -189,7 +197,7 @@ users are picked from it. Otherwise type the user names.
 | Engine image | Container image of the engine. Empty means `OOA_DEFAULT_ENGINE_IMAGE` (vLLM). A short Docker Hub name such as `vllm/vllm-openai` is sent to Oakestra as `docker.io/vllm/vllm-openai`, because the node engine's containerd does not add the registry itself. |
 | Extra engine arguments | One per line, appended to the engine command. |
 | Command override | Optional argv, one element per line, for engines other than vLLM. |
-| Memory, GPUs | Resources requested in the SLA. Memory is entered in GB or MB. |
+| Memory, GPUs | Resources requested in the SLA. Memory is entered in GB or MB. A new model asks for 1 GPU, which the default vLLM image needs. |
 | Eligible for auto | Whether `auto` may route to this model. |
 
 Without a command override the engine runs
@@ -201,6 +209,27 @@ entirely, so an image alone is not enough for an engine whose server is not star
 Your command must serve the OpenAI API on `{port}`, answer `/health` and `/v1/models`, and require
 `{api_key}` as bearer token.
 
+**Sizing from the artifact.** Once a reference is entered, the dialog reads the model from its
+registry without pulling the weights (`POST /admin/v1/models/inspect`, admins only): the weight size
+from the manifest, the context length and attention layout from `config.json`, and from the chat
+template whether the model thinks and how it calls tools. It shows those facts and recommends:
+
+- Memory: the weights, a KV cache for 32k tokens (or the model's context, if shorter) and vLLM's
+  overhead (4 GiB plus a tenth of the weights), in whole GB. A 27B FP8 model gets 38 GB, a 4B BF16
+  one 17 GB. More memory gives a longer context (see Context length below).
+- GPUs: 1. More GPUs also need `--tensor-parallel-size`.
+- Engine arguments: vLLM's reasoning and tool call parsers for the template's format, when vLLM
+  has a parser for it: `--reasoning-parser=qwen3` for Qwen models that think,
+  `--reasoning-parser=deepseek_r1` for DeepSeek, and `--enable-auto-tool-choice` with
+  `--tool-call-parser=hermes` (JSON tool calls) or `qwen3_coder` (Qwen's XML tool calls).
+
+A new model gets these values in every field you have not edited, and its name from the
+repository. When you edit a model, or have changed a field yourself, "Use recommended" applies
+them. Below the resources the dialog lists the nodes that can run the model as entered: an active
+node with the ModelPack CSI driver, enough GPUs, and memory for it (90% of the VRAM on a GPU with
+its own, 90% of the RAM on a GPU that shares it). Only public models can be read; for a private one
+the dialog says so and leaves the fields alone.
+
 **GPUs that share memory with the host.** vLLM claims `--gpu-memory-utilization` (default 0.9) of
 the device memory it sees. On a node whose GPU reports no VRAM of its own, such as an NVIDIA GB10
 (DGX Spark), that memory is the node's RAM, so the default would take nearly all of it, starve the
@@ -210,6 +239,14 @@ neither the command nor the extra arguments set the flag, the addon appends
 between 0.01 and 0.9. A 16 GB model on a 128 GB Spark gets 0.13. vLLM then uses what the SLA
 reserves, so set Memory to what the model needs for weights plus KV cache. Set the flag yourself to
 override it; nodes with dedicated VRAM keep vLLM's default.
+
+**Context length.** vLLM's default context length is the model's full context, often 128k or 256k
+tokens. Its KV cache can need more memory than is left after the weights, and vLLM then exits
+after loading them. When `vllm serve` runs and neither the command nor the extra arguments set
+`--max-model-len`, the addon appends `--max-model-len=auto`: vLLM uses the full context if it fits
+and the largest length that fits otherwise. More memory gives a longer context. Set
+`--max-model-len` yourself to pick a length, or if your engine image is a vLLM that does not
+accept `auto` (the default image does).
 
 While a model has deployments only "eligible for auto" and labels can be edited. A model can be
 deleted once its deployments are removed.
@@ -419,7 +456,8 @@ internal/config       env parsing, validation reporting all problems at once
 internal/store        SQLite (pure Go), migrations, settings
 internal/httpx        JSON helpers, error envelope, middleware, Serve
 internal/oakestra     the only package that builds Oakestra requests (+ oakestratest fake)
-internal/deploy       models, deployments, lifecycle loop, node listing, engine argv
+internal/deploy       models, deployments, lifecycle loop, node listing, engine argv, sizing
+internal/modelpack    reads ModelPack artifacts from their registry (weights, config.json, template)
 internal/scheduler    Strategy interface, registry, least-inflight (stdlib only)
 internal/gateway      /v1 proxy, endpoint table, in-flight counters, OpenAI errors
 internal/auth         API keys (hashed), access policy, grants and quotas, dashboard token introspection
@@ -428,7 +466,7 @@ frontend/addon        dashboard UI addon (Module Federation remote, nginx contai
 deploy/               register-addon.py, env.example, smoke.sh
 ```
 
-Import direction: `cmd -> api -> {deploy, gateway, auth, scheduler} -> {oakestra, store, httpx,
-config}`. `gateway` never imports `deploy`; `cmd` connects them with callbacks.
+Import direction: `cmd -> api -> {deploy, gateway, auth, scheduler} -> {oakestra, modelpack, store,
+httpx, config}`. `gateway` never imports `deploy`; `cmd` connects them with callbacks.
 
 See `AGENTS.md` for conventions and invariants.

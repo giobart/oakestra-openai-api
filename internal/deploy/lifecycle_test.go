@@ -37,7 +37,8 @@ func TestHappyPath(t *testing.T) {
 	if svcs[0].ID != r.serviceID || sla.MicroserviceName != r.serviceName {
 		t.Errorf("service %s %s, row %s %s", svcs[0].ID, sla.MicroserviceName, r.serviceID, r.serviceName)
 	}
-	wantCmd := []string{"vllm", "serve", "/model", "--served-model-name", "qwen", "--port", "8000", "--api-key", r.engineKey}
+	wantCmd := []string{"vllm", "serve", "/model", "--served-model-name", "qwen", "--port", "8000", "--api-key", r.engineKey,
+		"--max-model-len=auto"}
 	if !slices.Equal(sla.Cmd, wantCmd) {
 		t.Errorf("cmd = %q, want %q", sla.Cmd, wantCmd)
 	}

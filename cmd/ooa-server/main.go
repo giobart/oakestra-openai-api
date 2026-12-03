@@ -19,6 +19,7 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
@@ -95,7 +96,7 @@ func run() error {
 	}
 	admin := api.New(api.Options{
 		DB: db, Deploy: mgr, Keys: keys, Access: access, Gateway: gw, Chat: gw.ServeChat, Usage: usage,
-		SchedulerDeps: deps, Scheduler: setting,
+		SchedulerDeps: deps, Scheduler: setting, Inspector: modelpack.NewClient(nil),
 		AuthMode: cfg.AdminAuth, Introspector: in,
 		PublicURL: cfg.PublicURL, Version: version, Logger: logger,
 	})

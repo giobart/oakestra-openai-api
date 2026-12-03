@@ -64,6 +64,24 @@ func CapUnifiedMemory(argv []string, m Model, n Node) []string {
 	return append(slices.Clone(argv), gpuMemoryFlag+"="+strconv.FormatFloat(share, 'f', 2, 64))
 }
 
+// maxModelLenFlag is vLLM's context length. Its default is the model's full
+// context, whose KV cache alone can exceed the memory the SLA reserves: a
+// 27B model with 262144 tokens needs 16 GiB of KV cache for one request, and
+// vLLM refuses to start after minutes of loading weights.
+const maxModelLenFlag = "--max-model-len"
+
+// FitContextLength appends --max-model-len=auto to a vLLM argv that sets no
+// context length, so vLLM uses the model's full context when it fits in the
+// memory left after the weights and the largest that fits otherwise. The
+// default image (vLLM 0.31) accepts "auto"; an older engine image that
+// rejects it needs the flag set explicitly, which also turns this off.
+func FitContextLength(argv []string) []string {
+	if !isVLLMServe(argv) || hasFlag(argv, maxModelLenFlag) {
+		return argv
+	}
+	return append(slices.Clone(argv), maxModelLenFlag+"=auto")
+}
+
 func isVLLMServe(argv []string) bool {
 	return len(argv) >= 2 && path.Base(argv[0]) == "vllm" && argv[1] == "serve"
 }

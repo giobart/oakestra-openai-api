@@ -29,6 +29,7 @@ import {
 import {
   ArrowUpIcon,
   BoxIcon,
+  BrainIcon,
   ChevronDownIcon,
   MessagesSquareIcon,
   SlidersHorizontalIcon,
@@ -48,7 +49,7 @@ import {
   useRefreshMe,
 } from '../api';
 import { AccessGate, QuotaSummary } from '../components/access';
-import { readChatResponse, readChatStream } from '../chat-stream';
+import { readChatResponse, readChatStream, splitThinking } from '../chat-stream';
 import {
   Bubble,
   BubbleContent,
@@ -65,12 +66,24 @@ import {
   MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
 } from '../components/chat';
 import { curlCommand, formatMs } from '../lib';
 import type { ChatMessage, ChatRequest, ChatUsage } from '../types';
 
 interface Turn extends ChatMessage {
   id: number;
+  /** What an assistant turn thought before answering; never sent back to the model. */
+  reasoning?: string;
+  /** From sending until the answer started, once it has. */
+  thinkingMs?: number;
   /** Set on assistant turns once they finish. */
   stats?: { model: string; ms: number; firstTokenMs?: number; usage?: ChatUsage };
   error?: string;
@@ -83,6 +96,8 @@ interface Options {
   temperature: string;
   maxTokens: string;
   stream: boolean;
+  /** Off asks a model with a thinking mode (Qwen3 and others) to answer directly. */
+  thinking: boolean;
 }
 
 type SetOption = <K extends keyof Options>(key: K, value: Options[K]) => void;
@@ -123,6 +138,8 @@ function buildRequest(opts: Options, history: ChatMessage[]): ChatRequest {
   const maxTokens = Number.parseInt(opts.maxTokens, 10);
   if (opts.maxTokens.trim() && maxTokens > 0) req.max_tokens = maxTokens;
   if (opts.stream) req.stream_options = { include_usage: true };
+  // Templates without the variable ignore it, so it is safe to send to any model.
+  if (!opts.thinking) req.chat_template_kwargs = { enable_thinking: false };
   return req;
 }
 
@@ -164,11 +181,45 @@ function UserTurn({ turn }: { turn: Turn }) {
   );
 }
 
+/**
+ * The model's thinking as a trace line. It stays open while the model thinks, so the reasoning
+ * can be watched as it streams, and folds away once the answer starts; a click overrides both.
+ */
+function ThinkingTrace({ turn, thinking }: { turn: Turn; thinking: boolean }) {
+  const [userOpen, setUserOpen] = useState<boolean>();
+  return (
+    <Trace>
+      <TraceCollapsible open={userOpen ?? thinking} onOpenChange={setUserOpen}>
+        <TraceCollapsibleTrigger>
+          <TraceLine status={thinking ? 'running' : undefined}>
+            <TraceIcon>
+              <BrainIcon />
+            </TraceIcon>
+            <TraceTitle>{thinking ? 'Thinking' : 'Thought'}</TraceTitle>
+            {!thinking && turn.thinkingMs !== undefined ? (
+              <TraceDescription>{formatMs(turn.thinkingMs)}</TraceDescription>
+            ) : null}
+          </TraceLine>
+        </TraceCollapsibleTrigger>
+        <TraceCollapsibleContent
+          data-testid="assistant-reasoning"
+          className="oai:text-sm oai:whitespace-pre-wrap"
+        >
+          {turn.reasoning}
+        </TraceCollapsibleContent>
+      </TraceCollapsible>
+    </Trace>
+  );
+}
+
 function AssistantTurn({ turn, running }: { turn: Turn; running: boolean }) {
-  const waiting = running && !turn.content;
+  const waiting = running && !turn.content && !turn.reasoning;
   return (
     <Message>
       <MessageContent>
+        {turn.reasoning ? (
+          <ThinkingTrace turn={turn} thinking={running && !turn.content} />
+        ) : null}
         {turn.content || waiting ? (
           <Bubble variant="ghost">
             <BubbleContent data-testid="assistant-message" className="oai:whitespace-pre-wrap">
@@ -257,6 +308,7 @@ function ParametersPopover({ opts, set }: { opts: Options; set: SetOption }) {
     opts.temperature.trim() !== '',
     opts.maxTokens.trim() !== '',
     !opts.stream,
+    !opts.thinking,
   ].filter(Boolean).length;
   return (
     <Popover>
@@ -320,6 +372,19 @@ function ParametersPopover({ opts, set }: { opts: Options; set: SetOption }) {
             />
             <FieldLabel htmlFor="pg-stream">Stream the answer</FieldLabel>
           </Field>
+          <Field orientation="horizontal">
+            <Switch
+              id="pg-thinking"
+              checked={opts.thinking}
+              onCheckedChange={(checked) => set('thinking', checked)}
+              aria-describedby="pg-thinking-hint"
+            />
+            <FieldLabel htmlFor="pg-thinking">Think before answering</FieldLabel>
+          </Field>
+          <FieldDescription id="pg-thinking-hint" className="oai:-mt-2">
+            For models with a thinking mode, such as Qwen3. Off answers faster; models without
+            one ignore it.
+          </FieldDescription>
           <FieldDescription>Empty fields keep the engine's defaults.</FieldDescription>
         </FieldGroup>
       </PopoverContent>
@@ -373,6 +438,7 @@ function PlaygroundContent() {
     temperature: '',
     maxTokens: '',
     stream: true,
+    thinking: true,
   });
   const [turns, setTurns] = useState<Turn[]>([]);
   const [draft, setDraft] = useState('');
@@ -410,7 +476,19 @@ function PlaygroundContent() {
     abort.current = controller;
     const start = performance.now();
     let firstTokenMs: number | undefined;
+    let thinkingMs: number | undefined;
     let usage: ChatUsage | undefined;
+    // An engine with a reasoning parser sends thinking in its own field; without one it arrives
+    // inside the text and is split out of the whole text so far, since a tag can span chunks.
+    let parsed = '';
+    let raw = '';
+    const show = () => {
+      const view = parsed ? { reasoning: parsed, content: raw } : splitThinking(raw);
+      if (view.reasoning && view.content && thinkingMs === undefined) {
+        thinkingMs = performance.now() - start;
+      }
+      update(reply.id, () => ({ content: view.content, reasoning: view.reasoning || undefined }));
+    };
     try {
       const response = await client.chat(req, controller.signal);
       let routed = model;
@@ -418,19 +496,27 @@ function PlaygroundContent() {
         for await (const chunk of readChatStream(response.body)) {
           if (chunk.usage) usage = chunk.usage;
           if (chunk.model) routed = chunk.model;
-          if (!chunk.content) continue;
+          if (!chunk.content && !chunk.reasoning) continue;
           firstTokenMs ??= performance.now() - start;
-          const piece = chunk.content;
-          update(reply.id, (t) => ({ content: t.content + piece }));
+          parsed += chunk.reasoning ?? '';
+          raw += chunk.content ?? '';
+          show();
         }
       } else {
         const result = await readChatResponse(response);
         usage = result.usage;
         if (result.model) routed = result.model;
-        update(reply.id, () => ({ content: result.content ?? '' }));
+        parsed = result.reasoning ?? '';
+        raw = result.content ?? '';
+        show();
       }
       const ms = performance.now() - start;
-      update(reply.id, () => ({ stats: { model: routed, ms, firstTokenMs, usage } }));
+      // A reply that ran out of tokens while thinking has thought for all of its time.
+      thinkingMs ??= ms;
+      update(reply.id, (t) => ({
+        stats: { model: routed, ms, firstTokenMs, usage },
+        thinkingMs: t.reasoning ? thinkingMs : undefined,
+      }));
     } catch (err) {
       update(reply.id, () =>
         controller.signal.aborted

@@ -49,6 +49,36 @@ func TestEngineArgv(t *testing.T) {
 	}
 }
 
+func TestFitContextLength(t *testing.T) {
+	vllm := []string{"vllm", "serve", "/model", "--port", "8000"}
+	tests := []struct {
+		name string
+		argv []string
+		want []string
+	}{
+		{"vllm serve gets auto", vllm, append(slices.Clone(vllm), "--max-model-len=auto")},
+		{"template running vllm serve", []string{"/usr/local/bin/vllm", "serve", "/model/sub"},
+			[]string{"/usr/local/bin/vllm", "serve", "/model/sub", "--max-model-len=auto"}},
+		{"user set it with =", append(slices.Clone(vllm), "--max-model-len=32768"),
+			append(slices.Clone(vllm), "--max-model-len=32768")},
+		{"user set it as two args", append(slices.Clone(vllm), "--max-model-len", "32k"),
+			append(slices.Clone(vllm), "--max-model-len", "32k")},
+		{"other engine", []string{"llama-server", "-m", "/model/m.gguf"}, []string{"llama-server", "-m", "/model/m.gguf"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := slices.Clone(tt.argv)
+			got := FitContextLength(tt.argv)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("FitContextLength = %q\nwant               %q", got, tt.want)
+			}
+			if !slices.Equal(tt.argv, in) {
+				t.Errorf("FitContextLength modified its input: %q", tt.argv)
+			}
+		})
+	}
+}
+
 func TestCapUnifiedMemory(t *testing.T) {
 	unified := Node{VGPUs: 1, VRAMMB: 0, MemoryTotalMB: 128000}
 	dedicated := Node{VGPUs: 1, VRAMMB: 81920, MemoryTotalMB: 128000}

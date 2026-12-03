@@ -2,6 +2,7 @@ import {
   Alert,
   AlertDescription,
   AlertTitle,
+  Badge,
   Button,
   Collapsible,
   CollapsibleContent,
@@ -28,12 +29,26 @@ import {
   ToggleGroupItem,
   plural,
 } from '@oakestra/ui';
-import { AlertCircleIcon, ChevronDownIcon, LoaderCircleIcon } from 'lucide-react';
-import { useState } from 'react';
+import {
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  LoaderCircleIcon,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 
-import { useSaveModel } from '../api';
+import { useModelInspection, useNodes, useSaveModel } from '../api';
 import { splitLines } from '../lib';
-import type { Model } from '../types';
+import {
+  fitNodes,
+  formatGb,
+  formatTokens,
+  inspectableReference,
+  mergeArgs,
+  suggestName,
+} from '../model-sizing';
+import type { Model, ModelInspection, ModelRecommendation } from '../types';
 
 type MemoryUnit = 'GB' | 'MB';
 
@@ -75,9 +90,50 @@ const fromModel = (model?: Model): FormState => ({
   engineArgs: model?.engine_args.join('\n') ?? '',
   command: model?.command?.join('\n') ?? '',
   ...memoryFields(model?.memory_mb),
-  vgpus: String(model?.vgpus ?? 0),
+  // The default engine is vLLM for GPUs; a new model on CPU would not start.
+  vgpus: String(model?.vgpus ?? 1),
   auto: model?.auto ?? true,
 });
+
+/** Fields the inspection fills in until the user edits them. */
+type Prefilled = 'name' | 'memory' | 'vgpus' | 'engineArgs';
+
+/**
+ * The fields the user has not edited, set from the inspection. Untouched engine arguments hold
+ * only an earlier suggestion, so they are replaced rather than merged: switching from a Qwen to a
+ * Llama reference must not keep the Qwen parsers.
+ */
+function prefill(
+  form: FormState,
+  inspection: ModelInspection,
+  reference: string,
+  touched: ReadonlySet<Prefilled>,
+): FormState {
+  const rec = inspection.recommended;
+  const next = { ...form };
+  if (!touched.has('name')) next.name = suggestName(reference) || form.name;
+  if (!touched.has('memory')) Object.assign(next, memoryFields(rec.memory_mb));
+  if (!touched.has('vgpus')) next.vgpus = String(rec.vgpus);
+  if (!touched.has('engineArgs')) next.engineArgs = rec.engine_args.join('\n');
+  return next;
+}
+
+/** The recommendation applied on request: memory and GPUs replaced, missing flags added. */
+const applyRecommendation = (form: FormState, rec: ModelRecommendation): FormState => ({
+  ...form,
+  ...memoryFields(rec.memory_mb),
+  vgpus: String(rec.vgpus),
+  engineArgs: mergeArgs(splitLines(form.engineArgs), rec.engine_args).join('\n'),
+});
+
+function useDebounced<T>(value: T, ms: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return debounced;
+}
 
 // Mirrors validateModel in internal/deploy/models.go; the backend stays the authority and its
 // message is shown when it disagrees.
@@ -138,8 +194,27 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
     () => (model?.engine_args.length ?? 0) > 0 || (model?.command?.length ?? 0) > 0,
   );
   const save = useSaveModel();
-  const set = <K extends keyof FormState>(field: K, value: FormState[K]) =>
+  const touched = useRef(new Set<Prefilled>());
+  const set = <K extends keyof FormState>(field: K, value: FormState[K]) => {
+    if (field === 'name' || field === 'memory' || field === 'vgpus' || field === 'engineArgs') {
+      touched.current.add(field);
+    }
     setForm((current) => ({ ...current, [field]: value }));
+  };
+
+  // Waits for a pause in typing, so the registry is asked once per reference and not per key.
+  const reference = useDebounced(inspectableReference(form.reference), 500);
+  const inspection = useModelInspection(reference);
+  const recommended = inspection.data?.recommended;
+  const prefilledFrom = useRef<ModelInspection | undefined>(undefined);
+  useEffect(() => {
+    // Only a new model is filled in by itself; editing one keeps its values and offers the
+    // recommendation instead.
+    const data = inspection.data;
+    if (model || !data || prefilledFrom.current === data) return;
+    prefilledFrom.current = data;
+    setForm((current) => prefill(current, data, reference, touched.current));
+  }, [model, inspection.data, reference]);
 
   const errors = submitted ? validate(form) : {};
   const memoryMb = toMb(form.memory, form.memoryUnit);
@@ -244,6 +319,7 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
                     CSI driver.
                   </FieldDescription>
                   <FieldError>{errors.reference}</FieldError>
+                  {reference ? <InspectionSummary inspection={inspection} /> : null}
                 </Field>
               </FieldSet>
 
@@ -304,10 +380,25 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
                       aria-invalid={!!errors.vgpus}
                       aria-describedby="model-gpus-hint"
                     />
-                    <FieldDescription id="model-gpus-hint">0 runs on CPU only.</FieldDescription>
+                    <FieldDescription id="model-gpus-hint">
+                      The default vLLM image needs 1. 0 runs on CPU only.
+                    </FieldDescription>
                     <FieldError>{errors.vgpus}</FieldError>
                   </Field>
                 </div>
+                {recommended ? (
+                  <RecommendationLine
+                    recommended={recommended}
+                    form={form}
+                    onApply={() => {
+                      touched.current.add('memory').add('vgpus').add('engineArgs');
+                      setForm((current) => applyRecommendation(current, recommended));
+                    }}
+                  />
+                ) : null}
+                {memoryMb > 0 && !errors.memory ? (
+                  <NodeFitSummary memoryMb={memoryMb} vgpus={Number(form.vgpus) || 0} />
+                ) : null}
                 <Field
                   orientation="horizontal"
                   className="oai:items-start oai:rounded-lg oai:border oai:p-4"
@@ -375,11 +466,13 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
                         className="oai:font-mono oai:text-[13px]"
                         value={form.engineArgs}
                         onChange={(e) => set('engineArgs', e.target.value)}
-                        placeholder={'--max-model-len\n8192'}
+                        placeholder={'--reasoning-parser=qwen3\n--enable-auto-tool-choice\n--tool-call-parser=hermes'}
                         aria-describedby="model-args-hint"
                       />
                       <FieldDescription id="model-args-hint">
-                        One argument per line, appended to the engine command.
+                        One argument per line, appended to the engine command. With vLLM the addon adds
+                        --max-model-len=auto, and --gpu-memory-utilization on GPUs without their own
+                        memory, unless you set them here.
                       </FieldDescription>
                     </Field>
                     <Field>
@@ -431,5 +524,128 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** What the artifact says about the model, under the reference field. */
+function InspectionSummary({
+  inspection,
+}: {
+  inspection: ReturnType<typeof useModelInspection>;
+}) {
+  if (inspection.isPending) {
+    return (
+      <FieldDescription className="oai:flex oai:items-center oai:gap-2">
+        <LoaderCircleIcon aria-hidden className="oai:size-3.5 oai:animate-spin" />
+        Reading the model from its registry...
+      </FieldDescription>
+    );
+  }
+  if (inspection.isError) {
+    return (
+      <FieldDescription role="status">
+        Could not read the model: {inspection.error.message}
+      </FieldDescription>
+    );
+  }
+  const { model, recommended } = inspection.data;
+  const facts = [model.family, model.param_size, model.precision].filter(Boolean).join(' · ');
+  return (
+    <div
+      role="status"
+      aria-label="Model details"
+      className="oai:flex oai:flex-wrap oai:items-center oai:gap-1.5"
+    >
+      {facts ? <Badge variant="secondary">{facts}</Badge> : null}
+      {model.weights_bytes > 0 ? (
+        <Badge variant="outline">{formatGb(model.weights_bytes)} weights</Badge>
+      ) : null}
+      {model.max_context ? (
+        <Badge variant="outline">{formatTokens(model.max_context)} context</Badge>
+      ) : null}
+      {model.reasoning ? <Badge variant="outline">Thinking</Badge> : null}
+      {model.tool_calls ? <Badge variant="outline">Tool calls</Badge> : null}
+      {recommended.engine_args.length === 0 && (model.reasoning || model.tool_calls) ? (
+        <span className="oai:text-xs oai:text-muted-foreground">
+          No known vLLM parser for this format; add one under Engine if you need it.
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+/** The recommendation, with a button to use it once the form differs from it. */
+function RecommendationLine({
+  recommended,
+  form,
+  onApply,
+}: {
+  recommended: ModelRecommendation;
+  form: FormState;
+  onApply: () => void;
+}) {
+  const args = splitLines(form.engineArgs);
+  const applied =
+    toMb(form.memory, form.memoryUnit) === recommended.memory_mb &&
+    Number(form.vgpus) === recommended.vgpus &&
+    mergeArgs(args, recommended.engine_args).length === args.length;
+  const gpus = `${recommended.vgpus} GPU${recommended.vgpus === 1 ? '' : 's'}`;
+  return (
+    <div className="oai:flex oai:flex-wrap oai:items-center oai:justify-between oai:gap-2 oai:rounded-lg oai:bg-muted/50 oai:px-3 oai:py-2 oai:text-sm">
+      <span className="oai:text-muted-foreground">
+        Recommended: <span className="oai:text-foreground">{recommended.memory_mb / MB_PER_GB} GB</span>{' '}
+        and <span className="oai:text-foreground">{gpus}</span>, enough for the weights and a{' '}
+        {formatTokens(recommended.context_length)} token context. More memory gives a longer one.
+      </span>
+      {applied ? null : (
+        <Button type="button" variant="outline" size="sm" onClick={onApply}>
+          Use recommended
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** Which nodes could run the model with the resources as entered. */
+function NodeFitSummary({ memoryMb, vgpus }: { memoryMb: number; vgpus: number }) {
+  const nodes = useNodes();
+  if (!nodes.data) return null;
+  const fits = fitNodes(nodes.data.nodes, memoryMb, vgpus);
+  // Without a node that has the CSI driver nothing can be placed anyway; the Placement page
+  // explains that.
+  if (fits.length === 0) return null;
+
+  const good = fits.filter((f) => f.fits);
+  if (good.length === 0) {
+    return (
+      <Alert variant="warning">
+        <AlertTriangleIcon aria-hidden />
+        <AlertTitle>No node can run this model</AlertTitle>
+        <AlertDescription>
+          <ul className="oai:flex oai:flex-col oai:gap-0.5">
+            {fits.map((f) => (
+              <li key={`${f.node.cluster}/${f.node.name}`}>
+                {f.node.name} {f.reason}.
+              </li>
+            ))}
+          </ul>
+          {vgpus > 0 ? 'Use less memory, or a smaller or more strongly quantized model.' : null}
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  const names = good.map((f) => f.node.name);
+  const shown = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
+  const busy = good.filter((f) => f.busy);
+  return (
+    <p className="oai:flex oai:items-start oai:gap-2 oai:text-sm oai:text-muted-foreground">
+      <CheckIcon aria-hidden className="oai:mt-0.5 oai:size-4 oai:shrink-0 oai:text-success" />
+      <span>
+        Fits on {shown}.
+        {busy.length > 0
+          ? ` ${busy.map((f) => f.node.name).join(', ')} ${busy.length === 1 ? 'has' : 'have'} less free memory than that right now.`
+          : null}
+      </span>
+    </p>
   );
 }
