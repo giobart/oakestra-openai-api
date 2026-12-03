@@ -1174,4 +1174,25 @@ describe('OverviewPage traffic', () => {
     expect(screen.getByRole('link', { name: /View usage/ }).getAttribute('href')).toMatch(/\/usage$/);
     expect(await screen.findByRole('img', { name: /Requests per interval/ })).toBeTruthy();
   });
+
+  it('uses the singular for one request', async () => {
+    const { addonFetch } = createBackend({
+      'GET /v1/overview': () => ({
+        public_url: '',
+        version: '1.2.3',
+        oakestra: { reachable: true },
+        models: 1,
+        deployments: { total: 1, ready: 1 },
+        keys: 0,
+        scheduler: 'least-inflight',
+      }),
+      'GET /v1/usage': () =>
+        usageReport({
+          group_by: 'source',
+          total: { requests: 1, prompt_tokens: 1, completion_tokens: 0, errors: 0, avg_ttft_ms: 3, output_tps: 0 },
+        }),
+    });
+    render(<OverviewPage />, addonFetch);
+    expect(await screen.findByText('1 request and 1 token in the last 24 hours.')).toBeTruthy();
+  });
 });

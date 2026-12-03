@@ -95,7 +95,7 @@ func TestCapUnifiedMemory(t *testing.T) {
 	}{
 		{"unified node gets memory_mb over total", vllm, gpuModel, unified, capped("0.13")},
 		{"rounds up to whole percent", vllm, Model{MemoryMB: 12801, VGPUs: 1}, unified, capped("0.11")},
-		{"never above vLLM's default", vllm, Model{MemoryMB: 500000, VGPUs: 1}, unified, capped("0.90")},
+		{"leaves the OS a tenth", vllm, Model{MemoryMB: 500000, VGPUs: 1}, unified, capped("0.90")},
 		{"never zero", vllm, Model{MemoryMB: 1, VGPUs: 1}, unified, capped("0.01")},
 		{"template running vllm serve", []string{"/usr/local/bin/vllm", "serve", "/model/sub"}, gpuModel, unified,
 			[]string{"/usr/local/bin/vllm", "serve", "/model/sub", "--gpu-memory-utilization=0.13"}},

@@ -46,11 +46,14 @@ export function formatTokens(tokens: number): string {
   return tokens % 1024 === 0 ? `${tokens / 1024}k` : `${Math.round(tokens / 1000)}k`;
 }
 
+/** vLLM's default --gpu-memory-utilization (0.92 in vLLM 0.31), its share of dedicated VRAM. */
+const VLLM_VRAM_SHARE = 0.92;
+
 /**
- * vLLM's share of a GPU's memory: its default on dedicated VRAM, and the addon's ceiling on a GPU
- * that shares the host's memory (CapUnifiedMemory in internal/deploy/argv.go).
+ * The addon's ceiling on a GPU that shares the host's memory, which leaves the OS a tenth of the
+ * RAM (CapUnifiedMemory in internal/deploy/argv.go).
  */
-const VLLM_MAX_SHARE = 0.9;
+const UNIFIED_MAX_SHARE = 0.9;
 
 export interface NodeFit {
   node: Node;
@@ -66,8 +69,8 @@ export interface NodeFit {
 
 /** How much of the node the engine may use for a model that wants vgpus GPUs. */
 function capacityMb(node: Node, vgpus: number): number {
-  if (vgpus > 0 && node.vram_mb > 0) return Math.floor(node.vram_mb * VLLM_MAX_SHARE);
-  if (vgpus > 0) return Math.floor(node.memory_total_mb * VLLM_MAX_SHARE);
+  if (vgpus > 0 && node.vram_mb > 0) return Math.floor(node.vram_mb * VLLM_VRAM_SHARE);
+  if (vgpus > 0) return Math.floor(node.memory_total_mb * UNIFIED_MAX_SHARE);
   return node.memory_total_mb;
 }
 

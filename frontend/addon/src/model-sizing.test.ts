@@ -54,7 +54,7 @@ describe('model sizing', () => {
       ['a100', true, false, ''],
       ['cpu', false, false, 'has no GPU'],
     ]);
-    expect(fitNodes([a100], 80 * 1024, 1)[0]?.reason).toBe('has room for 72 GB');
+    expect(fitNodes([a100], 80 * 1024, 1)[0]?.reason).toBe('has room for 73 GB');
     expect(fitNodes([cpu], 60 * 1024, 0)[0]?.fits).toBe(true);
   });
 });

@@ -39,17 +39,19 @@ func EngineArgv(m Model, modelPath, engineKey string) []string {
 }
 
 // gpuMemoryFlag is vLLM's cap on the share of device memory it claims for
-// weights and KV cache. Its default, 0.9, assumes a GPU of its own.
+// weights and KV cache. Its default, 0.92 in vLLM 0.31, assumes a GPU of its
+// own.
 const gpuMemoryFlag = "--gpu-memory-utilization"
 
 // CapUnifiedMemory appends --gpu-memory-utilization to a vLLM argv when the
 // model runs on a GPU that shares memory with the host (a GB10 or another
 // unified-memory system reports no VRAM). There the device memory vLLM sees
-// is the node's RAM, so its default of 0.9 would claim nearly all of it:
+// is the node's RAM, so its default of 0.92 would claim nearly all of it:
 // the OS can stall, a second engine cannot start, and Oakestra's accounting,
 // which reserves only the model's memory_mb, no longer matches. The share is
 // memory_mb over the node's total memory, rounded up to whole percent and
-// kept within [0.01, 0.9].
+// kept within [0.01, 0.9], so even a model that asks for the whole node
+// leaves the OS a tenth of its RAM.
 //
 // argv is returned unchanged when the model asks for no GPU, the node has
 // dedicated VRAM, the command is not `vllm serve`, or the user already set

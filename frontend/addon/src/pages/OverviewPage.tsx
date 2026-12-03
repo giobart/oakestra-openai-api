@@ -148,12 +148,17 @@ function nextStep(data: Overview, canUse: boolean, path: (...s: string[]) => str
   return null;
 }
 
+// plural from @oakestra/ui prints the raw number; these totals need the compact form (12K).
+function countOf(n: number, noun: string): string {
+  return `${formatCount(n)} ${n === 1 ? noun : `${noun}s`}`;
+}
+
 function TrafficCard() {
   const path = useAddonPath();
   const usage = useUsage({ range: '24h', groupBy: 'source', apiKeyId: '' });
   const total = usage.data?.total;
   const description = total
-    ? `${formatCount(total.requests)} requests and ${formatCount(total.prompt_tokens + total.completion_tokens)} tokens in the last 24 hours.`
+    ? `${countOf(total.requests, 'request')} and ${countOf(total.prompt_tokens + total.completion_tokens, 'token')} in the last 24 hours.`
     : 'Requests in the last 24 hours.';
   const chartSkeleton = <Skeleton className="oai:h-44 oai:w-full" />;
 
