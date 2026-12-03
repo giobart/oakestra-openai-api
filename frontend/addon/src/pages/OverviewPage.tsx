@@ -94,7 +94,9 @@ function SnippetBlock({ code, label }: { code: string; label: string }) {
 function SnippetTabs({ publicUrl }: { publicUrl: string }) {
   return (
     <Tabs defaultValue="curl">
-      <TabsList>
+      {/* The triggers' -mb-px underline overflows the list by 1px, and its overflow-x-auto
+          turns that into a vertical scrollbar. */}
+      <TabsList className="oai:overflow-y-hidden">
         {SNIPPETS.map((s) => (
           <TabsTrigger key={s.id} value={s.id}>
             {s.label}
