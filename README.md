@@ -24,25 +24,14 @@ until it answers. Clients call `/v1/chat/completions` with an API key. `model` i
 ```
 
 The backend has two listeners. The public one (container port 8080) serves `/v1/*`, `/healthz` and
-`/readyz`. The admin one (container port 8081) serves `/admin/v1` for the dashboard UI and its own
-`/healthz`; the UI container reaches it as `root_ooa:8081` and clients never should.
+`/readyz`. The admin one (container port 8081) serves `/admin/v1` and `/healthz` for the dashboard
+UI, which reaches it as `root_ooa:8081`; clients never should.
 
-Every deployment is a row with a state. A loop runs every `OOA_POLL_INTERVAL` (and whenever
-something kicks it) and does one idempotent step per row: create the Oakestra service, wait for the
-instance, probe the engine. There are no plans and no automatic retries.
-
-The gateway checks the API key, looks up the ready deployments for the requested model, rewrites
-`model` to the served name, sets the engine's own key and streams the answer back. The scheduler is
-only involved for `auto`: a strategy ranks the ready candidates and the gateway walks that order if
-an engine cannot be reached. The default strategy is `least-inflight`. An engine that refused a
-connection is tried after the others for 15 seconds, so a dead engine does not cost every request a
-connect timeout before the health probe takes it out of rotation.
-
-Addon containers are not on the Oakestra overlay, so every engine is published through the SLA port
-mapping on a host port of its node and the gateway calls `http://<node ip>:<host port>`. Each
-deployment gets its own engine key, otherwise the open host port would bypass your API keys.
-
-Clients never see nodes, clusters, deployments or engine keys. `/v1` responses carry none of that
+A loop runs every `OOA_POLL_INTERVAL` and moves each deployment one step: create the Oakestra
+service, wait for the instance, probe the engine. Nothing is retried automatically. Addon
+containers are not on the Oakestra overlay, so each engine is published on a host port of its node
+and the gateway calls `http://<node ip>:<host port>` with that engine's own key; without the key
+the open port would bypass your API keys. Clients never see nodes, deployments or engine keys
 unless `OOA_DEBUG_HEADERS=true`.
 
 ## Quick start (demo on a laptop)
@@ -69,24 +58,16 @@ Then open <http://localhost:8080> and log in as `Admin` with the password `Admin
 mock also knows `alice`, `bob`, `carol` and `dave`, password equal to the user name; see
 `docs/demo.md` in dashboard-v2).
 
-The addon's **Overview** page shows the number of models, ready deployments and API keys, whether
-Oakestra is reachable, the scheduler strategy, the traffic of the last 24 hours, the endpoint URL,
-and "Try it" snippets for curl, Python and JavaScript. Until something is set up it says what to do
-next.
+The addon's **Overview** page shows what is deployed, the traffic of the last 24 hours, the
+endpoint URL and snippets to try it, and says what to do next until something is set up.
 
 ![Overview page of the addon](docs/images/overview.png)
 
 1. Open **OpenAI API** in the sidebar, then **Models**, and create a model: a name such as
    `demo-small`, any reference such as `registry.example.com/models/demo:1b`, memory 4096 MB.
-2. Open **Placement**. It is a canvas you can pan (drag the background or scroll) and zoom
-   (pinch, Ctrl/Cmd-scroll or the buttons), with the worker nodes on it and a floating Models
-   box. Drag the model from the box onto a node. The node's free memory and GPUs update as you
-   plan, and a node that cannot take the model says why. Nothing is deployed until you press
-   **Apply**; **Discard** drops the plan. To take a model off a node, use the x on it or drag
-   it back to the box, then apply. The OpenAI API box at the top is the gateway. A solid line
-   runs from it to each node with a ready deployment, a dashed one to nodes whose deployments are
-   still starting or not applied yet. A failed deployment shows its error and a
-   Retry button on its node.
+2. Open **Placement**, drag the model onto a node (or use + on the node) and press **Apply**. A
+   node that cannot take the model says why. Lines from the gateway at the top show which nodes
+   serve traffic: solid once a deployment is ready, dashed while it starts.
 3. Open **API keys**, create a key and copy it. It is shown once.
 4. Call the endpoint (port 8095 is the public listener):
 
@@ -97,26 +78,18 @@ curl http://localhost:8095/v1/chat/completions \
   -H "Authorization: Bearer $OOA_KEY" -H "Content-Type: application/json" \
   -d '{"model":"demo-small","messages":[{"role":"user","content":"Hello"}]}'
 
-# streaming
+# "auto" lets the scheduler pick; "stream":true (with curl -N) streams the answer
 curl -N http://localhost:8095/v1/chat/completions \
   -H "Authorization: Bearer $OOA_KEY" -H "Content-Type: application/json" \
-  -d '{"model":"demo-small","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
-
-# let the scheduler choose among models marked "eligible for auto"
-curl http://localhost:8095/v1/chat/completions \
-  -H "Authorization: Bearer $OOA_KEY" -H "Content-Type: application/json" \
-  -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 Stop everything with `docker compose down -v` here and in `../dashboard-v2`. `make smoke` runs the
-same flow without a browser against the running stack.
-
-Besides the public endpoint on 8095, the demo publishes the admin API on `127.0.0.1:8096` (for
-`make smoke`) and the fake Oakestra on `127.0.0.1:10020`. `OOA_PORT`, `OOA_ADMIN_PORT` and
-`OOA_FAKEOAK_PORT` change them.
+same flow without a browser. The demo also publishes the admin API on `127.0.0.1:8096` and the fake
+Oakestra on `127.0.0.1:10020` (`OOA_PORT`, `OOA_ADMIN_PORT` and `OOA_FAKEOAK_PORT` change them).
 
 Only admins create and edit models, change the placement and open Settings. Playground and API keys
-are open to the users the access policy allows (see Access and quotas).
+are open to the users the access policy allows (see [Access and quotas](#access-and-quotas)).
 
 ## Using the API
 
@@ -136,7 +109,7 @@ Base URL: `http://<host>:8095/v1` (or your `OOA_PUBLIC_URL`). Every `/v1` call n
 first. `auto` routes among the ready deployments of models with "eligible for auto" set, ranked by
 the configured strategy; if the strategy fails or takes longer than 2 seconds the gateway falls back
 to `least-inflight`. If connecting to an engine fails before any response, the next candidate is
-tried, up to `OOA_MAX_ATTEMPTS`.
+tried, up to `OOA_MAX_ATTEMPTS`, and the failed engine goes to the back of the line for 15 seconds.
 
 Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`:
 
@@ -155,35 +128,27 @@ Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`:
 
 ### Playground
 
-The addon's Playground page lets users with access (see below) chat with any ready model or
-`auto`. Requests go to `POST /admin/v1/playground/chat/completions`, which uses the same gateway
-routing as `/v1/chat/completions` but needs no API key. Its usage counts against the user's
-limit. Each reply shows its total time, time to first token, output tokens and tokens per second.
-"Copy as curl" puts the conversation on the clipboard as a curl command for the public endpoint.
-Parameters holds a system prompt, temperature, max tokens and whether to stream the answer.
+Users with access (see below) can chat with any ready model or `auto` on the Playground page,
+without an API key. It routes like `/v1/chat/completions` and counts against the user's limit.
+Each reply shows its time, time to first token and tokens per second, and "Copy as curl" turns the
+conversation into a request for the public endpoint.
 
-A model's thinking shows above its answer as a "Thinking" line that is open while the model thinks
-and folds into "Thought" with the time it took once the answer starts. The playground reads the
-`reasoning` (or `reasoning_content`) field an engine with a reasoning parser sends, and for an
-engine without one it splits a `<think>...</think>` block off the reply. Thinking is never sent
-back to the model with the conversation. "Think before answering" under Parameters sends
-`chat_template_kwargs: {"enable_thinking": false}` when switched off, which models with a thinking
-mode (Qwen3 and others) honor and other models ignore.
+A model's thinking shows above its answer and folds away once the answer starts. It comes from the
+`reasoning` (or `reasoning_content`) field of an engine with a reasoning parser, or from a
+`<think>...</think>` block in the reply, and is never sent back to the model. Switching off "Think
+before answering" sends `chat_template_kwargs: {"enable_thinking": false}`, which Qwen3 and other
+models with a thinking mode honor.
 
 ### Usage
 
-The Usage page shows requests, tokens, error rate, average time to first token and output speed for
-the last 24 hours, 7 days or 30 days, grouped by source (API keys or Playground), API key, model,
-node or (admins only) user. The chart shows tokens or requests per hour. Output speed is completion
-tokens divided by total request time, so it includes prompt processing; failed requests and requests
-without completion tokens are left out. Click a key in the table to show only that key, broken down
-by model. Users who are not admins only ever see their own requests.
+The Usage page shows requests, tokens, error rate, time to first token and output speed for the
+last 24 hours, 7 days or 30 days, per source (API keys or Playground), API key, model, node or
+(admins only) user. Output speed is completion tokens over total request time, so it includes
+prompt processing. Users who are not admins only see their own requests.
 
-The gateway records one row per request that named a known model (unknown models and malformed
-requests are not counted) and keeps them for 31 days. Token counts come from the engine's `usage`
-object. For streamed chat and text completions the gateway sets `stream_options.include_usage` and strips
-the extra usage chunk again unless the client asked for it. Requests a scheduler strategy sends to a
-decision model are not recorded.
+The gateway records every request that named a known model and keeps it for 31 days. Token counts
+come from the engine's `usage` object; for streamed completions the gateway asks for it with
+`stream_options.include_usage` and drops that extra chunk unless the client asked for it too.
 
 ### Access and quotas
 
@@ -197,19 +162,18 @@ Settings page decides:
 | `everyone` | All dashboard users | every dashboard user |
 
 A key belongs to the user who created it. Users see and revoke their own keys, admins see all of
-them. Keys from before this feature have no owner, count as admin-managed, and are never limited.
-If a user loses access their keys answer 401, but they are not revoked: give access back and they
-work again.
+them. Keys without an owner (created before access control existed) count as admin-managed and are
+never limited. A user who loses access gets 401 on their keys, but the keys are not revoked and
+work again once access is back.
 
-Limits count prompt plus completion tokens over a rolling window of 1, 7 or 30 days, which is the
-same for everyone. The default limit applies to every user who is not an admin. Any user, admins
-included, can be given their own limit or set to unlimited. Over the limit, keys and the
-Playground get 429 `insufficient_quota` until older usage drops out of the window. The check runs
-before a request starts, so the request that crosses the limit still finishes, and the usage it
-sees can lag a few seconds.
+Limits count prompt plus completion tokens over a rolling window of 1, 7 or 30 days, the same for
+everyone. The default limit applies to every user who is not an admin; any user, admins included,
+can get their own limit or none. Over the limit, keys and the Playground get 429
+`insufficient_quota` until older usage drops out of the window. The check runs before a request
+starts, so the request that crosses the limit still finishes.
 
-When the admin's token may read the system manager's user list (`GET {OOA_AUTH_URL}/users/`),
-users are picked from it. Otherwise type the user names.
+If the admin's token may read the system manager's user list, users are picked from it; otherwise
+you type their names.
 
 ## Models page
 
@@ -223,58 +187,13 @@ users are picked from it. Otherwise type the user names.
 | Memory, GPUs | Resources requested in the SLA. Memory is entered in GB or MB. A new model asks for 1 GPU, which the default vLLM image needs. |
 | Eligible for auto | Whether `auto` may route to this model. |
 
-Without a command override the engine runs
-`vllm serve /model --served-model-name <name> --port 8000 --api-key <engine key>` plus your extra
-arguments. The container port defaults to 8000. With an override, these placeholders are replaced in
-every element: `{model_path}` (the mount path, `OOA_MODEL_MOUNT_PATH`), `{name}`, `{port}` and
-`{api_key}`. The override exists because the SLA `cmd` replaces the image's entrypoint and command
-entirely, so an image alone is not enough for an engine whose server is not started by default.
-Your command must serve the OpenAI API on `{port}`, answer `/health` and `/v1/models`, and require
-`{api_key}` as bearer token.
+The dialog reads the model's size, context length and chat template from its registry and suggests
+memory, GPUs and engine arguments. [docs/models.md](docs/models.md) covers how those are worked
+out, the engine command and its override, memory on GPUs that share it with the host, context
+length, and the labels and container port that only the admin API sets.
 
-**Sizing from the artifact.** Once a reference is entered, the dialog reads the model from its
-registry without pulling the weights (`POST /admin/v1/models/inspect`, admins only): the weight size
-from the manifest, the context length and attention layout from `config.json`, and from the chat
-template whether the model thinks and how it calls tools. It shows those facts and recommends:
-
-- Memory: the weights, a KV cache for 32k tokens (or the model's context, if shorter) and vLLM's
-  overhead (4 GiB plus a tenth of the weights), in whole GB. A 27B FP8 model gets 38 GB, a 4B BF16
-  one 17 GB. More memory gives a longer context (see Context length below).
-- GPUs: 1. More GPUs also need `--tensor-parallel-size`.
-- Engine arguments: vLLM's reasoning and tool call parsers for the template's format, when vLLM
-  has a parser for it: `--reasoning-parser=qwen3` for Qwen models that think,
-  `--reasoning-parser=deepseek_r1` for DeepSeek, and `--enable-auto-tool-choice` with
-  `--tool-call-parser=hermes` (JSON tool calls) or `qwen3_coder` (Qwen's XML tool calls).
-
-A new model gets these values in every field you have not edited, and its name from the
-repository. When you edit a model, or have changed a field yourself, "Use recommended" applies
-them. Below the resources the dialog lists the nodes that can run the model as entered: an active
-node with the ModelPack CSI driver, enough GPUs, and memory for it (92% of the VRAM on a GPU with
-its own, vLLM's default, and 90% of the RAM on a GPU that shares it). Only public models can be
-read; for a private one the dialog says so and leaves the fields alone.
-
-**GPUs that share memory with the host.** vLLM claims `--gpu-memory-utilization` (default 0.92) of
-the device memory it sees. On a node whose GPU reports no VRAM of its own, such as an NVIDIA GB10
-(DGX Spark), that memory is the node's RAM, so the default would take nearly all of it, starve the
-OS and leave no room for a second engine. When a GPU model runs `vllm serve` on such a node and
-neither the command nor the extra arguments set the flag, the addon appends
-`--gpu-memory-utilization=<memory / node total memory>`, rounded up to whole percent and kept
-between 0.01 and 0.9. A 16 GB model on a 128 GB Spark gets 0.13. vLLM then uses what the SLA
-reserves, so set Memory to what the model needs for weights plus KV cache. Set the flag yourself to
-override it; nodes with dedicated VRAM keep vLLM's default.
-
-**Context length.** vLLM's default context length is the model's full context, often 128k or 256k
-tokens. Its KV cache can need more memory than is left after the weights, and vLLM then exits
-after loading them. When `vllm serve` runs and neither the command nor the extra arguments set
-`--max-model-len`, the addon appends `--max-model-len=auto`: vLLM uses the full context if it fits
-and the largest length that fits otherwise. More memory gives a longer context. Set
-`--max-model-len` yourself to pick a length, or if your engine image is a vLLM that does not
-accept `auto` (the default image does).
-
-Labels and the container port (default 8000) are not in the dialog; set them through the admin API
-with `PATCH /admin/v1/models/{id}` (`labels`, `container_port`). A custom scheduler strategy reads
-the labels. While a model has deployments only "eligible for auto" and labels can be edited. A model
-can be deleted once its deployments are removed.
+While a model has deployments only "eligible for auto" and labels can be edited. A model can be
+deleted once its deployments are removed.
 
 ## Deployment states
 
@@ -330,76 +249,12 @@ All variables are optional except the service account. Durations use Go syntax (
 The server logs a warning at start for `OOA_ADMIN_AUTH=none`, for Admin/Admin as service account
 and for `OOA_DEBUG_HEADERS=true`. `deploy/env.example` lists the same variables.
 
-The demo's fake Oakestra (`ooa-fakeoak`) is configured by flags or `OOA_FAKEOAK_<FLAG>` variables:
-`-nodes`, `-clusters`, `-node-mem-mb`, `-node-used-mb`, `-arch`, `-gpus`, `-vram-mb`, `-node-ip`,
-`-cluster-ip`, `-no-modelpack`, `-user`, `-password`, `-spawn-engines`, `-engine-bind`,
-`-public-url`, `-listen`. See `cmd/ooa-fakeoak/doc.go`.
+The demo's fake Oakestra has its own flags; see `cmd/ooa-fakeoak/doc.go`.
 
-## Writing a custom scheduler strategy
+## Custom scheduler strategies
 
-Strategies live in `internal/scheduler`, which imports only the standard library. To add one, create
-a file there, implement `Strategy` and call `Register` from `init`. The gateway and the admin API
-do not need to change.
-
-```go
-package scheduler
-
-import (
-	"context"
-	"encoding/json"
-	"strings"
-)
-
-func init() {
-	Register("tiered", func(cfg json.RawMessage, d Deps) (Strategy, error) {
-		var c struct {
-			Classifier string `json:"classifier"` // name of a deployed model
-		}
-		if err := json.Unmarshal(cfg, &c); err != nil {
-			return nil, err
-		}
-		return &tiered{classifier: c.Classifier, deps: d}, nil
-	})
-}
-
-type tiered struct {
-	classifier string
-	deps       Deps
-}
-
-func (*tiered) Name() string { return "tiered" }
-
-// Short prompts go to models labelled tier=small. A decision model decides the rest.
-func (s *tiered) Rank(ctx context.Context, r Request, c []Candidate) ([]Candidate, error) {
-	tier := "small"
-	if r.ApproxTokens > 500 && len(r.Messages) > 0 {
-		answer, err := s.deps.Complete(ctx, s.classifier, []Message{
-			{Role: "system", Content: "Answer with one word: small or large."},
-			{Role: "user", Content: r.Messages[len(r.Messages)-1].Content},
-		})
-		if err != nil {
-			return nil, err // the gateway falls back to least-inflight
-		}
-		tier = strings.TrimSpace(answer)
-	}
-	var matching []Candidate
-	for _, cand := range c {
-		if cand.Labels["tier"] == tier {
-			matching = append(matching, cand)
-		}
-	}
-	return RankLeastInflight(matching), nil
-}
-```
-
-`Candidate.Labels` are the labels of the model; `Candidate.InFlight` and `TTFT` are live numbers.
-`Deps.Complete` runs a non-streaming chat completion on a ready model of your choice. `Rank` returns
-candidates best first and may drop some; an error or an empty result makes the gateway use
-`least-inflight`, and a call is cut off after 2 seconds. `Rank` must not modify its input.
-
-Select it by name on the **Settings** page, or set `OOA_SCHEDULER=tiered` before the first start
-(afterwards the stored setting wins). The strategy's JSON config is handed to the factory as `cfg`.
-Add a test next to the file; strategies are plain functions over `Request` and `Candidate`.
+`auto` is routed by a strategy, `least-inflight` by default. To write your own, see
+[docs/scheduler.md](docs/scheduler.md).
 
 ## Running on a real Oakestra
 
@@ -476,26 +331,4 @@ The dev server proxies `/api` to `OPENAI_API_DEV_API`, which defaults to `http:/
 Point it at the backend's admin listener; with the demo stack running that is
 `OPENAI_API_DEV_API=http://127.0.0.1:8096 pnpm dev`.
 
-Layout (Go module `github.com/robertjndw/oakestra-openai-api`, Go 1.26, `CGO_ENABLED=0`):
-
-```
-cmd/ooa-server        backend: config, wiring, two listeners, poll loop
-cmd/ooa-fakeoak       fake Oakestra with simulated nodes and built-in fake engines
-internal/config       env parsing, validation reporting all problems at once
-internal/store        SQLite (pure Go), migrations, settings
-internal/httpx        JSON helpers, error envelope, middleware, Serve
-internal/oakestra     the only package that builds Oakestra requests (+ oakestratest fake)
-internal/deploy       models, deployments, lifecycle loop, node listing, engine argv, sizing
-internal/modelpack    reads ModelPack artifacts from their registry (weights, config.json, template)
-internal/scheduler    Strategy interface, registry, least-inflight (stdlib only)
-internal/gateway      /v1 proxy, endpoint table, in-flight counters, OpenAI errors
-internal/auth         API keys (hashed), access policy, grants and quotas, dashboard token introspection
-internal/api          admin REST handlers
-frontend/addon        dashboard UI addon (Module Federation remote, nginx container)
-deploy/               register-addon.py, env.example, smoke.sh
-```
-
-Import direction: `cmd -> api -> {deploy, gateway, auth, scheduler} -> {oakestra, modelpack, store,
-httpx, config}`. `gateway` never imports `deploy`; `cmd` connects them with callbacks.
-
-See `AGENTS.md` for conventions and invariants.
+See [AGENTS.md](AGENTS.md) for the code layout, conventions and invariants.
