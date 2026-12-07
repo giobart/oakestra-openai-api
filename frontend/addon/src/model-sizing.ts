@@ -1,3 +1,5 @@
+import { formatBytes, plural } from '@oakestra/ui';
+
 import type { Node } from './types';
 
 /**
@@ -33,8 +35,7 @@ export function mergeArgs(current: string[], suggested: string[]): string[] {
 
 /** Whole gigabytes, or one decimal below ten (1.5 GB). */
 export function formatGb(bytes: number): string {
-  const gb = bytes / 1024 ** 3;
-  return `${gb < 10 ? Math.round(gb * 10) / 10 : Math.round(gb)} GB`;
+  return formatBytes(bytes, bytes < 10 * 1024 ** 3 ? 1 : 0);
 }
 
 /**
@@ -63,8 +64,6 @@ export interface NodeFit {
   busy: boolean;
   /** Why it does not fit; empty when it does. */
   reason: string;
-  /** Memory the engine can get there, in MB. */
-  capacityMb: number;
 }
 
 /** How much of the node the engine may use for a model that wants vgpus GPUs. */
@@ -86,7 +85,7 @@ export function fitNodes(nodes: Node[], memoryMb: number, vgpus: number): NodeFi
       const capacity = capacityMb(node, vgpus);
       let reason = '';
       if (vgpus > node.vgpus) {
-        reason = node.vgpus === 0 ? 'has no GPU' : `has ${node.vgpus} GPU${node.vgpus === 1 ? '' : 's'}`;
+        reason = node.vgpus === 0 ? 'has no GPU' : `has ${plural(node.vgpus, 'GPU')}`;
       } else if (memoryMb > capacity) {
         reason = `has room for ${Math.floor(capacity / 1024)} GB`;
       }
@@ -95,7 +94,6 @@ export function fitNodes(nodes: Node[], memoryMb: number, vgpus: number): NodeFi
         fits: reason === '',
         busy: reason === '' && memoryMb > node.memory_mb,
         reason,
-        capacityMb: capacity,
       };
     });
 }

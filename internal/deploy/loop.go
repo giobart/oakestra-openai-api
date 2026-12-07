@@ -277,7 +277,6 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 		m.log.Error("deploy: delete deployment row", "deployment", r.ID, "err", err)
 		return
 	}
-	delete(m.probeFailures, r.ID)
 	m.log.Info("deploy: deployment removed", "deployment", r.ID, "model", r.ModelName)
 }
 
@@ -329,11 +328,8 @@ func (m *Manager) placementNode(ctx context.Context, r row) (Node, error) {
 	if err != nil {
 		return Node{}, err
 	}
-	n, ok := nl.find(r.Cluster, r.Node)
-	if !ok && slices.Contains(nl.failedClusters, r.Cluster) {
-		return Node{}, fmt.Errorf("the nodes of cluster %q cannot be listed right now", r.Cluster)
-	}
-	return n, nil
+	n, _, err := nl.find(r.Cluster, r.Node)
+	return n, err
 }
 
 func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec {

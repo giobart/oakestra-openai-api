@@ -174,59 +174,80 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 	// Streams only report usage when asked to. The gateway asks on the
 	// client's behalf and keeps the extra chunk from a client that did not.
 	wantUsage := stream && (api == "chat.completions" || api == "completions")
-	ranked := demoteFailed(g.rank(ctx, api, fields, r.Header, eps, auto))
-	attempts := min(g.opts.MaxAttempts, len(ranked))
 	bodies, err := newBodyCache(body, model, fields, wantUsage)
 	if err != nil {
 		g.encodeFailed(w, r, err)
 		return
 	}
-	for _, e := range ranked[:attempts] {
-		out, err := bodies.forModel(e.ModelName)
-		if err != nil {
-			g.encodeFailed(w, r, err)
-			return
-		}
-		resp, done, err := g.send(ctx, e, r, out)
-		if err != nil {
-			if ctx.Err() != nil {
-				record(httpx.StatusClientClosedRequest)
-				httpx.WriteError(w, r, ctx.Err())
-				return
-			}
-			g.log.WarnContext(ctx, "engine unreachable", "deployment", e.DeploymentID, "node", e.Node, "err", err)
-			g.failed(e)
-			continue
-		}
-		var res relayResult
-		func() {
-			defer done()
-			res = g.relay(w, resp, e, bodies.injected())
-		}()
-		u.ServedModel, u.DeploymentID, u.Cluster, u.Node = e.ModelName, e.DeploymentID, e.Cluster, e.Node
-		u.PromptTokens, u.CompletionTokens = res.usage.Prompt, res.usage.Completion
-		if !res.first.IsZero() {
-			u.TTFT = res.first.Sub(start)
-		}
-		status := resp.StatusCode
-		switch {
-		case res.clientGone:
-			status = httpx.StatusClientClosedRequest
-		case res.aborted:
-			status = http.StatusBadGateway
-		}
-		record(status)
-		if res.aborted {
-			// Headers are out already. Aborting the connection is the only
-			// way to tell the client the stream is incomplete rather than
-			// finished.
-			panic(http.ErrAbortHandler)
-		}
+	ranked := g.rank(ctx, api, fields, r.Header, eps, auto)
+	e, resp, done, err := g.tryEngines(ctx, ranked, r, bodies)
+	switch {
+	case errors.Is(err, errUnreachable):
+		record(http.StatusBadGateway)
+		writeError(w, http.StatusBadGateway, typeServer, codeUpstreamUnreach, "",
+			fmt.Sprintf("no engine for model %q could be reached", model))
+		return
+	case err != nil && ctx.Err() != nil:
+		record(httpx.StatusClientClosedRequest)
+		httpx.WriteError(w, r, ctx.Err())
+		return
+	case err != nil:
+		g.encodeFailed(w, r, err)
 		return
 	}
-	record(http.StatusBadGateway)
-	writeError(w, http.StatusBadGateway, typeServer, codeUpstreamUnreach, "",
-		fmt.Sprintf("no engine for model %q could be reached", model))
+	var res relayResult
+	func() {
+		defer done()
+		res = g.relay(w, resp, e, bodies.injected())
+	}()
+	u.ServedModel, u.DeploymentID, u.Cluster, u.Node = e.ModelName, e.DeploymentID, e.Cluster, e.Node
+	u.PromptTokens, u.CompletionTokens = res.usage.Prompt, res.usage.Completion
+	if !res.first.IsZero() {
+		u.TTFT = res.first.Sub(start)
+	}
+	status := resp.StatusCode
+	switch {
+	case res.clientGone:
+		status = httpx.StatusClientClosedRequest
+	case res.aborted:
+		status = http.StatusBadGateway
+	}
+	record(status)
+	if res.aborted {
+		// Headers are out already. Aborting the connection is the only
+		// way to tell the client the stream is incomplete rather than
+		// finished.
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// errUnreachable means every engine tried failed before answering.
+var errUnreachable = errors.New("no engine could be reached")
+
+// tryEngines sends the request to the ranked engines in turn, recently failed
+// ones last and at most MaxAttempts of them, and returns the first that
+// answers. An error wrapping errUnreachable means none answered; any other
+// error comes from the context or the body cache.
+func (g *Gateway) tryEngines(ctx context.Context, ranked []*ep, in *http.Request, bodies *bodyCache) (*ep, *http.Response, func(), error) {
+	ranked = demoteFailed(ranked)
+	var lastErr error
+	for _, e := range ranked[:min(g.opts.MaxAttempts, len(ranked))] {
+		body, err := bodies.forModel(e.ModelName)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		resp, done, err := g.send(ctx, e, in, body)
+		if err == nil {
+			return e, resp, done, nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil, nil, ctx.Err()
+		}
+		g.log.WarnContext(ctx, "engine unreachable", "deployment", e.DeploymentID, "node", e.Node, "err", err)
+		g.failed(e)
+		lastErr = err
+	}
+	return nil, nil, nil, fmt.Errorf("%w: %w", errUnreachable, lastErr)
 }
 
 // encodeFailed answers a request whose engine body could not be built. The

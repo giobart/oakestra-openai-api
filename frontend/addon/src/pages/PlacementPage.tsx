@@ -6,6 +6,7 @@ import {
   Button,
   EmptyState,
   PageHeader,
+  plural,
   QueryErrorAlert,
   Skeleton,
   TooltipProvider,
@@ -139,7 +140,7 @@ function ModelPalette({
                   <Badge
                     variant={count > 0 ? 'secondary' : 'outline'}
                     className={`oai:gap-1 oai:tabular-nums ${count > 0 ? '' : 'oai:text-muted-foreground'}`}
-                    title={`On ${count} ${count === 1 ? 'node' : 'nodes'}`}
+                    title={`On ${plural(count, 'node')}`}
                   >
                     <ServerIcon aria-hidden />
                     {count}

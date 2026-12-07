@@ -91,26 +91,12 @@ func (g *Gateway) Complete(ctx context.Context, model string, msgs []scheduler.M
 		return "", err
 	}
 	ranked := g.rank(ctx, "chat.completions", fields, in.Header, eps, false)
-	var lastErr error
-	for _, e := range ranked[:min(g.opts.MaxAttempts, len(ranked))] {
-		body, err := bodies.forModel(e.ModelName)
-		if err != nil {
-			return "", err
-		}
-		resp, done, err := g.send(ctx, e, in, body)
-		if err != nil {
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
-			g.failed(e)
-			lastErr = err
-			continue
-		}
-		text, err := readCompletion(resp)
-		done()
-		return text, err
+	_, resp, done, err := g.tryEngines(ctx, ranked, in, bodies)
+	if err != nil {
+		return "", fmt.Errorf("gateway: model %q: %w", model, err)
 	}
-	return "", fmt.Errorf("gateway: no engine for model %q could be reached: %w", model, lastErr)
+	defer done()
+	return readCompletion(resp)
 }
 
 func readCompletion(resp *http.Response) (string, error) {

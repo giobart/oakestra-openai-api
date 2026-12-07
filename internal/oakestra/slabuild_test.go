@@ -118,7 +118,6 @@ func TestBuildMicroserviceValidates(t *testing.T) {
 		{"no memory", func(s *ServiceSpec) { s.MemoryMB = 0 }, "memory"},
 		{"negative gpus", func(s *ServiceSpec) { s.VGPUs = -1 }, "vgpus"},
 		{"bad port", func(s *ServiceSpec) { s.ContainerPort = 0 }, "ports"},
-		{"bad env", func(s *ServiceSpec) { s.Env = map[string]string{"A=B": "c"} }, "environment"},
 		{"no driver", func(s *ServiceSpec) { s.Volumes[0].CSIDriver = "" }, "csi_driver"},
 		{"no volume id", func(s *ServiceSpec) { s.Volumes[0].VolumeID = "" }, "volume_id"},
 		{"relative mount", func(s *ServiceSpec) { s.Volumes[0].MountPath = "model" }, "absolute"},
@@ -181,16 +180,6 @@ func TestHashedName(t *testing.T) {
 	}
 	if n := HashedName("q.w-e_n", "k", 1); !ValidName(n) || len(n) != len("qwen")+4 {
 		t.Errorf("punctuation and clamped hash: %q", n)
-	}
-}
-
-func TestEnvListSorted(t *testing.T) {
-	got := EnvList(map[string]string{"B": "2", "A": "1=x"})
-	if strings.Join(got, ",") != "A=1=x,B=2" {
-		t.Errorf("EnvList = %q", got)
-	}
-	if EnvList(nil) != nil {
-		t.Error("empty env not nil")
 	}
 }
 

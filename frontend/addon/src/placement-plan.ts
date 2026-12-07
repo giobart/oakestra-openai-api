@@ -55,7 +55,6 @@ interface Capacity {
   /** The most memory the plan could free up: what is free now plus what planned removals release. */
   memoryMax: number;
   gpusFree: number;
-  gpusTotal: number;
 }
 
 /**
@@ -78,7 +77,7 @@ export function capacity(node: Node, slots: readonly Slot[]): Capacity {
       if (slot.kind === 'added') memoryFree -= memory;
     }
   }
-  return { memoryFree, memoryMax, gpusFree: Math.max(gpusFree, 0), gpusTotal: node.vgpus };
+  return { memoryFree, memoryMax, gpusFree: Math.max(gpusFree, 0) };
 }
 
 /** Why a node cannot take any model, or null when it can. */

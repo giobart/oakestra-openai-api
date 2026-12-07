@@ -283,9 +283,6 @@ func (p *PortRange) UnmarshalText(b []byte) error {
 // String formats the range as "lo-hi".
 func (p PortRange) String() string { return fmt.Sprintf("%d-%d", p.Lo, p.Hi) }
 
-// Contains reports whether port is inside the range.
-func (p PortRange) Contains(port int) bool { return port >= p.Lo && port <= p.Hi }
-
 // Size is the number of ports in the range.
 func (p PortRange) Size() int {
 	if p.Hi < p.Lo || p.Lo == 0 {

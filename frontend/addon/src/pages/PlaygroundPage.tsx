@@ -75,7 +75,7 @@ import {
   TraceLine,
   TraceTitle,
 } from '../components/chat';
-import { curlCommand, formatMs } from '../lib';
+import { curlCommand, formatCount, formatMs, formatTps } from '../lib';
 import type { ChatMessage, ChatRequest, ChatUsage } from '../types';
 
 interface Turn extends ChatMessage {
@@ -161,9 +161,9 @@ function formatStats(stats: NonNullable<Turn['stats']>): string {
     parts.push(`first token ${formatMs(stats.firstTokenMs)}`);
   }
   if (stats.usage) {
-    parts.push(`${stats.usage.completion_tokens} tokens`);
+    parts.push(`${formatCount(stats.usage.completion_tokens)} tokens`);
     if (stats.ms > 0) {
-      parts.push(`${((stats.usage.completion_tokens * 1000) / stats.ms).toFixed(1)} tok/s`);
+      parts.push(formatTps((stats.usage.completion_tokens * 1000) / stats.ms));
     }
   }
   return parts.join(' · ');

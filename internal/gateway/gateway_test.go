@@ -80,7 +80,7 @@ func newGateway(t *testing.T, o Options) *Gateway {
 }
 
 func endpointFor(id, model string, e *engine) Endpoint {
-	return Endpoint{DeploymentID: id, ModelID: "m_" + model, ModelName: model, Auto: true, Node: "node-" + id,
+	return Endpoint{DeploymentID: id, ModelName: model, Auto: true, Node: "node-" + id,
 		Cluster: "c1", BaseURL: e.URL, EngineKey: "engine-" + id}
 }
 

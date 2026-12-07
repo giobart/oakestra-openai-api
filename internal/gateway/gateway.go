@@ -26,7 +26,6 @@ const DefaultRankTimeout = 2 * time.Second
 // Endpoint is one routable (ready) deployment.
 type Endpoint struct {
 	DeploymentID string
-	ModelID      string
 	// ModelName is the public model name and also the name the engine
 	// serves, so request bodies are rewritten to it and responses need no
 	// rewriting.

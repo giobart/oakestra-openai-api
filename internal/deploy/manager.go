@@ -138,7 +138,6 @@ func (m *Manager) ReportFailure(deploymentID string) {
 // Endpoint is one routable (ready) deployment as the gateway needs it.
 type Endpoint struct {
 	DeploymentID string
-	ModelID      string
 	ModelName    string
 	Auto         bool
 	Labels       map[string]string
@@ -190,7 +189,6 @@ func (m *Manager) endpoints(ctx context.Context) ([]Endpoint, error) {
 	for _, r := range rows {
 		out = append(out, Endpoint{
 			DeploymentID: r.ID,
-			ModelID:      r.ModelID,
 			ModelName:    r.ModelName,
 			Auto:         r.auto,
 			Labels:       r.labels,

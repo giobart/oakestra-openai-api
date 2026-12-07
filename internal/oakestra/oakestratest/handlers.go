@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 	"time"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 )
 
@@ -28,7 +28,6 @@ func (f *Fake) routes() {
 	m.HandleFunc("GET /api/service/{id}", f.authed(f.getService))
 	m.HandleFunc("DELETE /api/service/{id}", f.authed(f.deleteService))
 	m.HandleFunc("POST /api/service/{id}/instance", f.authed(f.deployInstance))
-	m.HandleFunc("DELETE /api/service/{id}/instance/{n}", f.authed(f.undeployInstance))
 	m.HandleFunc("GET /api/services/{appid}", f.authed(f.listAppServices))
 	// Resource abstractors: the first cluster at the root, every cluster
 	// under its own prefix.
@@ -50,7 +49,7 @@ func (f *Fake) authed(h userHandler) http.HandlerFunc {
 		user, err := f.authLocked(r, false)
 		f.mu.Unlock()
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"msg": err.Error()})
+			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"msg": err.Error()})
 			return
 		}
 		h(w, r, user)
@@ -58,7 +57,7 @@ func (f *Fake) authed(h userHandler) http.HandlerFunc {
 }
 
 func message(w http.ResponseWriter, status int, format string, args ...any) {
-	writeJSON(w, status, map[string]string{"message": fmt.Sprintf(format, args...)})
+	httpx.WriteJSON(w, status, map[string]string{"message": fmt.Sprintf(format, args...)})
 }
 
 func (f *Fake) login(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +78,7 @@ func (f *Fake) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.logins++
-	writeJSON(w, http.StatusOK, oakestra.LoginResponse{
+	httpx.WriteJSON(w, http.StatusOK, oakestra.LoginResponse{
 		Token:        f.newTokenLocked(req.Username, false),
 		RefreshToken: f.newTokenLocked(req.Username, true),
 	})
@@ -90,11 +89,11 @@ func (f *Fake) refresh(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	user, err := f.authLocked(r, true)
 	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"msg": err.Error()})
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"msg": err.Error()})
 		return
 	}
 	f.refreshes++
-	writeJSON(w, http.StatusOK, oakestra.LoginResponse{Token: f.newTokenLocked(user, false)})
+	httpx.WriteJSON(w, http.StatusOK, oakestra.LoginResponse{Token: f.newTokenLocked(user, false)})
 }
 
 func (f *Fake) getUser(w http.ResponseWriter, r *http.Request, user string) {
@@ -102,7 +101,7 @@ func (f *Fake) getUser(w http.ResponseWriter, r *http.Request, user string) {
 		message(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"_id": userID(user), "name": user})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"_id": userID(user), "name": user})
 }
 
 // userID derives a stable document id from the user name; the fake has no
@@ -112,7 +111,7 @@ func userID(user string) string {
 }
 
 func (f *Fake) listClusters(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, f.Clusters())
+	httpx.WriteJSON(w, http.StatusOK, f.Clusters())
 }
 
 func validSLA(sla *oakestra.SLA, needAppID bool) error {
@@ -191,7 +190,7 @@ func (f *Fake) createApplication(w http.ResponseWriter, r *http.Request, user st
 	}
 	out := f.userAppsLocked(user)
 	f.mu.Unlock()
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) appByNameLocked(user, name, ns string) *app {
@@ -222,7 +221,7 @@ func (f *Fake) getApplication(w http.ResponseWriter, r *http.Request, user strin
 		message(w, http.StatusNotFound, "Application not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, cloneApp(a.info))
+	httpx.WriteJSON(w, http.StatusOK, cloneApp(a.info))
 }
 
 func (f *Fake) deleteApplication(w http.ResponseWriter, r *http.Request, user string) {
@@ -252,7 +251,7 @@ func (f *Fake) listUserApplications(w http.ResponseWriter, r *http.Request, user
 	f.mu.Lock()
 	out := f.userAppsLocked(user)
 	f.mu.Unlock()
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) createService(w http.ResponseWriter, r *http.Request, user string) {
@@ -280,7 +279,7 @@ func (f *Fake) createService(w http.ResponseWriter, r *http.Request, user string
 		res.DeployedServices = append(res.DeployedServices, oakestra.ServiceResult{ServiceName: ms.MicroserviceName, Status: http.StatusOK})
 	}
 	f.mu.Unlock()
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 // createServiceLocked mirrors generate_db_structure + insert_job.
@@ -341,7 +340,7 @@ func (f *Fake) getService(w http.ResponseWriter, r *http.Request, user string) {
 		message(w, http.StatusNotFound, "not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, cloneView(s.view).Service)
+	httpx.WriteJSON(w, http.StatusOK, cloneView(s.view).Service)
 }
 
 func (f *Fake) listAppServices(w http.ResponseWriter, r *http.Request, user string) {
@@ -358,7 +357,7 @@ func (f *Fake) listAppServices(w http.ResponseWriter, r *http.Request, user stri
 			out = append(out, cloneView(s.view).Service)
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) deleteService(w http.ResponseWriter, r *http.Request, user string) {
@@ -531,31 +530,6 @@ func driverNames(n *node) []string {
 	return names
 }
 
-func (f *Fake) undeployInstance(w http.ResponseWriter, r *http.Request, user string) {
-	num, err := strconv.Atoi(r.PathValue("n"))
-	if err != nil {
-		message(w, http.StatusBadRequest, "instance number %q is not an integer", r.PathValue("n"))
-		return
-	}
-	f.mu.Lock()
-	s := f.ownedServiceLocked(user, r.PathValue("id"))
-	var gone []Deployment
-	if s != nil {
-		s.view.InstanceList = slices.DeleteFunc(s.view.InstanceList, func(inst oakestra.Instance) bool {
-			if inst.InstanceNumber != num {
-				return false
-			}
-			if inst.Status != oakestra.StatusFailed {
-				gone = append(gone, f.deploymentLocked(s, inst, f.nodes[inst.WorkerID]))
-			}
-			return true
-		})
-	}
-	f.mu.Unlock()
-	f.undeployed(gone)
-	message(w, http.StatusOK, "ok")
-}
-
 // abstractorCluster resolves the cluster an abstractor request is for: the
 // {cluster} path value, or the first cluster for root paths.
 func (f *Fake) abstractorClusterLocked(r *http.Request) *cluster {
@@ -585,7 +559,7 @@ func (f *Fake) listResources(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, f.nodeViewLocked(n))
 	}
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) getResource(w http.ResponseWriter, r *http.Request) {
@@ -597,5 +571,5 @@ func (f *Fake) getResource(w http.ResponseWriter, r *http.Request) {
 		message(w, http.StatusNotFound, "Not Found")
 		return
 	}
-	writeJSON(w, http.StatusOK, f.nodeViewLocked(n))
+	httpx.WriteJSON(w, http.StatusOK, f.nodeViewLocked(n))
 }

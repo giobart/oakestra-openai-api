@@ -188,7 +188,6 @@ func toGateway(eps []deploy.Endpoint) []gateway.Endpoint {
 	for i, e := range eps {
 		out[i] = gateway.Endpoint{
 			DeploymentID: e.DeploymentID,
-			ModelID:      e.ModelID,
 			ModelName:    e.ModelName,
 			Auto:         e.Auto,
 			Labels:       e.Labels,

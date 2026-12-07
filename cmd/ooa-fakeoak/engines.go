@@ -146,7 +146,7 @@ func (r *responder) authorized(req *http.Request) bool {
 	if r.key == "" {
 		return true
 	}
-	got, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	got, ok := httpx.BearerToken(req)
 	return ok && subtle.ConstantTimeCompare([]byte(got), []byte(r.key)) == 1
 }
 

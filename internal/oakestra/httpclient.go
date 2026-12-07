@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -305,12 +304,6 @@ func (c *HTTPClient) DeleteService(ctx context.Context, serviceID string) error 
 // DeployInstance implements Client.
 func (c *HTTPClient) DeployInstance(ctx context.Context, serviceID string) error {
 	return c.call(ctx, "deploy instance", http.MethodPost, c.serviceURL(serviceID)+"/instance", nil, nil)
-}
-
-// UndeployInstance implements Client.
-func (c *HTTPClient) UndeployInstance(ctx context.Context, serviceID string, instance int) error {
-	u := c.serviceURL(serviceID) + "/instance/" + strconv.Itoa(instance)
-	return c.call(ctx, "undeploy instance", http.MethodDelete, u, nil, nil)
 }
 
 func (c *HTTPClient) serviceURL(serviceID string) string {

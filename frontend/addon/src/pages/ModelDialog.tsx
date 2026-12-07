@@ -39,7 +39,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 
 import { useModelInspection, useNodes, useSaveModel } from '../api';
-import { splitLines } from '../lib';
+import { formatMb, splitLines } from '../lib';
 import {
   fitNodes,
   formatGb,
@@ -96,7 +96,9 @@ const fromModel = (model?: Model): FormState => ({
 });
 
 /** Fields the inspection fills in until the user edits them. */
-type Prefilled = 'name' | 'memory' | 'vgpus' | 'engineArgs';
+const PREFILLED = ['name', 'memory', 'vgpus', 'engineArgs'] as const;
+type Prefilled = (typeof PREFILLED)[number];
+const isPrefilled = (field: string): field is Prefilled => (PREFILLED as readonly string[]).includes(field);
 
 /**
  * The fields the user has not edited, set from the inspection. Untouched engine arguments hold
@@ -196,9 +198,7 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
   const save = useSaveModel();
   const touched = useRef(new Set<Prefilled>());
   const set = <K extends keyof FormState>(field: K, value: FormState[K]) => {
-    if (field === 'name' || field === 'memory' || field === 'vgpus' || field === 'engineArgs') {
-      touched.current.add(field);
-    }
+    if (isPrefilled(field)) touched.current.add(field);
     setForm((current) => ({ ...current, [field]: value }));
   };
 
@@ -589,11 +589,11 @@ function RecommendationLine({
     toMb(form.memory, form.memoryUnit) === recommended.memory_mb &&
     Number(form.vgpus) === recommended.vgpus &&
     mergeArgs(args, recommended.engine_args).length === args.length;
-  const gpus = `${recommended.vgpus} GPU${recommended.vgpus === 1 ? '' : 's'}`;
+  const gpus = plural(recommended.vgpus, 'GPU');
   return (
     <div className="oai:flex oai:flex-wrap oai:items-center oai:justify-between oai:gap-2 oai:rounded-lg oai:bg-muted/50 oai:px-3 oai:py-2 oai:text-sm">
       <span className="oai:text-muted-foreground">
-        Recommended: <span className="oai:text-foreground">{recommended.memory_mb / MB_PER_GB} GB</span>{' '}
+        Recommended: <span className="oai:text-foreground">{formatMb(recommended.memory_mb)}</span>{' '}
         and <span className="oai:text-foreground">{gpus}</span>, enough for the weights and a{' '}
         {formatTokens(recommended.context_length)} token context. More memory gives a longer one.
       </span>

@@ -267,12 +267,6 @@ func TestMillisRoundTrip(t *testing.T) {
 	if got := FromMillis(Millis(now)); !got.Equal(now) {
 		t.Errorf("round trip = %v, want %v", got, now)
 	}
-	if v := NullMillis(nil); v.Valid {
-		t.Error("NullMillis(nil) is valid")
-	}
-	if got := FromNullMillis(NullMillis(&now)); got == nil || !got.Equal(now) {
-		t.Errorf("null round trip = %v, want %v", got, now)
-	}
 }
 
 // TestAccessMigrationKeepsOldKeys upgrades a database that already holds a

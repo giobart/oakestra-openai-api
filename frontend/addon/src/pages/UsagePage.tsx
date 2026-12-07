@@ -4,6 +4,7 @@ import {
   Button,
   cn,
   EmptyState,
+  formatPercent,
   PageHeader,
   QueryErrorAlert,
   SectionCard,
@@ -207,7 +208,7 @@ function UsageBody({
         />
         <StatCard
           label="Error rate"
-          value={`${errorRate.toFixed(errorRate > 0 && errorRate < 10 ? 1 : 0)}%`}
+          value={formatPercent(errorRate, errorRate > 0 && errorRate < 10 ? 1 : 0)}
           hint={`${formatCount(total.errors)} failed`}
           tone={errorRate >= 5 ? 'destructive' : errorRate > 0 ? 'warning' : 'default'}
         />
@@ -325,7 +326,7 @@ function GroupTable({ report, colors }: { report: UsageReport; colors: SeriesCol
         cell: (info) => {
           const pct = grand > 0 ? (info.getValue<number>() / grand) * 100 : 0;
           return (
-            <div className="oai:flex oai:items-center oai:gap-2" title={`${pct.toFixed(1)}% of tokens`}>
+            <div className="oai:flex oai:items-center oai:gap-2" title={`${formatPercent(pct)} of tokens`}>
               <div className="oai:h-1.5 oai:w-24 oai:overflow-hidden oai:rounded-full oai:bg-muted">
                 <div
                   className={cn('oai:h-full oai:rounded-full', seriesBg)}
@@ -333,7 +334,7 @@ function GroupTable({ report, colors }: { report: UsageReport; colors: SeriesCol
                 />
               </div>
               <span className="oai:w-9 oai:text-right oai:text-xs oai:text-muted-foreground oai:tabular-nums">
-                {pct.toFixed(0)}%
+                {formatPercent(pct, 0)}
               </span>
             </div>
           );

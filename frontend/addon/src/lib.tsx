@@ -1,15 +1,20 @@
-import { formatRelativeTime, StatusBadge, type StatusTone } from '@oakestra/ui';
+import {
+  formatDateTime,
+  formatMegabytes,
+  formatRelativeTime,
+  StatusBadge,
+  type StatusTone,
+} from '@oakestra/ui';
 
 import type { DeploymentState } from './types';
 
+/** One decimal below 10 GB, whole gigabytes above. */
 export function formatMb(mb: number): string {
-  if (mb < 1024) return `${mb} MB`;
-  // One decimal below 10 GB, but 2048 reads as "2 GB", not "2.0 GB".
-  return `${(mb / 1024).toFixed(mb >= 10 * 1024 ? 0 : 1).replace(/\.0$/, '')} GB`;
+  return formatMegabytes(mb, mb >= 10 * 1024 ? 0 : 1);
 }
 
 export function formatTime(ms: number | null): string {
-  return ms === null ? 'never' : new Date(ms).toLocaleString();
+  return ms === null ? 'never' : formatDateTime(new Date(ms));
 }
 
 const DEPLOYMENT_TONES: Record<DeploymentState, StatusTone> = {

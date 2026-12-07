@@ -486,7 +486,7 @@ describe('placement plan', () => {
   it('counts planned models against free memory and GPUs', () => {
     const plan = assign(EMPTY_PLAN, model, worker, []);
     const left = capacity(worker, slotsOn(worker, [], [model], plan));
-    expect(left).toMatchObject({ memoryFree: 32768 - 16384, gpusFree: 0, gpusTotal: 1 });
+    expect(left).toMatchObject({ memoryFree: 32768 - 16384, gpusFree: 0 });
   });
 
   it('gives back what a planned removal frees', () => {
@@ -1103,7 +1103,7 @@ describe('UsagePage', () => {
 
     expect(await screen.findByText('12K')).toBeTruthy();
     expect(screen.getByText('8.6K in / 3.4K out')).toBeTruthy();
-    expect(screen.getByText('5.0%')).toBeTruthy();
+    expect(screen.getByText('5%')).toBeTruthy();
     expect(screen.getByText('600 ms')).toBeTruthy();
     expect(screen.getByText('32.5 tok/s')).toBeTruthy();
     expect(screen.getByRole('img', { name: /Tokens per interval over the last 24h/ })).toBeTruthy();

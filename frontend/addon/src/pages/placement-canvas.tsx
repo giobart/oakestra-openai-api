@@ -6,6 +6,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  plural,
   Progress,
   StatusBadge,
   StatusDot,
@@ -383,8 +384,8 @@ export function WorkerCard({ node }: { node: Node }) {
           />
           <Meter
             label="GPU"
-            value={`${left.gpusFree} of ${left.gpusTotal} free`}
-            used={left.gpusTotal > 0 ? 1 - left.gpusFree / left.gpusTotal : 0}
+            value={`${left.gpusFree} of ${node.vgpus} free`}
+            used={node.vgpus > 0 ? 1 - left.gpusFree / node.vgpus : 0}
           />
         </div>
       )}
@@ -450,7 +451,7 @@ export function ClusterFrame({ name, workers }: { name: string; workers: number 
           </h2>
         </span>
         <span className="oai:shrink-0 oai:rounded-full oai:bg-muted oai:px-2 oai:text-xs oai:leading-5 oai:text-muted-foreground oai:tabular-nums">
-          {workers} {workers === 1 ? 'worker' : 'workers'}
+          {plural(workers, 'worker')}
         </span>
       </header>
     </section>
@@ -710,7 +711,7 @@ export function GatewayCard({ endpoint, live, planned }: { endpoint: string; liv
           </p>
         </div>
         <StatusBadge tone={live > 0 ? 'success' : 'neutral'} pulse={live === 0 && planned > 0}>
-          {live === 0 ? 'no routes' : `${live} ${live === 1 ? 'route' : 'routes'}`}
+          {live === 0 ? 'no routes' : plural(live, 'route')}
         </StatusBadge>
       </div>
       <div className="oai:flex oai:h-8 oai:items-center oai:justify-center oai:gap-4 oai:border-t oai:bg-muted/40 oai:px-3 oai:text-[11px] oai:text-muted-foreground">

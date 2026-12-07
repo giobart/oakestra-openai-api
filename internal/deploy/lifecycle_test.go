@@ -497,9 +497,9 @@ func TestOnChange(t *testing.T) {
 		t.Fatalf("after ready: %d calls, endpoints %+v", n, eps)
 	}
 	r := h.row(d.ID)
-	want := Endpoint{DeploymentID: d.ID, ModelID: mod.ID, ModelName: "qwen", Auto: true, Labels: map[string]string{},
+	want := Endpoint{DeploymentID: d.ID, ModelName: "qwen", Auto: true, Labels: map[string]string{},
 		Cluster: "c1", Node: "n1", BaseURL: "http://127.0.0.1:18000", EngineKey: r.engineKey}
-	if got := eps[0]; got.DeploymentID != want.DeploymentID || got.ModelID != want.ModelID || got.ModelName != want.ModelName ||
+	if got := eps[0]; got.DeploymentID != want.DeploymentID || got.ModelName != want.ModelName ||
 		got.Auto != want.Auto || len(got.Labels) != 0 || got.Cluster != want.Cluster || got.Node != want.Node ||
 		got.BaseURL != want.BaseURL || got.EngineKey != want.EngineKey {
 		t.Errorf("endpoint = %+v\nwant       %+v", got, want)

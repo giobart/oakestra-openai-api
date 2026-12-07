@@ -136,11 +136,17 @@ func (m *Manager) nodeView(cluster string, n oakestra.NodeResource) Node {
 // fields on a GB10 turn into.
 func (n Node) UnifiedMemory() bool { return n.VGPUs > 0 && n.VRAMMB == 0 }
 
-func (nl NodeList) find(cluster, node string) (Node, bool) {
+// find looks a node up. When its cluster could not be listed the node may
+// still exist, so that is an error and not a miss: treating an outage as a
+// missing node would reject a valid placement.
+func (nl NodeList) find(cluster, node string) (Node, bool, error) {
 	for _, n := range nl.Nodes {
 		if n.Cluster == cluster && n.Name == node {
-			return n, true
+			return n, true, nil
 		}
 	}
-	return Node{}, false
+	if slices.Contains(nl.failedClusters, cluster) {
+		return Node{}, false, fmt.Errorf("the nodes of cluster %q cannot be listed right now", cluster)
+	}
+	return Node{}, false, nil
 }

@@ -42,9 +42,6 @@ type Client interface {
 	// (POST /api/service/{id}/instance). Scheduling happens in the
 	// background; poll GetService for the outcome.
 	DeployInstance(ctx context.Context, serviceID string) error
-	// UndeployInstance removes one instance
-	// (DELETE /api/service/{id}/instance/{n}).
-	UndeployInstance(ctx context.Context, serviceID string, instance int) error
 }
 
 // EnsureApplication returns the application named app.ApplicationName in

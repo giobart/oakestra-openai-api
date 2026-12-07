@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 )
 
@@ -186,7 +187,7 @@ func New(opts Options) *Fake {
 // ServeHTTP implements http.Handler.
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fl := f.matchFailure(r); fl != nil {
-		writeJSON(w, fl.Status, map[string]string{"message": fl.Message})
+		httpx.WriteJSON(w, fl.Status, map[string]string{"message": fl.Message})
 		return
 	}
 	f.mux.ServeHTTP(w, r)
@@ -694,9 +695,8 @@ var errNoToken = errors.New("missing authentication token")
 
 // authLocked returns the user of a valid bearer token of the given kind.
 func (f *Fake) authLocked(r *http.Request, refresh bool) (string, error) {
-	h := r.Header.Get("Authorization")
-	tok, ok := strings.CutPrefix(h, "Bearer ")
-	if !ok || tok == "" {
+	tok, ok := httpx.BearerToken(r)
+	if !ok {
 		return "", errNoToken
 	}
 	t, ok := f.tokens[tok]
@@ -707,12 +707,4 @@ func (f *Fake) authLocked(r *http.Request, refresh bool) (string, error) {
 		return "", errors.New("token has expired")
 	}
 	return t.user, nil
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if v != nil {
-		_ = json.NewEncoder(w).Encode(v)
-	}
 }

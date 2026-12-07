@@ -87,7 +87,7 @@ func TestLoadParsesEverything(t *testing.T) {
 	if c.MaxBodyBytes != 1<<20 {
 		t.Errorf("MaxBodyBytes = %d", c.MaxBodyBytes)
 	}
-	if c.EnginePortRange.Size() != 10 || !c.EnginePortRange.Contains(20009) || c.EnginePortRange.Contains(20010) {
+	if c.EnginePortRange != (PortRange{Lo: 20000, Hi: 20009}) {
 		t.Errorf("EnginePortRange = %v", c.EnginePortRange)
 	}
 	if got := c.AbstractorURL("c2", "id2", "1.2.3.4"); got != "https://ra.example/base" {

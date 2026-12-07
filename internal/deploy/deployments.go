@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"strconv"
 	"time"
 
@@ -165,10 +164,10 @@ func (m *Manager) CreateDeployment(ctx context.Context, modelID, cluster, node s
 	if err != nil {
 		return Deployment{}, err
 	}
-	n, ok := nl.find(cluster, node)
+	n, ok, err := nl.find(cluster, node)
 	switch {
-	case !ok && slices.Contains(nl.failedClusters, cluster):
-		return Deployment{}, httpx.Unavailable("the nodes of cluster %q cannot be listed right now; try again later", cluster)
+	case err != nil:
+		return Deployment{}, httpx.Unavailable("%v; try again later", err)
 	case !ok:
 		return Deployment{}, httpx.Unprocessable("node %q not found in cluster %q", node, cluster)
 	case !n.Active:
