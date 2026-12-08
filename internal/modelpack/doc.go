@@ -34,6 +34,9 @@
 // models such as Qwen3.5 list linear attention layers in layer_types (or
 // set full_attention_interval), and counting those as well would overstate
 // the cache fourfold. Multi-latent attention (kv_lora_rank) stores one
-// compressed latent per layer instead of keys and values. The estimate
-// assumes a 16-bit cache, vLLM's default for 16-bit and FP8 checkpoints.
+// compressed latent per layer instead of keys and values. Full attention
+// layers may have wider heads than the rest (global_head_dim in Gemma 4),
+// and a looped model (loop_config) keeps one cache per pass of a repeated
+// layer. The estimate assumes a 16-bit cache, vLLM's default for 16-bit and
+// FP8 checkpoints.
 package modelpack

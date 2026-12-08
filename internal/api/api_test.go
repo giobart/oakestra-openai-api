@@ -529,7 +529,7 @@ func TestInspectModel(t *testing.T) {
 	}
 	model, _ := body["model"].(map[string]any)
 	rec, _ := body["recommended"].(map[string]any)
-	if model["repository"] != "m" || rec["vgpus"] != 1.0 || rec["memory_mb"] != 13.0*1024 {
+	if model["repository"] != "m" || rec["vgpus"] != 1.0 || rec["memory_mb"] != 15.0*1024 {
 		t.Errorf("body = %v", body)
 	}
 	if args, _ := rec["engine_args"].([]any); len(args) != 2 {

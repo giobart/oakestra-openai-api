@@ -27,8 +27,8 @@ context length and attention layout from `config.json`, and from the chat templa
 model thinks and how it calls tools. It shows those facts and recommends:
 
 - Memory: the weights, a KV cache for 32k tokens (or the model's context, if shorter) and vLLM's
-  overhead (4 GiB plus a tenth of the weights), in whole GB. A 27B FP8 model gets 38 GB, a 4B BF16
-  one 17 GB. More memory gives a longer context (see [Context length](#context-length)).
+  overhead (6 GiB plus a tenth of the weights), in whole GB. A 27B FP8 model gets 40 GB, a 4B BF16
+  one 19 GB. More memory gives a longer context (see [Context length](#context-length)).
 - GPUs: 1. More GPUs also need `--tensor-parallel-size`.
 - Engine arguments: vLLM's reasoning and tool call parsers for the template's format, when vLLM
   has a parser for it: `--reasoning-parser=qwen3` for Qwen models that think,

@@ -269,18 +269,29 @@ func registryError(ref Reference, what string, err error) error {
 
 // hfConfig is the part of a Hugging Face config.json the estimate needs.
 type hfConfig struct {
-	ModelType             string    `json:"model_type"`
-	MaxPositionEmbeddings int       `json:"max_position_embeddings"`
-	NumHiddenLayers       int       `json:"num_hidden_layers"`
-	NumAttentionHeads     int       `json:"num_attention_heads"`
-	NumKeyValueHeads      int       `json:"num_key_value_heads"`
-	HeadDim               int       `json:"head_dim"`
-	HiddenSize            int       `json:"hidden_size"`
-	LayerTypes            []string  `json:"layer_types"`
-	FullAttentionInterval int       `json:"full_attention_interval"`
-	KVLoraRank            int       `json:"kv_lora_rank"`
-	QKRopeHeadDim         int       `json:"qk_rope_head_dim"`
-	TextConfig            *hfConfig `json:"text_config"`
+	ModelType              string      `json:"model_type"`
+	MaxPositionEmbeddings  int         `json:"max_position_embeddings"`
+	NumHiddenLayers        int         `json:"num_hidden_layers"`
+	NumAttentionHeads      int         `json:"num_attention_heads"`
+	NumKeyValueHeads       int         `json:"num_key_value_heads"`
+	HeadDim                int         `json:"head_dim"`
+	NumGlobalKeyValueHeads int         `json:"num_global_key_value_heads"`
+	GlobalHeadDim          int         `json:"global_head_dim"`
+	HiddenSize             int         `json:"hidden_size"`
+	LayerTypes             []string    `json:"layer_types"`
+	FullAttentionInterval  int         `json:"full_attention_interval"`
+	KVLoraRank             int         `json:"kv_lora_rank"`
+	QKRopeHeadDim          int         `json:"qk_rope_head_dim"`
+	LoopConfig             *loopConfig `json:"loop_config"`
+	TextConfig             *hfConfig   `json:"text_config"`
+}
+
+// loopConfig describes a looped transformer: layers [CoreStart, CoreEnd)
+// run NumPasses times per token.
+type loopConfig struct {
+	CoreStart int `json:"core_start"`
+	CoreEnd   int `json:"core_end"`
+	NumPasses int `json:"num_passes"`
 }
 
 // text returns the language model's config: multimodal models nest it in
@@ -298,12 +309,12 @@ func (c hfConfig) maxContext() int { return c.MaxPositionEmbeddings }
 const kvCacheDtypeBytes = 2
 
 func (c hfConfig) kvBytesPerToken() int64 {
-	layers := c.cachedLayers()
-	if layers <= 0 {
+	global, local := c.cachedLayers()
+	if global+local <= 0 {
 		return 0
 	}
 	if c.KVLoraRank > 0 {
-		return int64(layers) * int64(c.KVLoraRank+c.QKRopeHeadDim) * kvCacheDtypeBytes
+		return int64(global+local) * int64(c.KVLoraRank+c.QKRopeHeadDim) * kvCacheDtypeBytes
 	}
 	heads := c.NumKeyValueHeads
 	if heads <= 0 {
@@ -316,25 +327,51 @@ func (c hfConfig) kvBytesPerToken() int64 {
 	if heads <= 0 || headDim <= 0 {
 		return 0
 	}
+	// Gemma 4 gives its full attention layers wider heads than the sliding
+	// window ones; without those fields every layer has the same shape.
+	globalHeads, globalHeadDim := heads, headDim
+	if c.NumGlobalKeyValueHeads > 0 {
+		globalHeads = c.NumGlobalKeyValueHeads
+	}
+	if c.GlobalHeadDim > 0 {
+		globalHeadDim = c.GlobalHeadDim
+	}
 	// Keys and values.
-	return int64(layers) * 2 * int64(heads) * int64(headDim) * kvCacheDtypeBytes
+	return (int64(global)*int64(globalHeads)*int64(globalHeadDim) +
+		int64(local)*int64(heads)*int64(headDim)) * 2 * kvCacheDtypeBytes
 }
 
-// cachedLayers counts the layers with a KV cache. Sliding window layers
-// count in full, which overestimates for long contexts and errs toward
-// more memory.
-func (c hfConfig) cachedLayers() int {
+// cachedLayers counts the KV caches one token takes, split into those of
+// full attention layers and of every other cached layer. Sliding window
+// layers count in full, which overestimates for long contexts and errs
+// toward more memory. A looped layer keeps one cache per pass, because each
+// pass attends over that pass's own keys and values.
+func (c hfConfig) cachedLayers() (global, local int) {
 	if len(c.LayerTypes) > 0 {
-		n := 0
-		for _, t := range c.LayerTypes {
-			if strings.Contains(t, "attention") && !strings.Contains(t, "linear") {
-				n++
+		for i, t := range c.LayerTypes {
+			switch {
+			case !strings.Contains(t, "attention") || strings.Contains(t, "linear"):
+			case t == "full_attention":
+				global += c.passes(i)
+			default:
+				local += c.passes(i)
 			}
 		}
-		return n
+		return global, local
 	}
 	if c.FullAttentionInterval > 1 {
-		return c.NumHiddenLayers / c.FullAttentionInterval
+		return c.NumHiddenLayers / c.FullAttentionInterval, 0
 	}
-	return c.NumHiddenLayers
+	for i := range c.NumHiddenLayers {
+		global += c.passes(i)
+	}
+	return global, 0
+}
+
+// passes is how often layer i runs per token.
+func (c hfConfig) passes(i int) int {
+	if l := c.LoopConfig; l != nil && l.NumPasses > 1 && i >= l.CoreStart && i < l.CoreEnd {
+		return l.NumPasses
+	}
+	return 1
 }

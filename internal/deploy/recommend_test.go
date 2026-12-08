@@ -14,12 +14,12 @@ func TestRecommend(t *testing.T) {
 		wantGB  int
 		wantCtx int
 	}{
-		// Weights 28.75 GiB + KV 2 GiB + overhead 4 + 2.9 GiB.
-		{"27B FP8 hybrid", modelpack.Info{WeightsBytes: 30866866928, MaxContext: 262144, KVBytesPerToken: 65536}, 38, 32768},
-		// Weights 7.5 GiB + KV 4.5 GiB + overhead 4.75 GiB.
-		{"4B BF16", modelpack.Info{WeightsBytes: 8044982000, MaxContext: 262144, KVBytesPerToken: 147456}, 17, 32768},
-		{"short context model", modelpack.Info{WeightsBytes: 1 << 30, MaxContext: 4096, KVBytesPerToken: 1 << 20}, 10, 4096},
-		{"no config.json", modelpack.Info{WeightsBytes: 10 << 30}, 15, 32768},
+		// Weights 28.75 GiB + KV 2 GiB + overhead 6 + 2.9 GiB.
+		{"27B FP8 hybrid", modelpack.Info{WeightsBytes: 30866866928, MaxContext: 262144, KVBytesPerToken: 65536}, 40, 32768},
+		// Weights 7.5 GiB + KV 4.5 GiB + overhead 6.75 GiB.
+		{"4B BF16", modelpack.Info{WeightsBytes: 8044982000, MaxContext: 262144, KVBytesPerToken: 147456}, 19, 32768},
+		{"short context model", modelpack.Info{WeightsBytes: 1 << 30, MaxContext: 4096, KVBytesPerToken: 1 << 20}, 12, 4096},
+		{"no config.json", modelpack.Info{WeightsBytes: 10 << 30}, 17, 32768},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

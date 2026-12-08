@@ -30,10 +30,12 @@ const recommendedContext = 32768
 // Overhead beyond weights and KV cache: CUDA graphs, activations and the
 // PyTorch allocator. Measured on a GB10 with vLLM 0.31: a 27B FP8 model
 // (28.7 GiB of weights) left 15.4 GiB of KV cache out of a 49.9 GiB budget,
-// so about 6 GiB went to overhead. A base plus a share of the weights
-// matches that and stays generous for small models.
+// so about 6 GiB went to overhead. The base alone covers that and the share
+// of the weights on top is margin, because it is a single measurement and
+// other workloads on a GPU that shares the host's memory can eat into the
+// budget. Running short only costs context length, so the margin is small.
 const (
-	overheadBaseBytes   = 4 << 30
+	overheadBaseBytes   = 6 << 30
 	overheadWeightShare = 0.10
 )
 

@@ -64,6 +64,12 @@ func TestKVBytesPerToken(t *testing.T) {
 			LayerTypes: []string{"linear_attention", "linear_attention", "linear_attention", "full_attention"}}, 1 * 2 * 4 * 256 * 2},
 		{"hybrid with interval", hfConfig{NumHiddenLayers: 64, NumKeyValueHeads: 4, HeadDim: 256, FullAttentionInterval: 4}, 16 * 2 * 4 * 256 * 2},
 		{"multi-latent attention", hfConfig{NumHiddenLayers: 61, NumAttentionHeads: 128, KVLoraRank: 512, QKRopeHeadDim: 64}, 61 * 576 * 2},
+		// Gemma 4 E4B: 512 wide heads on the full attention layers.
+		{"wider global heads", hfConfig{NumHiddenLayers: 3, NumKeyValueHeads: 2, HeadDim: 256, GlobalHeadDim: 512,
+			LayerTypes: []string{"sliding_attention", "sliding_attention", "full_attention"}}, (2*2*256 + 1*2*512) * 2 * 2},
+		// Inkling 2 Mini: layers 6 to 17 of 24 run three times, 48 caches.
+		{"looped layers", hfConfig{NumHiddenLayers: 24, NumKeyValueHeads: 8, HeadDim: 128,
+			LoopConfig: &loopConfig{CoreStart: 6, CoreEnd: 18, NumPasses: 3}}, 48 * 2 * 8 * 128 * 2},
 		{"unknown shape", hfConfig{NumHiddenLayers: 10}, 0},
 	}
 	for _, tt := range tests {
