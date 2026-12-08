@@ -24,6 +24,7 @@ import { useDeleteModel, useDeployments, useIsAdmin, useModels } from '../api';
 import { formatMb } from '../lib';
 import type { Model } from '../types';
 import { ModelDialog } from './ModelDialog';
+import { capabilitiesOf } from './playground/decision';
 
 const surface = 'oai:overflow-hidden oai:rounded-lg oai:border oai:bg-card';
 
@@ -45,6 +46,20 @@ function Resources({ model }: { model: Model }) {
         <GpuIcon aria-hidden className="oai:size-3.5 oai:text-muted-foreground" />
         {model.vgpus > 0 ? `${model.vgpus} GPU` : 'No GPU'}
       </span>
+    </span>
+  );
+}
+
+const CAPABILITY_LABELS = { chat: 'Chat', decisions: 'Decisions' } as const;
+
+function Capabilities({ model }: { model: Model }) {
+  return (
+    <span className="oai:flex oai:flex-wrap oai:gap-1">
+      {capabilitiesOf(model).map((capability) => (
+        <Badge key={capability} variant="outline">
+          {CAPABILITY_LABELS[capability]}
+        </Badge>
+      ))}
     </span>
   );
 }
@@ -104,6 +119,7 @@ export function ModelsPage() {
             <TableHeader>
               <TableRow>
                 <TableHead className="oai:pl-4">Name</TableHead>
+                <TableHead>Serves</TableHead>
                 <TableHead>Reference</TableHead>
                 <TableHead>Resources</TableHead>
                 <TableHead className="oai:text-right">Deployments</TableHead>
@@ -131,6 +147,9 @@ export function ModelsPage() {
                           </Badge>
                         ) : null}
                       </span>
+                    </TableCell>
+                    <TableCell>
+                      <Capabilities model={model} />
                     </TableCell>
                     <TableCell>
                       <span className="oai:flex oai:max-w-80 oai:items-center oai:gap-1">
@@ -187,6 +206,7 @@ export function ModelsPage() {
         <ModelDialog
           key={editing === true ? 'new' : editing.id}
           model={editing === true ? undefined : editing}
+          deployed={editing !== true && !!deploymentCount(editing)}
           onClose={() => setEditing(null)}
         />
       ) : null}

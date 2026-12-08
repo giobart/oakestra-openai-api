@@ -1,12 +1,14 @@
 # oakestra-openai-api
 
-An [Oakestra](https://oakestra.io) addon that serves LLMs behind one OpenAI-compatible endpoint.
+An [Oakestra](https://oakestra.io) addon that serves LLMs behind one OpenAI-compatible endpoint, plus
+vLLM's structured decision endpoints.
 
 It is the manual sibling of the AI coordinator: nothing is planned or placed for you. You define
 models (a ModelPack OCI reference plus an engine image, vLLM by default), pick in the dashboard
 which node each one runs on, and the addon deploys the engine there through Oakestra and waits
 until it answers. Clients call `/v1/chat/completions` with an API key. `model` is a model name, or
-`auto` to let a scheduler strategy pick among the models you marked as eligible.
+`auto` to let a scheduler strategy pick among the models you marked as eligible. Models that serve
+decisions are called through `/v1/systemone` and `/v1/decisions` the same way.
 
 ![Placement page: models on worker nodes, routed from the OpenAI API gateway](docs/images/placement.png)
 
@@ -101,7 +103,9 @@ Base URL: `http://<host>:8095/v1` (or your `OOA_PUBLIC_URL`). Every `/v1` call n
 | `POST /v1/chat/completions` | streaming (SSE) supported |
 | `POST /v1/completions` | streaming supported |
 | `POST /v1/embeddings` | needs an engine that serves embeddings |
-| `GET /v1/models` | models with at least one ready deployment, plus `auto` when some eligible model is ready |
+| `POST /v1/systemone` | structured decisions, needs vLLM 0.32 or newer; plain JSON, no streaming; model must serve decisions |
+| `POST /v1/decisions` | structured decisions on a plain input, needs vLLM 0.33 or newer; same rules |
+| `GET /v1/models` | models with at least one ready deployment, plus `auto` when some eligible model is ready; each carries a `capabilities` list (`chat`, `decisions`) |
 | `GET /v1/models/{id}` | one of the above, else 404 `model_not_found` |
 | `GET /healthz`, `GET /readyz` | no key needed |
 
@@ -110,6 +114,10 @@ first. `auto` routes among the ready deployments of models with "eligible for au
 the configured strategy; if the strategy fails or takes longer than 2 seconds the gateway falls back
 to `least-inflight`. If connecting to an engine fails before any response, the next candidate is
 tried, up to `OOA_MAX_ATTEMPTS`, and the failed engine goes to the back of the line for 15 seconds.
+
+A model serves the API families listed in its capabilities. Naming a model on a route it does not
+serve answers 400 `model_not_supported`, and `auto` only considers models that serve the route.
+See [Decision models](docs/models.md#decision-models).
 
 Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`:
 
@@ -121,6 +129,7 @@ Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`:
 | 400 | `missing_required_parameter` | no `model` |
 | 413 | `request_too_large` | body over `OOA_MAX_BODY_BYTES` |
 | 404 | `model_not_found` | no such model |
+| 400 | `model_not_supported` | the model does not serve this route (for example a chat-only model on `/v1/systemone`) |
 | 404 | `not_found` | unknown `/v1` route (the key is checked first, so without one it is 401) |
 | 503 | `no_deployment_available` | the model exists (or you asked for `auto`) but nothing is ready |
 | 502 | `upstream_unreachable` | every tried engine failed to connect |
@@ -129,7 +138,9 @@ Errors use the OpenAI shape `{"error":{"message","type","param","code"}}`:
 ### Playground
 
 Users with access (see below) can chat with any ready model or `auto` on the Playground page,
-without an API key. It routes like `/v1/chat/completions` and counts against the user's limit.
+without an API key. A Chat | Decision switch (`?mode=decision`) sends decision requests to models
+that serve decisions instead. Each mode routes like its public endpoint (`/v1/chat/completions` or
+`/v1/systemone`) and counts against the user's limit.
 Each reply shows its time, time to first token and tokens per second, and "Copy as curl" turns the
 conversation into a request for the public endpoint.
 
@@ -147,7 +158,8 @@ last 24 hours, 7 days or 30 days, per source (API keys or Playground), API key, 
 prompt processing. Users who are not admins only see their own requests.
 
 The gateway records every request that named a known model and keeps it for 31 days. Token counts
-come from the engine's `usage` object; for streamed completions the gateway asks for it with
+come from the engine's `usage` object (decision requests report `input_tokens` and `output_tokens`,
+counted as prompt and completion tokens); for streamed completions the gateway asks for it with
 `stream_options.include_usage` and drops that extra chunk unless the client asked for it too.
 
 ### Access and quotas
@@ -185,12 +197,13 @@ you type their names.
 | Extra engine arguments | One per line, appended to the engine command. |
 | Command override | Optional argv, one element per line, for engines other than vLLM. |
 | Memory, GPUs | Resources requested in the SLA. Memory is entered in GB or MB. A new model asks for 1 GPU, which the default vLLM image needs. |
+| Serves | What the model answers: Chat (chat, completions, embeddings) and/or Decisions (`/v1/systemone`, `/v1/decisions`). Defaults to Chat. Locked while the model has deployments. |
 | Eligible for auto | Whether `auto` may route to this model. |
 
 The dialog reads the model's size, context length and chat template from its registry and suggests
 memory, GPUs and engine arguments. [docs/models.md](docs/models.md) covers how those are worked
 out, the engine command and its override, memory on GPUs that share it with the host, context
-length, and the labels and container port that only the admin API sets.
+length, decision models, and the labels and container port that only the admin API sets.
 
 While a model has deployments only "eligible for auto" and labels can be edited. A model can be
 deleted once its deployments are removed.
@@ -232,7 +245,7 @@ All variables are optional except the service account. Durations use Go syntax (
 | `OOA_APP_NAME` | `openaiapi` | Name of the one Oakestra application that owns every engine service. `^[a-zA-Z0-9]{1,32}$`. |
 | `OOA_APP_NS` | `ooa` | Namespace of that application. Same pattern. |
 | `OOA_ENGINE_PORT_RANGE` | `18000-18999` | Host ports engines are published on, per node IP. |
-| `OOA_DEFAULT_ENGINE_IMAGE` | `docker.io/vllm/vllm-openai:v0.31.0` | Prefilled engine image. Pinned because the default argv is written against that vLLM. |
+| `OOA_DEFAULT_ENGINE_IMAGE` | `docker.io/vllm/vllm-openai:v0.34.0` | Prefilled engine image. Pinned because the default argv is written against that vLLM. |
 | `OOA_MODEL_CSI_DRIVER` | `model.csi.modelpack.org` | CSI driver name. Must equal the name the driver reports on the nodes. |
 | `OOA_MODEL_CSI_REF_KEY` | `model.csi.modelpack.org/reference` | Volume attribute that carries the OCI reference. |
 | `OOA_MODEL_MOUNT_PATH` | `/model` | Where the model appears inside the engine. Absolute path. |

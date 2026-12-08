@@ -70,10 +70,35 @@ const response = await client.chat.completions.create({
 console.log(response.choices[0].message.content);`;
 }
 
+/** vLLM's structured decisions; "auto" only routes to models that serve them. */
+function decisionsSnippet(publicUrl: string): string {
+  return curlCommand(
+    publicUrl,
+    `{
+    "model": "auto",
+    "state": "My order arrived broken and nobody answers my emails.",
+    "questions": {
+      "team": {
+        "type": "choice",
+        "instructions": "Which team should handle this?",
+        "criteria": {"billing": "Invoices and refunds", "shipping": "Deliveries and damage", "support": null}
+      },
+      "angry": {
+        "type": "noul",
+        "instructions": "Is the customer angry?",
+        "criteria": null
+      }
+    }
+  }`,
+    'systemone',
+  );
+}
+
 const SNIPPETS = [
   { id: 'curl', label: 'curl', build: curlSnippet },
   { id: 'python', label: 'Python', build: pythonSnippet },
   { id: 'javascript', label: 'JavaScript', build: javascriptSnippet },
+  { id: 'decisions', label: 'Decisions', build: decisionsSnippet },
 ] as const;
 
 function SnippetBlock({ code, label }: { code: string; label: string }) {

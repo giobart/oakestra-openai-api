@@ -20,7 +20,9 @@ type Message struct {
 
 // Request describes the call a strategy is asked to place.
 type Request struct {
-	// API is "chat.completions", "completions" or "embeddings".
+	// API is "chat.completions", "completions", "embeddings", or one of
+	// vLLM's decision endpoints, "systemone" and "decisions". The gateway
+	// offers only candidates whose model serves the API.
 	API    string
 	Stream bool
 	// Tools is true when the request declares tools.
@@ -31,7 +33,11 @@ type Request struct {
 	// MaxTokens is max_completion_tokens or max_tokens, 0 when unset.
 	MaxTokens int
 	Messages  []Message
-	// Prompt is the text of a legacy completions request.
+	// Prompt is the text of a legacy completions request or an embeddings
+	// input. For "systemone" it is the state (JSON states compacted), the
+	// instructions and, per question, its id, instructions and the labels
+	// and descriptions of its criteria; for "decisions" the input and each
+	// question's instructions.
 	Prompt string
 	// Hints come from X-OOA-* request headers (lowercased name without the
 	// prefix) and the body's "metadata" object. Headers win on conflicts.

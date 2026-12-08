@@ -1,6 +1,7 @@
 import { renderInHost } from '@oakestra/dashboard-sdk/testing';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useLocation } from 'react-router';
 import { ADDON_ID } from 'virtual:oakestra-addon';
 import { describe, expect, it } from 'vitest';
 
@@ -76,6 +77,24 @@ describe('OverviewPage', () => {
     expect(screen.getByText(/base_url="https:\/\/llm\.example\.com\/v1"/)).toBeTruthy();
     await user.click(screen.getByRole('tab', { name: 'JavaScript' }));
     expect(screen.getByText(/baseURL: "https:\/\/llm\.example\.com\/v1"/)).toBeTruthy();
+  });
+
+  it('has a decisions snippet against /v1/systemone', async () => {
+    const { addonFetch } = createBackend({
+      'GET /v1/overview': () => ({
+        public_url: 'https://llm.example.com/',
+        version: '1.2.3',
+        oakestra: { reachable: true },
+        models: 1,
+        deployments: { total: 1, ready: 1 },
+        keys: 1,
+        scheduler: 'least-inflight',
+      }),
+    });
+    render(<OverviewPage />, addonFetch);
+    await userEvent.setup().click(await screen.findByRole('tab', { name: 'Decisions' }));
+    expect(screen.getByText(/llm\.example\.com\/v1\/systemone/)).toBeTruthy();
+    expect(screen.getByText(/"questions"/)).toBeTruthy();
   });
 
   it('points a new admin at the first missing step', async () => {
@@ -302,6 +321,67 @@ describe('ModelsPage', () => {
       memory_mb: 20000,
       engine_args: ['--max-model-len', '8192'],
     });
+  });
+
+  it('serves decisions with prefix caching and warns about an old engine image', async () => {
+    const backend = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/models': () => ({ models: [{ ...model, capabilities: ['chat', 'decisions'] }] }),
+      'GET /v1/deployments': () => ({ deployments: [] }),
+      'POST /v1/models': () => created(model),
+    });
+    render(<ModelsPage />, backend.addonFetch);
+    const row = (await screen.findByText('qwen-7b')).closest('tr')!;
+    expect(within(row).getByText('Chat')).toBeTruthy();
+    expect(within(row).getByText('Decisions')).toBeTruthy();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /add model/i }));
+    const chat = screen.getByRole('checkbox', { name: 'Chat' });
+    const decisions = screen.getByRole('checkbox', { name: 'Decisions' });
+    expect(chat.getAttribute('aria-checked')).toBe('true');
+    expect(decisions.getAttribute('aria-checked')).toBe('false');
+
+    await user.click(decisions);
+    await user.click(chat);
+    expect(screen.getByText(/--logprobs-mode=raw_logprobs/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /Engine/ }));
+    expect((screen.getByLabelText('Extra engine arguments') as HTMLTextAreaElement).value).toBe(
+      '--enable-prefix-caching',
+    );
+    await user.type(screen.getByLabelText('Engine image'), 'docker.io/vllm/vllm-openai:v0.31.0');
+    expect(screen.getByText('This engine image is too old for decisions')).toBeTruthy();
+
+    await user.type(screen.getByLabelText('Name'), 'judge');
+    await user.type(screen.getByLabelText('ModelPack reference'), 'reg/judge:1');
+    await user.type(screen.getByLabelText('Memory'), '8');
+    await user.click(screen.getByRole('button', { name: 'Create model' }));
+    await waitFor(() => expect(backend.calls.some((c) => c.method === 'POST')).toBe(true));
+    expect(backend.calls.find((c) => c.method === 'POST')?.body).toMatchObject({
+      capabilities: ['decisions'],
+      engine_args: ['--enable-prefix-caching'],
+    });
+  });
+
+  it('requires a capability and locks them while the model is deployed', async () => {
+    const backend = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/models': () => ({ models: [model] }),
+      'GET /v1/deployments': () => ({ deployments: [deployment] }),
+    });
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(screen.getByRole('checkbox', { name: 'Chat' }));
+    await user.click(screen.getByRole('button', { name: 'Create model' }));
+    expect(screen.getByText('Pick at least one.')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() => expect(screen.getByRole('cell', { name: '1' })).toBeTruthy());
+    await user.click(screen.getByRole('button', { name: 'Actions for qwen-7b' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
+    expect((await screen.findByRole('checkbox', { name: 'Decisions' })).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText(/Locked while the model has deployments/)).toBeTruthy();
   });
 
   it('shows a failed save inside the dialog and keeps it open', async () => {
@@ -1037,6 +1117,237 @@ describe('PlaygroundPage', () => {
     expect(screen.getByTestId('assistant-reasoning').textContent).toBe('Count the words.');
     const sent = calls.find((c) => c.path === '/v1/playground/chat/completions')?.body;
     expect(sent).toMatchObject({ chat_template_kwargs: { enable_thinking: false } });
+  });
+
+  const both: Model = { ...model, id: 'm2', name: 'qwen3', capabilities: ['chat', 'decisions'] };
+  const readyBoth: Deployment = { ...ready, id: 'd2', model_id: 'm2', model_name: 'qwen3' };
+
+  function LocationProbe() {
+    return <output data-testid="location">{useLocation().search}</output>;
+  }
+
+  const decisionResponse = {
+    id: 'dec-1',
+    object: 'structured_decision',
+    created: 1,
+    model: 'qwen3',
+    answers: {
+      team: {
+        type: 'choice',
+        choice: 'authentication',
+        probabilities: { billing: 0.05, authentication: 0.81, infrastructure: 0.1, product: 0.04 },
+        confidence: 0.81,
+      },
+      urgency: {
+        type: 'score',
+        score: 2.4,
+        legend: { 0: 'low', 1: 'medium', 2: 'high', 3: 'critical' },
+        probabilities: { 0: 0.02, 1: 0.08, 2: 0.38, 3: 0.52 },
+        confidence: 0.52,
+      },
+      data_loss: { type: 'noul', noul: 0.03, probabilities: { yes: 0.03, no: 0.97 }, confidence: 0.97 },
+    },
+    usage: { input_tokens: 120, output_tokens: 4 },
+    diagnostics: { label_mass: 0.97, argmax_is_label: true },
+  };
+
+  it('switches to decisions in the URL and keeps the chat transcript', async () => {
+    const { addonFetch } = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/overview': () => overviewBody,
+      'GET /v1/models': () => ({ models: [model, both] }),
+      'GET /v1/deployments': () => ({ deployments: [ready, readyBoth] }),
+      'POST /v1/playground/chat/completions': () =>
+        sse([{ model: 'qwen-7b', choices: [{ delta: { content: 'Hello!' } }] }]),
+    });
+    render(
+      <>
+        <PlaygroundPage />
+        <LocationProbe />
+      </>,
+      addonFetch,
+    );
+    const user = userEvent.setup();
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Hi{Enter}');
+    await waitFor(() => expect(screen.getByTestId('assistant-message').textContent).toBe('Hello!'));
+
+    await user.click(screen.getByRole('tab', { name: 'Decision' }));
+    expect(screen.getByTestId('location').textContent).toBe('?mode=decision');
+    expect(await screen.findByRole('form', { name: 'Decision request' })).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Message' })).toBeNull();
+    // Only the model that serves decisions is offered, and auto can route to it.
+    await user.click(screen.getByRole('button', { name: 'Model: auto' }));
+    const menu = await screen.findByRole('menu');
+    expect(within(menu).queryByText('qwen-7b')).toBeNull();
+    expect(within(menu).getByText('qwen3')).toBeTruthy();
+    await user.keyboard('{Escape}');
+
+    await user.click(screen.getByRole('tab', { name: 'Chat' }));
+    expect(screen.getByTestId('location').textContent).toBe('');
+    expect(screen.getByTestId('assistant-message').textContent).toBe('Hello!');
+  });
+
+  it('runs a decision preset and shows the answers with sorted probabilities', async () => {
+    const { addonFetch, calls } = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/overview': () => overviewBody,
+      'GET /v1/models': () => ({ models: [both] }),
+      'GET /v1/deployments': () => ({ deployments: [readyBoth] }),
+      'POST /v1/playground/systemone': () => decisionResponse,
+    });
+    renderInHost(<PlaygroundPage />, {
+      addon: { addonId: ADDON_ID },
+      addonFetch,
+      route: `/addons/${ADDON_ID}/playground?mode=decision`,
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Triage a support ticket' }));
+    expect((screen.getByLabelText('State') as HTMLTextAreaElement).value).toContain('Cannot sign in');
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+
+    const cards = await screen.findAllByTestId('decision-answer-card');
+    expect(cards.map((c) => c.querySelector('h3 span')?.textContent)).toEqual(['team', 'urgency', 'data_loss']);
+    const [team, urgency, loss] = cards as [HTMLElement, HTMLElement, HTMLElement];
+    expect(within(team).getByTestId('decision-answer').textContent).toBe('authentication');
+    expect(within(team).getByText('Which team should handle this ticket?')).toBeTruthy();
+    const bars = (card: HTMLElement) =>
+      within(card)
+        .getAllByRole('listitem')
+        .map((li) => li.firstChild?.textContent);
+    expect(bars(team)).toEqual(['authentication', 'infrastructure', 'billing', 'product']);
+    expect(within(team).getAllByRole('listitem')[0]!.getAttribute('data-winner')).toBe('true');
+    expect(within(team).getAllByText('81%')).toHaveLength(2);
+
+    // Levels stay in order, named from the legend, with the nearest one marked.
+    expect(within(urgency).getByTestId('decision-answer').textContent).toBe('2.4');
+    expect(within(urgency).getByTestId('decision-detail').textContent).toBe('closest to high');
+    expect(bars(urgency)).toEqual(['low', 'medium', 'high', 'critical']);
+    expect(within(urgency).getAllByRole('listitem')[2]!.getAttribute('data-winner')).toBe('true');
+
+    expect(within(loss).getByTestId('decision-answer').textContent).toBe('No');
+    expect(within(loss).getByTestId('decision-detail').textContent).toBe('3% probability of yes');
+    expect(bars(loss)).toEqual(['yes', 'no']);
+
+    await user.click(screen.getByRole('button', { name: 'Diagnostics' }));
+    expect(screen.getByText('label_mass')).toBeTruthy();
+    expect(screen.getByTestId('decision-stats').textContent).toMatch(/120 input tokens · 4 output tokens/);
+
+    const sent = calls.find((c) => c.path === '/v1/playground/systemone')?.body;
+    expect(sent).toEqual({
+      model: 'auto',
+      state: {
+        subject: 'Cannot sign in after the password reset',
+        body: expect.any(String) as string,
+        customer_tier: 'enterprise',
+      },
+      instructions: 'You triage incoming support tickets for a SaaS product.',
+      questions: {
+        team: {
+          type: 'choice',
+          instructions: 'Which team should handle this ticket?',
+          criteria: {
+            billing: 'Invoices, payments and plans',
+            authentication: 'Sign-in, passwords and single sign-on',
+            infrastructure: 'Outages, errors and performance',
+            product: null,
+          },
+        },
+        urgency: {
+          type: 'score',
+          instructions: 'How urgent is this ticket?',
+          criteria: ['low', 'medium', 'high', 'critical'],
+        },
+        data_loss: {
+          type: 'noul',
+          instructions: 'Does the customer report losing data?',
+          criteria: { true: 'Data is missing, deleted or corrupted' },
+        },
+      },
+    });
+  });
+
+  it('checks the decision form before sending it', async () => {
+    const { addonFetch, calls } = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/overview': () => overviewBody,
+      'GET /v1/models': () => ({ models: [both] }),
+      'GET /v1/deployments': () => ({ deployments: [readyBoth] }),
+    });
+    renderInHost(<PlaygroundPage />, {
+      addon: { addonId: ADDON_ID },
+      addonFetch,
+      route: `/addons/${ADDON_ID}/playground?mode=decision`,
+    });
+    const user = userEvent.setup();
+    const state = await screen.findByLabelText('State');
+    await user.type(state, '{{"broken": ');
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    expect(screen.getByText(/Not valid JSON/)).toBeTruthy();
+    expect(screen.getByText('Enter the question.')).toBeTruthy();
+    expect(document.activeElement).toBe(state);
+    expect(calls.some((c) => c.path === '/v1/playground/systemone')).toBe(false);
+
+    await user.click(screen.getByRole('button', { name: 'Add question' }));
+    expect(screen.getAllByRole('textbox', { name: 'Question' })).toHaveLength(2);
+    const ids = screen.getAllByRole('textbox', { name: 'Id' }) as HTMLInputElement[];
+    expect(ids.map((input) => input.value)).toEqual(['q1', 'q2']);
+    await user.clear(ids[1]!);
+    await user.type(ids[1]!, 'q1');
+    expect(screen.getByText('Another question has this id.')).toBeTruthy();
+    // Both are called q1 for now; the second one goes.
+    await user.click(screen.getAllByRole('button', { name: 'Remove question q1' })[1]!);
+    expect(screen.getAllByRole('textbox', { name: 'Question' })).toHaveLength(1);
+    expect(screen.queryByText('Another question has this id.')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Add option' }));
+    expect(screen.getAllByRole('textbox', { name: /^Option \d name$/ })).toHaveLength(3);
+    await user.click(screen.getByRole('button', { name: 'Remove option 3' }));
+    expect(screen.getAllByRole('textbox', { name: /^Option \d name$/ })).toHaveLength(2);
+  });
+
+  it('shows why a model cannot answer a decision', async () => {
+    const { addonFetch } = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/overview': () => overviewBody,
+      'GET /v1/models': () => ({ models: [both] }),
+      'GET /v1/deployments': () => ({ deployments: [readyBoth] }),
+      'POST /v1/playground/systemone': () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              type: 'invalid_request_error',
+              code: 'model_not_supported',
+              message: 'model qwen3 does not serve /v1/systemone',
+            },
+          }),
+          { status: 400 },
+        ),
+    });
+    renderInHost(<PlaygroundPage />, {
+      addon: { addonId: ADDON_ID },
+      addonFetch,
+      route: `/addons/${ADDON_ID}/playground?mode=decision`,
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Moderate a review' }));
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('does not serve /v1/systemone');
+  });
+
+  it('explains that no decision model is ready when only chat models are', async () => {
+    const { addonFetch } = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/overview': () => overviewBody,
+      'GET /v1/models': () => ({ models: [model] }),
+      'GET /v1/deployments': () => ({ deployments: [ready] }),
+    });
+    renderInHost(<PlaygroundPage />, {
+      addon: { addonId: ADDON_ID },
+      addonFetch,
+      route: `/addons/${ADDON_ID}/playground?mode=decision`,
+    });
+    expect(await screen.findByText('No decision model is ready')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Go to models' })).toBeTruthy();
   });
 
   it('points to placement while no model is ready', async () => {

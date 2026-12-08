@@ -19,6 +19,15 @@ import (
 // AutoModel is the model name that lets the scheduler choose.
 const AutoModel = "auto"
 
+// Capabilities name the API families an endpoint serves; every route needs
+// one of them.
+const (
+	// CapabilityChat covers chat and text completions and embeddings.
+	CapabilityChat = "chat"
+	// CapabilityDecisions covers vLLM's /v1/systemone and /v1/decisions.
+	CapabilityDecisions = "decisions"
+)
+
 // DefaultRankTimeout is how long a strategy may take to rank candidates
 // before the gateway falls back to least-inflight.
 const DefaultRankTimeout = 2 * time.Second
@@ -33,6 +42,10 @@ type Endpoint struct {
 	// Auto marks the model as eligible for "auto".
 	Auto   bool
 	Labels map[string]string
+	// Capabilities lists what the model serves (CapabilityChat,
+	// CapabilityDecisions). Empty means chat only, as for a model stored
+	// before models had capabilities.
+	Capabilities []string
 
 	Cluster, Node string
 	// BaseURL is the engine's address without a trailing path, for example
@@ -144,7 +157,7 @@ func New(o Options) *Gateway {
 			IdleConnTimeout:     90 * time.Second,
 		}
 	}
-	g.state.Store(&state{byModel: map[string][]*ep{}})
+	g.state.Store(&state{auto: map[string][]*ep{}, byModel: map[string][]*ep{}})
 	if s, err := scheduler.New(scheduler.LeastInflight, nil, scheduler.Deps{}); err == nil {
 		g.SetStrategy(s)
 	}
@@ -157,6 +170,20 @@ func New(o Options) *Gateway {
 type ep struct {
 	Endpoint
 	*stats
+}
+
+func (e *ep) serves(capability string) bool {
+	return slices.Contains(e.Capabilities, capability)
+}
+
+// serving returns the endpoints of eps that serve capability, eps itself
+// when all of them do.
+func serving(eps []*ep, capability string) []*ep {
+	lacks := func(e *ep) bool { return !e.serves(capability) }
+	if !slices.ContainsFunc(eps, lacks) {
+		return eps
+	}
+	return slices.DeleteFunc(slices.Clone(eps), lacks)
 }
 
 type stats struct {
@@ -211,8 +238,10 @@ func (s *stats) observeTTFT(d time.Duration) {
 }
 
 type state struct {
-	all     []*ep
-	auto    []*ep
+	all []*ep
+	// auto holds the "auto" endpoints per capability, so "auto" on a route
+	// never picks a model that cannot answer it.
+	auto    map[string][]*ep
 	byModel map[string][]*ep
 }
 
@@ -223,9 +252,12 @@ func (g *Gateway) SetEndpoints(eps []Endpoint) {
 	for _, e := range g.state.Load().all {
 		old[e.DeploymentID] = e.stats
 	}
-	st := &state{byModel: map[string][]*ep{}}
+	st := &state{auto: map[string][]*ep{}, byModel: map[string][]*ep{}}
 	for _, e := range eps {
 		e.BaseURL = strings.TrimRight(e.BaseURL, "/")
+		if len(e.Capabilities) == 0 {
+			e.Capabilities = []string{CapabilityChat}
+		}
 		s := old[e.DeploymentID]
 		if s == nil {
 			s = &stats{}
@@ -235,7 +267,9 @@ func (g *Gateway) SetEndpoints(eps []Endpoint) {
 		st.all = append(st.all, p)
 		st.byModel[e.ModelName] = append(st.byModel[e.ModelName], p)
 		if e.Auto {
-			st.auto = append(st.auto, p)
+			for _, c := range e.Capabilities {
+				st.auto[c] = append(st.auto[c], p)
+			}
 		}
 	}
 	g.state.Store(st)

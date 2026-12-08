@@ -39,14 +39,15 @@ func EngineArgv(m Model, modelPath, engineKey string) []string {
 }
 
 // gpuMemoryFlag is vLLM's cap on the share of device memory it claims for
-// weights and KV cache. Its default, 0.92 in vLLM 0.31, assumes a GPU of its
-// own.
+// weights and KV cache. Its default assumes a GPU of its own: 0.92 in vLLM
+// 0.31, and in 0.34 1.0 with the extensible KV cache (on by default on CUDA)
+// or 0.92 without. An explicit value wins in both versions.
 const gpuMemoryFlag = "--gpu-memory-utilization"
 
 // CapUnifiedMemory appends --gpu-memory-utilization to a vLLM argv when the
 // model runs on a GPU that shares memory with the host (a GB10 or another
 // unified-memory system reports no VRAM). There the device memory vLLM sees
-// is the node's RAM, so its default of 0.92 would claim nearly all of it:
+// is the node's RAM, so its default would claim nearly all of it:
 // the OS can stall, a second engine cannot start, and Oakestra's accounting,
 // which reserves only the model's memory_mb, no longer matches. The share is
 // memory_mb over the node's total memory, rounded up to whole percent and
@@ -74,14 +75,30 @@ const maxModelLenFlag = "--max-model-len"
 
 // FitContextLength appends --max-model-len=auto to a vLLM argv that sets no
 // context length, so vLLM uses the model's full context when it fits in the
-// memory left after the weights and the largest that fits otherwise. The
-// default image (vLLM 0.31) accepts "auto"; an older engine image that
-// rejects it needs the flag set explicitly, which also turns this off.
+// memory left after the weights and the largest that fits otherwise. vLLM
+// 0.31 and the default image (0.34) accept "auto"; an older engine image
+// that rejects it needs the flag set explicitly, which also turns this off.
 func FitContextLength(argv []string) []string {
 	if !isVLLMServe(argv) || hasFlag(argv, maxModelLenFlag) {
 		return argv
 	}
 	return append(slices.Clone(argv), maxModelLenFlag+"=auto")
+}
+
+// logprobsModeFlag picks what the logprobs vLLM returns are. The decision
+// endpoints (/v1/systemone, /v1/decisions) read label probabilities from
+// them and answer 501 unless the engine runs with raw_logprobs or
+// processed_logprobs; vLLM has no other switch for them.
+const logprobsModeFlag = "--logprobs-mode"
+
+// EnableDecisions appends --logprobs-mode=raw_logprobs to a vLLM argv when
+// the model serves decisions and the user set no logprobs mode, so a
+// forgotten flag does not turn every decision request into a 501.
+func EnableDecisions(argv []string, m Model) []string {
+	if !m.Serves(CapabilityDecisions) || !isVLLMServe(argv) || hasFlag(argv, logprobsModeFlag) {
+		return argv
+	}
+	return append(slices.Clone(argv), logprobsModeFlag+"=raw_logprobs")
 }
 
 func isVLLMServe(argv []string) bool {

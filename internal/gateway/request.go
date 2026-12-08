@@ -1,8 +1,12 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"maps"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
@@ -40,10 +44,14 @@ func buildRequest(api string, fields map[string]json.RawMessage, h http.Header) 
 		}
 	}
 	switch api {
-	case "completions":
+	case APICompletions:
 		r.Prompt = contentText(fields["prompt"])
-	case "embeddings":
+	case APIEmbeddings:
 		r.Prompt = contentText(fields["input"])
+	case APISystemOne:
+		r.Prompt = systemoneText(fields["state"], fields["instructions"], fields["questions"])
+	case APIDecisions:
+		r.Prompt = decisionsText(fields["input"], fields["questions"])
 	}
 	chars += len(r.Prompt)
 	// Four characters per token is the usual rule of thumb for English; it
@@ -66,6 +74,91 @@ func buildRequest(api string, fields map[string]json.RawMessage, h http.Header) 
 		}
 	}
 	return r
+}
+
+// systemoneText joins the text a /v1/systemone request makes the engine
+// read: the state, the shared instructions and, per question, its id,
+// instructions and criteria. questions is an object keyed by question id; an
+// array, which the engine rejects, is still read rather than ignored, so a
+// malformed body is sized the same way.
+func systemoneText(state, instructions, questions json.RawMessage) string {
+	texts := appendText(nil, anyText(state), anyText(instructions))
+	var byID map[string]json.RawMessage
+	if json.Unmarshal(questions, &byID) != nil {
+		var list []json.RawMessage
+		_ = json.Unmarshal(questions, &list)
+		byID = make(map[string]json.RawMessage, len(list))
+		for i, q := range list {
+			byID[strconv.Itoa(i)] = q
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		var q struct {
+			Type         string          `json:"type"`
+			Instructions json.RawMessage `json:"instructions"`
+			Criteria     json.RawMessage `json:"criteria"`
+		}
+		_ = json.Unmarshal(byID[id], &q)
+		texts = appendText(texts, id, anyText(q.Instructions))
+		texts = appendText(texts, criteriaText(q.Type, q.Criteria)...)
+	}
+	return strings.Join(texts, "\n")
+}
+
+// criteriaText lists what a systemone question's criteria spell out: the
+// option names and their descriptions for choice (an object of name to
+// description or null), the true and false descriptions for noul, whose
+// keys are fixed and say nothing, and the level names for score (a list).
+func criteriaText(typ string, raw json.RawMessage) []string {
+	var byName map[string]json.RawMessage
+	if json.Unmarshal(raw, &byName) != nil {
+		return []string{anyText(raw)}
+	}
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		if typ != "noul" {
+			out = append(out, name)
+		}
+		out = append(out, anyText(byName[name]))
+	}
+	return out
+}
+
+// decisionsText joins the text a /v1/decisions request makes the engine
+// read: the input and each question's instructions.
+func decisionsText(input, questions json.RawMessage) string {
+	texts := appendText(nil, anyText(input))
+	var qs []struct {
+		Instructions json.RawMessage `json:"instructions"`
+	}
+	_ = json.Unmarshal(questions, &qs)
+	for _, q := range qs {
+		texts = appendText(texts, anyText(q.Instructions))
+	}
+	return strings.Join(texts, "\n")
+}
+
+// appendText appends the non-empty texts.
+func appendText(dst []string, texts ...string) []string {
+	for _, t := range texts {
+		if t != "" {
+			dst = append(dst, t)
+		}
+	}
+	return dst
+}
+
+// anyText is contentText for values that may also be any JSON, such as a
+// systemone state object, which counts as its compact encoding.
+func anyText(raw json.RawMessage) string {
+	if t := contentText(raw); t != "" || !nonEmpty(raw) {
+		return t
+	}
+	var buf bytes.Buffer
+	if json.Compact(&buf, raw) != nil {
+		return ""
+	}
+	return buf.String()
 }
 
 func nonEmpty(raw json.RawMessage) bool {

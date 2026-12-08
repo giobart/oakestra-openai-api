@@ -111,8 +111,10 @@ func newEnv(t *testing.T, user *auth.User) *env {
 	opts := Options{
 		DB: db, Deploy: m, Keys: auth.NewKeys(db, access), Access: access, Gateway: e.gw, Usage: e.usage,
 		Scheduler: SchedulerSetting{Strategy: scheduler.LeastInflight, Config: json.RawMessage("null")},
-		Chat: func(w http.ResponseWriter, r *http.Request) {
-			httpx.WriteJSON(w, http.StatusOK, map[string]string{"answered_by": "chat"})
+		Playground: func(api string) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				httpx.WriteJSON(w, http.StatusOK, map[string]string{"answered_by": api})
+			}
 		},
 		AuthMode:  config.AdminAuthNone,
 		PublicURL: "http://gw.example", Version: "test",
@@ -272,6 +274,39 @@ func TestModelsCRUD(t *testing.T) {
 	}
 }
 
+func TestModelCapabilitiesRoundTrip(t *testing.T) {
+	e := newEnv(t, nil)
+	m := e.want(e.do(http.MethodPost, "/models", `{"name":"m1","reference":"r/m:1","memory_mb":1024}`), http.StatusCreated)
+	id, _ := m["id"].(string)
+	if caps, _ := json.Marshal(m["capabilities"]); string(caps) != `["chat"]` {
+		t.Fatalf("default capabilities = %s", caps)
+	}
+	got := e.want(e.do(http.MethodPatch, "/models/"+id, `{"capabilities":["decisions","chat"]}`), http.StatusOK)
+	if caps, _ := json.Marshal(got["capabilities"]); string(caps) != `["chat","decisions"]` {
+		t.Fatalf("patched capabilities = %s", caps)
+	}
+	got = e.want(e.do(http.MethodGet, "/models/"+id, ""), http.StatusOK)
+	if caps, _ := json.Marshal(got["capabilities"]); string(caps) != `["chat","decisions"]` {
+		t.Fatalf("stored capabilities = %s", caps)
+	}
+	m = e.want(e.do(http.MethodPost, "/models", `{"name":"m2","reference":"r/m:1","memory_mb":1024,"capabilities":["decisions"]}`), http.StatusCreated)
+	if caps, _ := json.Marshal(m["capabilities"]); string(caps) != `["decisions"]` {
+		t.Fatalf("created capabilities = %s", caps)
+	}
+
+	for _, body := range []string{
+		`{"name":"m3","reference":"r","memory_mb":1,"capabilities":[]}`,
+		`{"name":"m3","reference":"r","memory_mb":1,"capabilities":["vision"]}`,
+	} {
+		res := e.want(e.do(http.MethodPost, "/models", body), http.StatusUnprocessableEntity)
+		errObj, _ := res["error"].(map[string]any)
+		details, _ := errObj["details"].(map[string]any)
+		if errCode(res) != "unprocessable" || details["capabilities"] == nil {
+			t.Errorf("%s = %v", body, res)
+		}
+	}
+}
+
 func TestNodesAndDeployments(t *testing.T) {
 	e := newEnv(t, nil)
 	nodes := e.want(e.do(http.MethodGet, "/nodes", ""), http.StatusOK)
@@ -412,6 +447,7 @@ func TestAdminGate(t *testing.T) {
 		{http.MethodPost, "/keys", `{"name":"k"}`},
 		{http.MethodPut, "/settings", `{"scheduler":{"strategy":"least-inflight","config":null}}`},
 		{http.MethodPost, "/playground/chat/completions", `{"model":"auto","messages":[]}`},
+		{http.MethodPost, "/playground/systemone", `{"model":"auto","state":"x","questions":{"q":{"type":"noul"}}}`},
 		{http.MethodGet, "/access", ""},
 		{http.MethodPut, "/access", `{"policy":"everyone"}`},
 		{http.MethodGet, "/access/directory", ""},
@@ -475,9 +511,12 @@ func TestUnknownRouteIsJSON404(t *testing.T) {
 	}
 }
 
-func TestPlaygroundReachesChat(t *testing.T) {
+func TestPlaygroundReachesGateway(t *testing.T) {
 	e := newEnv(t, nil)
-	if body := e.want(e.do(http.MethodPost, "/playground/chat/completions", `{}`), http.StatusOK); body["answered_by"] != "chat" {
-		t.Fatalf("body = %v", body)
+	if body := e.want(e.do(http.MethodPost, "/playground/chat/completions", `{}`), http.StatusOK); body["answered_by"] != "chat.completions" {
+		t.Fatalf("chat body = %v", body)
+	}
+	if body := e.want(e.do(http.MethodPost, "/playground/systemone", `{}`), http.StatusOK); body["answered_by"] != "systemone" {
+		t.Fatalf("systemone body = %v", body)
 	}
 }

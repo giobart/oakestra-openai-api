@@ -42,6 +42,11 @@
 //		return RankLeastInflight(matching), nil
 //	}
 //
+// A strategy sees every API the gateway proxies (Request.API), the vLLM
+// decision endpoints "systemone" and "decisions" included. The candidates
+// are already limited to models that serve that API, so a strategy never has
+// to filter by capability.
+//
 // Rank may drop candidates. The gateway walks the returned order when an
 // engine cannot be reached, gives Rank a short time budget, and falls back
 // to [LeastInflight] when Rank returns an error or nothing.

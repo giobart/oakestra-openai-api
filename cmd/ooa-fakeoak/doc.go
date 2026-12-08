@@ -31,8 +31,15 @@
 // environment) is required as bearer on /v1/*, while /health stays open.
 // It serves GET /health, GET /v1/models, POST /v1/chat/completions and
 // /v1/completions (both with SSE streaming, and a final usage chunk when
-// stream_options.include_usage asks for one) and POST /v1/embeddings. A port
-// that is already taken fails the instance, as a real container would.
+// stream_options.include_usage asks for one), POST /v1/embeddings, and the
+// decision endpoints POST /v1/systemone and /v1/decisions. Those answer
+// deterministically: the first label gets probability 0.6 (for systemone the
+// alphabetically first choice option, yes for noul, level 0 for score) and
+// usage is input_tokens and output_tokens counted in words. /v1/systemone
+// takes and answers questions keyed by id and rejects criteria that do not
+// match the question type, or unknown question fields, with 400, as vLLM
+// does. Like vLLM, both answer 501 unless the SLA cmd sets --logprobs-mode. A port that is
+// already taken fails the instance, as a real container would.
 //
 // Every flag can also be set through the environment as OOA_FAKEOAK_<FLAG>
 // with dashes turned into underscores (OOA_FAKEOAK_NODE_IP); flags win.

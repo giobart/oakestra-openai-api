@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -57,9 +58,9 @@ func newStack(t *testing.T, args ...string) *stack {
 	return &stack{srv: srv, client: c}
 }
 
-// deploy creates and deploys a vLLM-shaped model service on node and
-// returns the service after scheduling.
-func (s *stack) deploy(t *testing.T, node string, port int) oakestra.Service {
+// deploy creates and deploys a vLLM-shaped model service on node, with
+// extra appended to its cmd, and returns the service after scheduling.
+func (s *stack) deploy(t *testing.T, node string, port int, extra ...string) oakestra.Service {
 	t.Helper()
 	ctx := t.Context()
 	app, _ := oakestra.NewApplication("openaiapi", "ooa", "")
@@ -69,7 +70,8 @@ func (s *stack) deploy(t *testing.T, node string, port int) oakestra.Service {
 	}
 	ms, err := oakestra.BuildMicroservice(oakestra.ServiceSpec{
 		Name: oakestra.HashedName("qwen", node+strconv.Itoa(port), 8), Namespace: "ooa", Image: "vllm/vllm-openai:v0.29.0",
-		Command:  []string{"vllm", "serve", "/model", "--served-model-name", "qwen3", "--port", "8000", "--api-key", "ek-1"},
+		Command: append([]string{"vllm", "serve", "/model", "--served-model-name", "qwen3", "--port", "8000", "--api-key", "ek-1"},
+			extra...),
 		HostPort: port, ContainerPort: 8000, MemoryMB: 1024, Cluster: "cluster1", Node: node,
 		Volumes: []oakestra.Volume{{
 			VolumeID: "d_" + strconv.Itoa(port), CSIDriver: oakestra.ModelpackCSIDriver, MountPath: "/model",
@@ -212,6 +214,87 @@ func TestSpawnedEngineBehavesLikeVLLM(t *testing.T) {
 	if resp, err := http.Get(base + "/health"); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("engine still serving after the service was deleted")
+	}
+}
+
+func TestEngineDecisions(t *testing.T) {
+	s := newStack(t)
+	plain, withLogprobs := freePort(t), freePort(t)
+	s.deploy(t, "node1", plain)
+	s.deploy(t, "node2", withLogprobs, "--logprobs-mode=raw_logprobs")
+	url := func(port int, path string) string { return "http://127.0.0.1:" + strconv.Itoa(port) + path }
+
+	systemone := `{"model":"qwen3","state":"the printer is on fire","questions":{` +
+		`"team":{"type":"choice","instructions":"which team handles it?","criteria":{"it":null,"facilities":"the building"}},` +
+		`"urgent":{"type":"noul","instructions":"is it urgent","criteria":{"true":"people are at risk"}},` +
+		`"tone":{"type":"score","instructions":"tone","criteria":["calm","annoyed","furious"]}}}`
+	if code, body := do(t, http.MethodPost, url(plain, "/v1/systemone"), "ek-1", systemone); code != http.StatusNotImplemented {
+		t.Fatalf("systemone without --logprobs-mode: %d %s", code, body)
+	}
+
+	code, body := do(t, http.MethodPost, url(withLogprobs, "/v1/systemone"), "ek-1", systemone)
+	type answer struct {
+		Type          string             `json:"type"`
+		Choice        string             `json:"choice"`
+		Noul          float64            `json:"noul"`
+		Score         float64            `json:"score"`
+		Probabilities map[string]float64 `json:"probabilities"`
+		Confidence    float64            `json:"confidence"`
+		Legend        map[string]string  `json:"legend"`
+	}
+	var out struct {
+		Object  string            `json:"object"`
+		Model   string            `json:"model"`
+		Answers map[string]answer `json:"answers"`
+		Usage   struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+		Diagnostics map[string]any `json:"diagnostics"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil || code != http.StatusOK {
+		t.Fatalf("systemone: %d %s", code, body)
+	}
+	if out.Object != "structured_decision" || out.Model != "qwen3" || len(out.Answers) != 3 || out.Diagnostics["argmax_is_label"] != true {
+		t.Fatalf("systemone = %s", body)
+	}
+	if a := out.Answers["team"]; a.Type != "choice" || a.Choice != "facilities" || a.Confidence != 0.6 || a.Probabilities["it"] != 0.4 {
+		t.Errorf("choice answer = %+v", a)
+	}
+	if a := out.Answers["urgent"]; a.Type != "noul" || a.Noul != 0.6 || a.Probabilities["yes"] != 0.6 || a.Probabilities["no"] != 0.4 {
+		t.Errorf("noul answer = %+v", a)
+	}
+	// 0*0.6 + 1*0.2 + 2*0.2: the expected 0-indexed level.
+	if a := out.Answers["tone"]; a.Type != "score" || math.Abs(a.Score-0.6) > 1e-9 || a.Legend["2"] != "furious" || a.Probabilities["0"] != 0.6 {
+		t.Errorf("score answer = %+v", a)
+	}
+	// 5 words of state, 4 + 3 + 1 of instructions; one token per answer.
+	if out.Usage.InputTokens != 13 || out.Usage.OutputTokens != 3 {
+		t.Errorf("usage = %+v", out.Usage)
+	}
+
+	for name, q := range map[string]string{
+		"array":        `[{"type":"choice","criteria":{"a":null}}]`,
+		"extra field":  `{"q":{"type":"choice","criteria":{"a":null},"name":"q"}}`,
+		"one level":    `{"q":{"type":"score","criteria":["only"]}}`,
+		"no options":   `{"q":{"type":"choice","criteria":{}}}`,
+		"bad noul key": `{"q":{"type":"noul","criteria":{"maybe":"x"}}}`,
+		"unknown type": `{"q":{"type":"predicate"}}`,
+	} {
+		if code, body := do(t, http.MethodPost, url(withLogprobs, "/v1/systemone"), "ek-1",
+			`{"model":"qwen3","state":"s","questions":`+q+`}`); code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, code, body)
+		}
+	}
+	if code, body := do(t, http.MethodPost, url(withLogprobs, "/v1/systemone"), "ek-1",
+		`{"model":"qwen3","state":{"a":1},"questions":{"q":{"type":"noul","instructions":"ok?","criteria":null}}}`); code != http.StatusOK {
+		t.Errorf("noul with null criteria: %d %s", code, body)
+	}
+
+	code, body = do(t, http.MethodPost, url(withLogprobs, "/v1/decisions"), "ek-1",
+		`{"model":"qwen3","input":"door open","questions":[{"type":"predicate","name":"open","instructions":"is it open"}]}`)
+	if code != http.StatusOK || !strings.Contains(body, `"noul":"yes"`) || !strings.Contains(body, `"input_tokens":5`) {
+		t.Fatalf("decisions: %d %s", code, body)
 	}
 }
 

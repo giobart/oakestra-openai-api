@@ -1,8 +1,12 @@
 package deploy
 
 import (
+	"errors"
 	"net/http"
+	"slices"
 	"testing"
+
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 )
 
 func TestCreateModelDefaults(t *testing.T) {
@@ -120,6 +124,8 @@ func TestDeployedModelIsLocked(t *testing.T) {
 		"command":   {Command: &[]string{"run"}},
 		"port":      {ContainerPort: new(9000)},
 		"vgpus":     {VGPUs: new(2)},
+		// decisions adds --logprobs-mode to the running engine's argv.
+		"capabilities": {Capabilities: &[]string{"chat", "decisions"}},
 	} {
 		_, err := h.m.UpdateModel(t.Context(), mod.ID, p)
 		if !wantStatus(err, http.StatusConflict) {
@@ -130,7 +136,8 @@ func TestDeployedModelIsLocked(t *testing.T) {
 	// A full form that repeats the current values plus new auto and labels.
 	up, err := h.m.UpdateModel(t.Context(), mod.ID, ModelPatch{
 		Name: new(mod.Name), Reference: new(mod.Reference), MemoryMB: new(mod.MemoryMB),
-		EngineArgs: &[]string{}, Auto: new(false), Labels: &map[string]string{"role": "coder"},
+		EngineArgs: &[]string{}, Capabilities: &[]string{"chat", "chat"},
+		Auto: new(false), Labels: &map[string]string{"role": "coder"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -139,4 +146,46 @@ func TestDeployedModelIsLocked(t *testing.T) {
 		t.Errorf("auto and labels not updated: %+v", up)
 	}
 	assertStatus(t, h.m.DeleteModel(t.Context(), mod.ID), http.StatusConflict)
+}
+
+func TestModelCapabilities(t *testing.T) {
+	h := newHarness(t, nil)
+	mod, err := h.m.CreateModel(t.Context(), ModelInput{Name: "qwen", Reference: "r", MemoryMB: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(mod.Capabilities, []string{"chat"}) {
+		t.Errorf("default capabilities = %q", mod.Capabilities)
+	}
+
+	both, err := h.m.CreateModel(t.Context(), ModelInput{Name: "judge", Reference: "r", MemoryMB: 1,
+		Capabilities: []string{"decisions", "chat", "decisions"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.m.GetModel(t.Context(), both.ID); !slices.Equal(got.Capabilities, []string{"chat", "decisions"}) {
+		t.Errorf("stored capabilities = %q", got.Capabilities)
+	}
+
+	up, err := h.m.UpdateModel(t.Context(), mod.ID, ModelPatch{Capabilities: &[]string{"decisions"}})
+	if err != nil || !slices.Equal(up.Capabilities, []string{"decisions"}) {
+		t.Fatalf("update = %q, %v", up.Capabilities, err)
+	}
+
+	for name, caps := range map[string][]string{
+		"empty":   {},
+		"unknown": {"chat", "vision"},
+	} {
+		_, err := h.m.CreateModel(t.Context(), ModelInput{Name: "x", Reference: "r", MemoryMB: 1, Capabilities: caps})
+		assertStatus(t, err, http.StatusUnprocessableEntity)
+		he, ok := errors.AsType[*httpx.Error](err)
+		if !ok {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+		if details, _ := he.Details.(map[string]string); details["capabilities"] == "" {
+			t.Errorf("%s: err = %#v, want details for capabilities", name, err)
+		}
+		_, err = h.m.UpdateModel(t.Context(), mod.ID, ModelPatch{Capabilities: &caps})
+		assertStatus(t, err, http.StatusUnprocessableEntity)
+	}
 }

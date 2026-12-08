@@ -70,6 +70,7 @@ export const model: Model = {
   memory_mb: 16384,
   vgpus: 1,
   auto: true,
+  capabilities: ['chat'],
   labels: {},
   created_at: 1,
   updated_at: 1,

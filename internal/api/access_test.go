@@ -305,7 +305,7 @@ func TestPlaygroundQuotaAndUser(t *testing.T) {
 	t.Cleanup(engine.Close)
 	gw := gateway.New(gateway.Options{Quota: quotaSource{e.opts.Access}, Used: e.usage, Usage: e.usage})
 	gw.SetEndpoints([]gateway.Endpoint{{DeploymentID: "d1", ModelName: "m", BaseURL: engine.URL}})
-	e.rebuild(func(o *Options) { o.Chat = gw.ServeChat })
+	e.rebuild(func(o *Options) { o.Playground = gw.ServePlayground })
 
 	e.as("root").want(e.do(http.MethodPut, "/access", `{"policy":"everyone","default_quota":{"tokens":10,"window":"1d"}}`), http.StatusOK)
 	e.record(gateway.Usage{Time: time.Now(), Source: gateway.SourceAPIKey, Username: "alice", Model: "m",

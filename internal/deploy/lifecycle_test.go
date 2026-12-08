@@ -594,3 +594,25 @@ func TestGPUMemoryCapFollowsNode(t *testing.T) {
 		t.Errorf("dedicated-VRAM node: cmd = %q, want vLLM's default share", got)
 	}
 }
+
+// A decision model's engine gets the logprobs it needs, and its endpoint
+// carries the capabilities the gateway routes by.
+func TestDecisionModelSLAAndEndpoint(t *testing.T) {
+	h := newHarness(t, nil)
+	mod, err := h.m.CreateModel(t.Context(), ModelInput{Name: "judge", Reference: "registry.example/judge:1",
+		MemoryMB: 1024, Capabilities: []string{"decisions", "chat"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := h.deploy(mod, "c1", "n1")
+	h.toReady(d.ID)
+
+	svcs := h.fake.Services()
+	if len(svcs) != 1 || !slices.Contains(svcs[0].SLA.Cmd, "--logprobs-mode=raw_logprobs") {
+		t.Fatalf("services = %+v", svcs)
+	}
+	eps, err := h.m.endpoints(t.Context())
+	if err != nil || len(eps) != 1 || !slices.Equal(eps[0].Capabilities, []string{"chat", "decisions"}) {
+		t.Fatalf("endpoints = %+v, %v", eps, err)
+	}
+}

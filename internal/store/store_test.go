@@ -336,3 +336,48 @@ func TestAccessMigrationKeepsOldKeys(t *testing.T) {
 		t.Fatalf("down: %v", err)
 	}
 }
+
+// TestCapabilitiesMigrationDefaultsToChat upgrades a database holding a model
+// from before 00005: it only ever served chat and must keep doing so.
+func TestCapabilitiesMigrationDefaultsToChat(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	raw, err := sql.Open("sqlite", dsn(filepath.Join(dir, FileName)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := goose.NewProvider(goose.DialectSQLite3, raw, sub, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.UpTo(ctx, 4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO models (id, name, reference, engine_image, memory_mb, created_at, updated_at)
+		VALUES ('m_old', 'old', 'r', 'img', 1, 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	db, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var caps string
+	if err := db.QueryRowContext(ctx, `SELECT capabilities FROM models WHERE id = 'm_old'`).Scan(&caps); err != nil || caps != `["chat"]` {
+		t.Fatalf("old model capabilities = %q, %v", caps, err)
+	}
+
+	p2, err := goose.NewProvider(goose.DialectSQLite3, db.DB, sub, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p2.DownTo(ctx, 4); err != nil {
+		t.Fatalf("down: %v", err)
+	}
+}

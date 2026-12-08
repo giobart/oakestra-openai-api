@@ -122,3 +122,38 @@ func TestCapUnifiedMemory(t *testing.T) {
 		})
 	}
 }
+
+func TestEnableDecisions(t *testing.T) {
+	vllm := []string{"vllm", "serve", "/model", "--port", "8000"}
+	decisions := Model{Capabilities: []string{"chat", "decisions"}}
+	tests := []struct {
+		name  string
+		argv  []string
+		model Model
+		want  []string
+	}{
+		{"decisions get raw logprobs", vllm, decisions, append(slices.Clone(vllm), "--logprobs-mode=raw_logprobs")},
+		{"chat only is untouched", vllm, Model{Capabilities: []string{"chat"}}, vllm},
+		{"user set it with =", append(slices.Clone(vllm), "--logprobs-mode=processed_logprobs"), decisions,
+			append(slices.Clone(vllm), "--logprobs-mode=processed_logprobs")},
+		{"user set it as two args", append(slices.Clone(vllm), "--logprobs-mode", "raw_logprobs"), decisions,
+			append(slices.Clone(vllm), "--logprobs-mode", "raw_logprobs")},
+		{"other engine", []string{"llama-server", "-m", "/model/m.gguf"}, decisions,
+			[]string{"llama-server", "-m", "/model/m.gguf"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := slices.Clone(tt.argv)
+			got := EnableDecisions(tt.argv, tt.model)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("EnableDecisions = %q\nwant              %q", got, tt.want)
+			}
+			if !slices.Equal(tt.argv, in) {
+				t.Errorf("EnableDecisions modified its input: %q", tt.argv)
+			}
+			if again := EnableDecisions(got, tt.model); !slices.Equal(again, got) {
+				t.Errorf("applied twice = %q", again)
+			}
+		})
+	}
+}

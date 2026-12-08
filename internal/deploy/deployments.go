@@ -54,14 +54,15 @@ type Deployment struct {
 // row is a deployment with the columns the loop needs.
 type row struct {
 	Deployment
-	nodeIP      string
-	hostPort    int
-	serviceName string
-	serviceID   string
-	engineKey   string
-	stateSince  time.Time
-	auto        bool
-	labels      map[string]string
+	nodeIP       string
+	hostPort     int
+	serviceName  string
+	serviceID    string
+	engineKey    string
+	stateSince   time.Time
+	auto         bool
+	labels       map[string]string
+	capabilities []string
 }
 
 func (r row) baseURL() string {
@@ -70,19 +71,19 @@ func (r row) baseURL() string {
 
 const rowSelect = `SELECT d.id, d.model_id, m.name, d.cluster_name, d.node_name, d.state, d.error,
 	d.created_at, d.updated_at, d.node_ip, d.host_port, d.service_name, d.service_id, d.engine_key,
-	d.state_since, m.auto, m.labels
+	d.state_since, m.auto, m.labels, m.capabilities
 	FROM deployments d JOIN models m ON m.id = d.model_id`
 
 func scanRow(s scanner) (row, error) {
 	var (
-		r      row
-		since  int64
-		auto   int
-		labels string
+		r            row
+		since        int64
+		auto         int
+		labels, caps string
 	)
 	err := s.Scan(&r.ID, &r.ModelID, &r.ModelName, &r.Cluster, &r.Node, &r.State, &r.Error,
 		&r.CreatedAt, &r.UpdatedAt, &r.nodeIP, &r.hostPort, &r.serviceName, &r.serviceID, &r.engineKey,
-		&since, &auto, &labels)
+		&since, &auto, &labels, &caps)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return row{}, err
@@ -96,6 +97,9 @@ func scanRow(s scanner) (row, error) {
 	}
 	if r.labels == nil {
 		r.labels = map[string]string{}
+	}
+	if err := json.Unmarshal([]byte(caps), &r.capabilities); err != nil {
+		return row{}, fmt.Errorf("deploy: deployment %s capabilities: %w", r.ID, err)
 	}
 	return r, nil
 }

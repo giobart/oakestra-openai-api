@@ -59,7 +59,7 @@ func Recommend(info modelpack.Info) Recommendation {
 // format, not a model, but only formats whose parser is known are named: a
 // wrong parser drops the reply or fails tool calls, which is worse than
 // none (the playground still separates <think> blocks itself). The names
-// are registered in vLLM 0.31.
+// are registered in vLLM 0.31 and 0.34.
 func parserArgs(info modelpack.Info) []string {
 	family := strings.ToLower(info.ModelType)
 	qwen := strings.HasPrefix(family, "qwen")

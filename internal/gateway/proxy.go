@@ -16,16 +16,35 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 )
 
+// API names the proxied routes. They are what Usage.Endpoint records and
+// scheduler.Request.API carries.
+const (
+	APIChat        = "chat.completions"
+	APICompletions = "completions"
+	APIEmbeddings  = "embeddings"
+	APISystemOne   = "systemone"
+	APIDecisions   = "decisions"
+)
+
+// route is where an API is served and what a model needs to answer it.
+type route struct {
+	path, capability string
+}
+
+var routes = map[string]route{
+	APIChat:        {"/v1/chat/completions", CapabilityChat},
+	APICompletions: {"/v1/completions", CapabilityChat},
+	APIEmbeddings:  {"/v1/embeddings", CapabilityChat},
+	APISystemOne:   {"/v1/systemone", CapabilityDecisions},
+	APIDecisions:   {"/v1/decisions", CapabilityDecisions},
+}
+
 // Handler serves the /v1 routes behind the API key check. Health endpoints
 // are mounted by the caller.
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
-	for api, path := range map[string]string{
-		"chat.completions": "/v1/chat/completions",
-		"completions":      "/v1/completions",
-		"embeddings":       "/v1/embeddings",
-	} {
-		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) { g.serveProxy(w, r, api) })
+	for api, rt := range routes {
+		mux.HandleFunc("POST "+rt.path, func(w http.ResponseWriter, r *http.Request) { g.serveProxy(w, r, api) })
 	}
 	mux.HandleFunc("GET /v1/models", g.listModels)
 	mux.HandleFunc("GET /v1/models/{id...}", g.getModel)
@@ -35,24 +54,31 @@ func (g *Gateway) Handler() http.Handler {
 	return g.requireKey(mux)
 }
 
-// ServeChat handles a chat completion like POST /v1/chat/completions, minus
-// the API key check. The admin playground uses it after authenticating the
-// dashboard user itself and naming them with WithUser, so the usage is
-// recorded under them and their quota applies.
-func (g *Gateway) ServeChat(w http.ResponseWriter, r *http.Request) {
-	cl, _ := r.Context().Value(playgroundUserKey{}).(Caller)
-	cl.KeyID = ""
-	r = r.Clone(context.WithValue(r.Context(), callerKey{}, caller{source: SourcePlayground, Caller: cl}))
-	r.URL.Path, r.URL.RawPath, r.URL.RawQuery = "/v1/chat/completions", "", ""
-	// Start from empty headers so the dashboard token and cookies never reach
-	// an engine.
-	r.Header = http.Header{}
-	g.serveProxy(w, r, "chat.completions")
+// ServePlayground returns a handler for api (APIChat, APISystemOne, ...)
+// that works like its /v1 route minus the API key check. The admin
+// playground uses it after authenticating the dashboard user itself and
+// naming them with WithUser, so the usage is recorded under them and their
+// quota applies. It panics on an unknown api, which is a wiring mistake.
+func (g *Gateway) ServePlayground(api string) http.HandlerFunc {
+	rt, ok := routes[api]
+	if !ok {
+		panic("gateway: no route for api " + api)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		cl, _ := r.Context().Value(playgroundUserKey{}).(Caller)
+		cl.KeyID = ""
+		r = r.Clone(context.WithValue(r.Context(), callerKey{}, caller{source: SourcePlayground, Caller: cl}))
+		r.URL.Path, r.URL.RawPath, r.URL.RawQuery = rt.path, "", ""
+		// Start from empty headers so the dashboard token and cookies never
+		// reach an engine.
+		r.Header = http.Header{}
+		g.serveProxy(w, r, api)
+	}
 }
 
 type playgroundUserKey struct{}
 
-// WithUser returns ctx naming the playground user for ServeChat.
+// WithUser returns ctx naming the playground user for ServePlayground.
 func WithUser(ctx context.Context, username string, admin bool) context.Context {
 	return context.WithValue(ctx, playgroundUserKey{}, Caller{Username: username, Admin: admin})
 }
@@ -151,11 +177,21 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 		g.opts.Usage.RecordUsage(u)
 	}
 
+	rt := routes[api]
 	st := g.state.Load()
 	auto := model == AutoModel
 	eps := st.byModel[model]
 	if auto {
-		eps = st.auto
+		eps = st.auto[rt.capability]
+	} else if len(eps) > 0 {
+		// Capabilities are per model, so this keeps all of eps or none. An
+		// engine would answer 404 or 501; naming the route is clearer.
+		if eps = serving(eps, rt.capability); len(eps) == 0 {
+			record(http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, typeInvalidRequest, codeModelNotSupport, "model",
+				fmt.Sprintf("the model %q does not serve %s", model, rt.path))
+			return
+		}
 	}
 	if len(eps) == 0 {
 		if auto || (g.opts.KnownModel != nil && g.opts.KnownModel(model)) {
@@ -173,7 +209,7 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 	_ = json.Unmarshal(fields["stream"], &stream)
 	// Streams only report usage when asked to. The gateway asks on the
 	// client's behalf and keeps the extra chunk from a client that did not.
-	wantUsage := stream && (api == "chat.completions" || api == "completions")
+	wantUsage := stream && (api == APIChat || api == APICompletions)
 	bodies, err := newBodyCache(body, model, fields, wantUsage)
 	if err != nil {
 		g.encodeFailed(w, r, err)

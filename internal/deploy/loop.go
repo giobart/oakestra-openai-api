@@ -332,12 +332,21 @@ func (m *Manager) placementNode(ctx context.Context, r row) (Node, error) {
 	return n, err
 }
 
+// engineCommand is the SLA cmd: the model's argv plus the flags the server
+// adds to a vLLM argv that lacks them.
+func (m *Manager) engineCommand(r row, mod Model, node Node) []string {
+	argv := EngineArgv(mod, m.cfg.ModelMountPath, r.engineKey)
+	argv = CapUnifiedMemory(argv, mod, node)
+	argv = FitContextLength(argv)
+	return EnableDecisions(argv, mod)
+}
+
 func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec {
 	return oakestra.ServiceSpec{
 		Name:          r.serviceName,
 		Namespace:     m.cfg.AppNS,
 		Image:         mod.EngineImage,
-		Command:       FitContextLength(CapUnifiedMemory(EngineArgv(mod, m.cfg.ModelMountPath, r.engineKey), mod, node)),
+		Command:       m.engineCommand(r, mod, node),
 		HostPort:      r.hostPort,
 		ContainerPort: mod.ContainerPort,
 		MemoryMB:      mod.MemoryMB,

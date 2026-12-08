@@ -72,6 +72,9 @@ export interface Overview {
   scheduler: string;
 }
 
+/** What a model serves: the OpenAI chat routes, vLLM's decision routes, or both. */
+export type Capability = 'chat' | 'decisions';
+
 export interface Model {
   id: string;
   name: string;
@@ -83,6 +86,8 @@ export interface Model {
   memory_mb: number;
   vgpus: number;
   auto: boolean;
+  /** Never empty; locked while the model has deployments, like the engine settings. */
+  capabilities: Capability[];
   labels: Record<string, string>;
   created_at: number;
   updated_at: number;
@@ -130,6 +135,8 @@ export interface ModelInput {
   memory_mb?: number;
   vgpus?: number;
   auto?: boolean;
+  /** Empty or missing means chat only. */
+  capabilities?: Capability[];
   labels?: Record<string, string>;
 }
 
@@ -222,6 +229,70 @@ export interface ChatUsage {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+}
+
+/**
+ * vLLM's question kinds: `choice` picks one of the named options, `noul` is a yes/no question,
+ * and `score` places the state on an ordered list of levels.
+ */
+export type DecisionQuestionType = 'choice' | 'noul' | 'score';
+
+/** A question has exactly these fields; vLLM answers 400 to any other. */
+export type DecisionQuestion =
+  | {
+      type: 'choice';
+      instructions: string;
+      /** Option name (the label the model answers with) to an optional description. */
+      criteria: Record<string, string | null>;
+    }
+  | {
+      type: 'noul';
+      instructions: string;
+      /** When the answer is yes (`true`) and when it is no (`false`); null leaves both open. */
+      criteria: { true?: string; false?: string } | null;
+    }
+  | {
+      type: 'score';
+      instructions: string;
+      /** Level names, lowest first; answers refer to them by 0-based index. */
+      criteria: string[];
+    };
+
+/** POST /v1/systemone. */
+export interface DecisionRequest {
+  model: string;
+  /** Plain text, or a JSON value the model reads as structured state. */
+  state: string | object;
+  instructions?: string;
+  /** Keyed by an id the caller picks; the answers come back under the same ids. */
+  questions: Record<string, DecisionQuestion>;
+}
+
+/**
+ * One answer of /v1/systemone. `choice` is the chosen option, `noul` the probability of yes and
+ * `score` the expected 0-based level. Read defensively (see pages/playground/decision), so an
+ * engine that sends something else does not break the page.
+ */
+export interface DecisionAnswer {
+  type?: DecisionQuestionType;
+  choice?: unknown;
+  noul?: unknown;
+  score?: unknown;
+  probabilities?: unknown;
+  confidence?: unknown;
+  /** Score questions: level index (as a string) to level name. */
+  legend?: unknown;
+}
+
+export interface DecisionResponse {
+  id?: string;
+  object?: string;
+  created?: number;
+  model?: string;
+  answers?: unknown;
+  usage?: { input_tokens?: number; output_tokens?: number };
+  /** `label_mass` and `argmax_is_label`. */
+  diagnostics?: unknown;
 }
 
 export type UsageRange = '24h' | '7d' | '30d';

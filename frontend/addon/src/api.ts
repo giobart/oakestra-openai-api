@@ -18,6 +18,8 @@ import type {
   AccessUserInput,
   ChatRequest,
   CreatedKey,
+  DecisionRequest,
+  DecisionResponse,
   Deployment,
   Directory,
   ErrorBody,
@@ -142,6 +144,12 @@ export function createClient(api: AddonApi) {
     // The raw response, so the playground can read a streamed answer as it arrives.
     chat: (body: ChatRequest, signal?: AbortSignal) =>
       send(api, '/v1/playground/chat/completions', { ...jsonBody('POST', body), signal }),
+    // vLLM's decision endpoint does not stream, so it is read as plain JSON.
+    decide: (body: DecisionRequest, signal?: AbortSignal) =>
+      request<DecisionResponse>(api, '/v1/playground/systemone', {
+        ...jsonBody('POST', body),
+        signal,
+      }),
     usage: (filter: UsageFilter, signal?: AbortSignal) => {
       const params = new URLSearchParams({ range: filter.range, group_by: filter.groupBy });
       if (filter.apiKeyId) params.set('api_key_id', filter.apiKeyId);

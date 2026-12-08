@@ -41,9 +41,9 @@ export function DeploymentStateBadge({ state }: { state: DeploymentState }) {
 /** What an OpenAI client takes as its base URL: the public URL plus the gateway's /v1 root. */
 export const baseUrl = (publicUrl: string): string => `${publicUrl.replace(/\/$/, '')}/v1`;
 
-/** A chat completion against the public endpoint, with `body` sent as written. */
-export function curlCommand(publicUrl: string, body: string): string {
-  return `curl ${baseUrl(publicUrl)}/chat/completions \\
+/** A POST to `route` below the public /v1 root, with `body` sent as written. */
+export function curlCommand(publicUrl: string, body: string, route = 'chat/completions'): string {
+  return `curl ${baseUrl(publicUrl)}/${route} \\
   -H "Authorization: Bearer <YOUR_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '${body.replaceAll("'", "'\\''")}'`;

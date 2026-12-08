@@ -142,7 +142,7 @@ func TestUsageFromPlayground(t *testing.T) {
 	g := newGateway(t, Options{Usage: log})
 	g.SetEndpoints([]Endpoint{endpointFor("d1", "llama", newEngine(t, nil))})
 	r := httptest.NewRequest(http.MethodPost, "/admin/v1/playground/chat/completions", strings.NewReader(chatBody))
-	g.ServeChat(httptest.NewRecorder(), r)
+	g.ServePlayground(APIChat)(httptest.NewRecorder(), r)
 	if u := log.only(t); u.Source != SourcePlayground || u.APIKeyID != "" || u.Status != 200 {
 		t.Fatalf("usage = %+v", u)
 	}
@@ -160,6 +160,10 @@ func TestExtractUsage(t *testing.T) {
 		{`no json`, 0, 0, false},
 		// The tail of a large body: only the end is valid JSON.
 		{`.2,0.3]}],"usage":{"prompt_tokens":5,"total_tokens":5}}`, 5, 0, true},
+		// vLLM's decision endpoints.
+		{`{"answers":[],"usage":{"input_tokens":7,"output_tokens":2}}`, 7, 2, true},
+		{`{"usage":{"input_tokens":7}}`, 7, 0, true},
+		{`{"usage":{"prompt_tokens":3,"input_tokens":7,"output_tokens":2}}`, 3, 2, true},
 	} {
 		u, ok := extractUsage([]byte(tc.doc))
 		if ok != tc.ok || u.Prompt != tc.prompt || u.Completion != tc.comp {

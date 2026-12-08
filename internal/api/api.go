@@ -1,9 +1,9 @@
 // Package api serves the admin REST API under /admin/v1, which the addon UI
 // reaches through its nginx. Every route needs an authenticated dashboard
 // user and every mutation needs an admin, with two exceptions for users who
-// have access (auth.Access): the playground, which hands chat completions to
-// the gateway without an API key under the user's name and quota, and the
-// user's own API keys. Non-admins see and revoke only their own keys and see
+// have access (auth.Access): the playground, which hands chat completions and
+// systemone decisions to the gateway without an API key under the user's
+// name and quota, and the user's own API keys. Non-admins see and revoke only their own keys and see
 // only their own usage. GET /usage buckets the gateway's usage records for
 // the Usage page and names the API keys in them. /access is where admins set
 // the access policy, the default quota and per-user grants. POST
@@ -50,10 +50,11 @@ type Options struct {
 	Access *auth.Access
 	// Gateway gets the new strategy when the settings change.
 	Gateway StrategySetter
-	// Chat serves the playground's chat completions. Only users with access
-	// reach it, and the request context names them (gateway.WithUser).
-	// Required.
-	Chat http.HandlerFunc
+	// Playground returns the handler for one gateway API (gateway.APIChat,
+	// gateway.APISystemOne) served to the playground, as
+	// gateway.ServePlayground does. Only users with access reach it, and the
+	// request context names them (gateway.WithUser). Required.
+	Playground func(api string) http.HandlerFunc
 	// Usage serves the Usage page and the quota figures. Required.
 	Usage UsageReader
 	// SchedulerDeps is handed to every strategy built from the settings.
@@ -143,9 +144,14 @@ func (a *API) Handler() http.Handler {
 	write("PUT "+Prefix+"/access/users/{username}", a.putAccessUser)
 	write("DELETE "+Prefix+"/access/users/{username}", a.deleteAccessUser)
 
-	// It runs inference without an API key, so it needs access like a key
+	// They run inference without an API key, so they need access like a key
 	// does, and the user's quota applies.
-	mux.Handle("POST "+Prefix+"/playground/chat/completions", a.opts.Access.RequireAccess(http.HandlerFunc(a.playground)))
+	for path, api := range map[string]string{
+		"/playground/chat/completions": gateway.APIChat,
+		"/playground/systemone":        gateway.APISystemOne,
+	} {
+		mux.Handle("POST "+Prefix+path, a.opts.Access.RequireAccess(a.playground(a.opts.Playground(api))))
+	}
 
 	// The catch-all also takes requests whose path exists with another
 	// method; a JSON 404 is more useful to the UI than net/http's plain 405.
@@ -155,9 +161,11 @@ func (a *API) Handler() http.Handler {
 	return auth.Require(a.opts.AuthMode, a.opts.Introspector)(mux)
 }
 
-func (a *API) playground(w http.ResponseWriter, r *http.Request) {
-	u, _ := auth.UserFrom(r.Context())
-	a.opts.Chat(w, r.WithContext(gateway.WithUser(r.Context(), u.Name, u.Admin)))
+func (a *API) playground(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := auth.UserFrom(r.Context())
+		next(w, r.WithContext(gateway.WithUser(r.Context(), u.Name, u.Admin)))
+	})
 }
 
 type oakestraStatus struct {

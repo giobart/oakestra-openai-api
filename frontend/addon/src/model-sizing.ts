@@ -33,6 +33,28 @@ export function mergeArgs(current: string[], suggested: string[]): string[] {
   return [...current, ...suggested.filter((a) => !set.has(flagName(a)))];
 }
 
+/**
+ * The vLLM release an engine image is tagged with: "docker.io/vllm/vllm-openai:v0.32.1" gives
+ * [0, 32, 1]. Untagged, "latest", nightly and digest-only images give null, because their
+ * version cannot be told from the name.
+ */
+export function imageVersion(image: string): [number, number, number] | null {
+  const [name = ''] = image.trim().split('@');
+  const last = name.split('/').pop() ?? '';
+  const colon = last.lastIndexOf(':');
+  if (colon < 0) return null;
+  const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(last.slice(colon + 1));
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
+}
+
+/** Whether `image` is tagged with a release older than major.minor; unknown tags are not. */
+export function imageOlderThan(image: string, major: number, minor: number): boolean {
+  const version = imageVersion(image);
+  if (!version) return false;
+  return version[0] < major || (version[0] === major && version[1] < minor);
+}
+
 /** Whole gigabytes, or one decimal below ten (1.5 GB). */
 export function formatGb(bytes: number): string {
   return formatBytes(bytes, bytes < 10 * 1024 ** 3 ? 1 : 0);

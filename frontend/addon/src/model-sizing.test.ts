@@ -5,6 +5,8 @@ import {
   fitNodes,
   formatGb,
   formatTokens,
+  imageOlderThan,
+  imageVersion,
   inspectableReference,
   mergeArgs,
   suggestName,
@@ -56,5 +58,18 @@ describe('model sizing', () => {
     ]);
     expect(fitNodes([a100], 80 * 1024, 1)[0]?.reason).toBe('has room for 73 GB');
     expect(fitNodes([cpu], 60 * 1024, 0)[0]?.fits).toBe(true);
+  });
+
+  it('reads the vLLM release from an image tag', () => {
+    expect(imageVersion('docker.io/vllm/vllm-openai:v0.32.1')).toEqual([0, 32, 1]);
+    expect(imageVersion('registry:5000/vllm:0.33')).toEqual([0, 33, 0]);
+    for (const unknown of ['', 'vllm/vllm-openai', 'vllm/vllm-openai:latest', 'registry:5000/vllm', 'vllm@sha256:abc']) {
+      expect(imageVersion(unknown)).toBeNull();
+    }
+    expect(imageOlderThan('vllm/vllm-openai:v0.31.0', 0, 33)).toBe(true);
+    expect(imageOlderThan('vllm/vllm-openai:v0.33.0', 0, 33)).toBe(false);
+    expect(imageOlderThan('vllm/vllm-openai:v1.0.0', 0, 33)).toBe(false);
+    // Empty is the backend's default image, which is new enough.
+    expect(imageOlderThan('', 0, 33)).toBe(false);
   });
 });

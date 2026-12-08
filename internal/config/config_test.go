@@ -43,7 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"AppName", c.AppName, "openaiapi"},
 		{"AppNS", c.AppNS, "ooa"},
 		{"EnginePortRange", c.EnginePortRange, PortRange{Lo: 18000, Hi: 18999}},
-		{"DefaultEngineImage", c.DefaultEngineImage, "docker.io/vllm/vllm-openai:v0.31.0"},
+		{"DefaultEngineImage", c.DefaultEngineImage, "docker.io/vllm/vllm-openai:v0.34.0"},
 		{"ModelCSIDriver", c.ModelCSIDriver, "model.csi.modelpack.org"},
 		{"ModelCSIRefKey", c.ModelCSIRefKey, "model.csi.modelpack.org/reference"},
 		{"ModelMountPath", c.ModelMountPath, "/model"},

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -9,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -102,10 +105,14 @@ type responder struct {
 	d      oakestratest.Deployment
 	served string
 	key    string
+	// logprobs is set when the SLA cmd has --logprobs-mode; without it vLLM
+	// answers the decision endpoints with 501.
+	logprobs bool
 }
 
 func newResponder(d oakestratest.Deployment) *responder {
-	r := &responder{d: d, served: cmdFlag(d.Cmd, "--served-model-name"), key: cmdFlag(d.Cmd, "--api-key")}
+	r := &responder{d: d, served: cmdFlag(d.Cmd, "--served-model-name"), key: cmdFlag(d.Cmd, "--api-key"),
+		logprobs: cmdFlag(d.Cmd, "--logprobs-mode") != ""}
 	if r.served == "" {
 		r.served = d.ServiceName
 	}
@@ -137,6 +144,10 @@ func (r *responder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.completions(w, req)
 	case req.Method == http.MethodPost && req.URL.Path == "/v1/embeddings":
 		r.embeddings(w, req)
+	case req.Method == http.MethodPost && req.URL.Path == "/v1/systemone":
+		r.systemone(w, req)
+	case req.Method == http.MethodPost && req.URL.Path == "/v1/decisions":
+		r.decisions(w, req)
 	default:
 		httpx.WriteJSON(w, http.StatusNotFound, map[string]string{"detail": "Not Found"})
 	}
@@ -364,4 +375,200 @@ func (r *responder) embeddings(w http.ResponseWriter, req *http.Request) {
 		"object": "list", "model": r.served, "data": data,
 		"usage": map[string]int{"prompt_tokens": tokens, "total_tokens": tokens},
 	})
+}
+
+// fixedSplit gives the first of n labels 0.6 and shares the rest evenly, so
+// tests and the demo see stable numbers.
+func fixedSplit(n int) []float64 {
+	if n == 1 {
+		return []float64{1}
+	}
+	p := make([]float64, n)
+	p[0] = 0.6
+	for i := 1; i < n; i++ {
+		p[i] = 0.4 / float64(n-1)
+	}
+	return p
+}
+
+// systemoneQuestion is one /v1/systemone question. vLLM rejects any other
+// field with 400, so the fake decodes it strictly.
+type systemoneQuestion struct {
+	Type         string          `json:"type"`
+	Instructions string          `json:"instructions"`
+	Criteria     json.RawMessage `json:"criteria"`
+}
+
+// answer checks q's criteria the way vLLM documents them and answers with
+// the first label (option names sorted, since a JSON object has no order
+// once decoded).
+func (q systemoneQuestion) answer() (map[string]any, error) {
+	switch q.Type {
+	case "choice":
+		var options map[string]*string
+		if err := json.Unmarshal(q.Criteria, &options); err != nil || len(options) == 0 {
+			return nil, errors.New("choice criteria must map at least one option to a description or null")
+		}
+		names := slices.Sorted(maps.Keys(options))
+		split := fixedSplit(len(names))
+		probs := map[string]float64{}
+		for i, n := range names {
+			probs[n] = split[i]
+		}
+		return map[string]any{"type": "choice", "choice": names[0], "probabilities": probs, "confidence": split[0]}, nil
+	case "noul":
+		var c map[string]*string
+		if len(q.Criteria) > 0 {
+			if err := json.Unmarshal(q.Criteria, &c); err != nil {
+				return nil, errors.New("noul criteria must be null or an object with true and false descriptions")
+			}
+		}
+		for k := range c {
+			if k != "true" && k != "false" {
+				return nil, fmt.Errorf("noul criteria have no key %q", k)
+			}
+		}
+		// noul is the probability of yes.
+		return map[string]any{"type": "noul", "noul": 0.6,
+			"probabilities": map[string]float64{"yes": 0.6, "no": 0.4}, "confidence": 0.6}, nil
+	case "score":
+		var levels []string
+		if err := json.Unmarshal(q.Criteria, &levels); err != nil || len(levels) < 2 {
+			return nil, errors.New("score criteria must list at least two levels")
+		}
+		split := fixedSplit(len(levels))
+		probs, legend := map[string]float64{}, map[string]string{}
+		var expected float64
+		for i, l := range levels {
+			key := strconv.Itoa(i)
+			probs[key], legend[key] = split[i], l
+			expected += float64(i) * split[i]
+		}
+		// score is the expected 0-indexed level, not a label.
+		return map[string]any{"type": "score", "score": expected, "legend": legend,
+			"probabilities": probs, "confidence": split[0]}, nil
+	default:
+		return nil, fmt.Errorf("unknown question type %q", q.Type)
+	}
+}
+
+// decisionQuestion is one /v1/decisions question.
+type decisionQuestion struct {
+	Type         string   `json:"type"`
+	Name         string   `json:"name,omitempty"`
+	Instructions string   `json:"instructions"`
+	Choices      []string `json:"choices"`
+	Levels       []string `json:"levels"`
+}
+
+func (q decisionQuestion) answer() map[string]any {
+	labels := []string{"a", "b"}
+	switch {
+	case q.Type == "predicate":
+		labels = []string{"yes", "no"}
+	case len(q.Choices) > 0:
+		labels = q.Choices
+	case len(q.Levels) > 0:
+		labels = q.Levels
+	case q.Type == "score":
+		labels = []string{"1", "2", "3", "4", "5"}
+	}
+	split := fixedSplit(len(labels))
+	probs := map[string]float64{}
+	for i, l := range labels {
+		probs[l] = split[i]
+	}
+	key := q.Type
+	if key == "predicate" {
+		key = "noul"
+	}
+	a := map[string]any{"type": q.Type, key: labels[0], "probabilities": probs, "confidence": split[0]}
+	if q.Name != "" {
+		a["name"] = q.Name
+	}
+	return a
+}
+
+// decisionsOff answers like vLLM without a logprobs mode.
+func (r *responder) decisionsOff(w http.ResponseWriter) bool {
+	if r.logprobs {
+		return false
+	}
+	openAIError(w, http.StatusNotImplemented, "NotImplementedError", "",
+		"structured decisions need the engine to run with --logprobs-mode raw_logprobs or processed_logprobs")
+	return true
+}
+
+// decided writes a decision response. Tokens are words (inWords counted by
+// the caller) in and one per answer out.
+func (r *responder) decided(w http.ResponseWriter, object string, answers any, inWords, outTokens int) {
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"id": object + "-fake-" + strconv.FormatInt(time.Now().UnixNano(), 36), "object": object,
+		"created": time.Now().Unix(), "model": r.served, "answers": answers,
+		"usage":       map[string]int{"input_tokens": inWords, "output_tokens": outTokens},
+		"diagnostics": map[string]any{"label_mass": 0.98, "argmax_is_label": true},
+	})
+}
+
+func (r *responder) systemone(w http.ResponseWriter, req *http.Request) {
+	if r.decisionsOff(w) {
+		return
+	}
+	var in struct {
+		Model     string                     `json:"model"`
+		State     json.RawMessage            `json:"state"`
+		Questions map[string]json.RawMessage `json:"questions"`
+	}
+	if !r.decode(w, req, &in, func() string { return in.Model }) {
+		return
+	}
+	if len(in.Questions) == 0 {
+		openAIError(w, http.StatusBadRequest, "BadRequestError", "questions", "questions must be a non-empty object keyed by question id")
+		return
+	}
+	state := string(in.State)
+	var s string
+	if json.Unmarshal(in.State, &s) == nil {
+		state = s
+	}
+	words := len(strings.Fields(state))
+	answers := map[string]any{}
+	for id, raw := range in.Questions {
+		var q systemoneQuestion
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		err := dec.Decode(&q)
+		var a map[string]any
+		if err == nil {
+			a, err = q.answer()
+		}
+		if err != nil {
+			openAIError(w, http.StatusBadRequest, "BadRequestError", "questions."+id, err.Error())
+			return
+		}
+		answers[id] = a
+		words += len(strings.Fields(q.Instructions))
+	}
+	r.decided(w, "structured_decision", answers, words, len(answers))
+}
+
+func (r *responder) decisions(w http.ResponseWriter, req *http.Request) {
+	if r.decisionsOff(w) {
+		return
+	}
+	var in struct {
+		Model     string             `json:"model"`
+		Input     string             `json:"input"`
+		Questions []decisionQuestion `json:"questions"`
+	}
+	if !r.decode(w, req, &in, func() string { return in.Model }) {
+		return
+	}
+	answers := make([]map[string]any, 0, len(in.Questions))
+	words := len(strings.Fields(in.Input))
+	for _, q := range in.Questions {
+		answers = append(answers, q.answer())
+		words += len(strings.Fields(q.Instructions))
+	}
+	r.decided(w, "decision", answers, words, len(answers))
 }

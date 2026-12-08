@@ -44,7 +44,8 @@ read; for a private one the dialog says so and leaves the fields alone.
 
 ## GPUs that share memory with the host
 
-vLLM claims `--gpu-memory-utilization` (default 0.92) of the device memory it sees. On a node whose
+vLLM claims `--gpu-memory-utilization` of the device memory it sees (0.92 by default, or all of it
+with the extensible KV cache that vLLM 0.34 turns on for CUDA). On a node whose
 GPU reports no VRAM of its own, such as an NVIDIA GB10 (DGX Spark), that memory is the node's RAM,
 so the default would take nearly all of it, starve the OS and leave no room for a second engine.
 
@@ -62,3 +63,67 @@ can need more memory than is left after the weights, and vLLM then exits after l
 appends `--max-model-len=auto`: vLLM uses the full context if it fits and the largest length that
 fits otherwise. More memory gives a longer context. Set `--max-model-len` yourself to pick a
 length, or if your engine image is a vLLM that does not accept `auto` (the default image does).
+
+## Decision models
+
+vLLM can answer fixed questions about a piece of text with a probability for each answer instead
+of free-form text. vLLM calls these [Structured Decisions
+Models](https://docs.vllm.ai/en/latest/models/structured_decisions_models/). Questions are choice,
+yes/no (`noul` on `/v1/systemone`, `predicate` on `/v1/decisions`) or score; the engine returns the
+answer, the probability of every label and a confidence, all read from the model's logprobs. The
+gateway proxies two routes:
+
+| Route | Needs vLLM | Body |
+|---|---|---|
+| `POST /v1/systemone` | 0.32 or newer | a `state` (any JSON) plus `questions`, an object keyed by question id |
+| `POST /v1/decisions` | 0.33 or newer | an `input` string plus `questions`, an array of named questions |
+
+Both are plain JSON without streaming. The default engine image is vLLM 0.34, which serves both.
+
+**Capabilities.** A model's "Serves" field (`capabilities` in the admin API) lists `chat` and/or
+`decisions`. The default is chat only, and it is locked while the model has deployments. Plain
+generation models such as Qwen3 or Gemma 4 can serve both. Dedicated decision checkpoints such as
+Clef-Flash or Decision 3.0 serve decisions only, so untick Chat for them. Naming a model on a
+route it does not serve answers 400 `model_not_supported`; `auto` only routes to models that serve
+the route, and `/v1/models` shows each model's `capabilities`.
+
+**Engine flags.** vLLM answers the decision routes with 501 unless it runs with a logprobs mode.
+For a model that serves decisions, the addon appends `--logprobs-mode=raw_logprobs` when the engine
+runs `vllm serve` (the default command or an override that starts with it) and neither the command
+nor the extra arguments set `--logprobs-mode`. With any other command, pass the flag yourself.
+Ticking Decisions in the model dialog also adds `--enable-prefix-caching`, because questions about
+the same state share a long prefix.
+
+Usage and quotas count the response's `input_tokens` and `output_tokens` as prompt and completion
+tokens.
+
+```sh
+curl http://localhost:8095/v1/systemone \
+  -H "Authorization: Bearer sk-ooa-..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "judge",
+    "state": {"ticket": "I was charged twice for my March invoice, please refund one."},
+    "instructions": "You triage support tickets.",
+    "questions": {
+      "team": {"type": "choice", "instructions": "Which team handles this?",
+               "criteria": {"billing": "payments and refunds", "technical": null, "sales": null}},
+      "locked": {"type": "noul", "instructions": "Is the customer blocked right now?",
+                 "criteria": {"true": "the account is locked or money is moving"}},
+      "tone": {"type": "score", "instructions": "How upset is the customer?",
+               "criteria": ["calm", "annoyed", "furious"]}
+    }
+  }'
+```
+
+Each question has exactly `type`, `instructions` and `criteria`; any other field is a 400. For
+`choice`, `criteria` maps each option name to a description or null. For `noul` (a yes/no
+question) it is null or an object with optional `true` and `false` descriptions. For `score` it is
+the ordered list of level names, at least two.
+
+`answers` is an object keyed by the same ids. A `choice` answer names the picked option in
+`choice`; a `noul` answer gives the probability of yes as a number in `noul`; a `score` answer gives
+the expected 0-indexed level as a number in `score`, with a `legend` from index to level name. Each
+answer also has `probabilities` and `confidence`, and the response has `usage` and `diagnostics`.
+The addon passes the body through unchanged; see the vLLM documentation for the details. To try it
+out, use the Decision mode on the Playground page.

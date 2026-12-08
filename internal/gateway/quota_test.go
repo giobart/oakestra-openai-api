@@ -100,7 +100,7 @@ func TestQuotaOnPlayground(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/admin/v1/playground/chat/completions", strings.NewReader(chatBody))
 		r = r.WithContext(WithUser(r.Context(), user, admin))
 		rec := httptest.NewRecorder()
-		g.ServeChat(rec, r)
+		g.ServePlayground(APIChat)(rec, r)
 		return rec
 	}
 	if rec := serve("bob", false); rec.Code != http.StatusTooManyRequests || errBody(t, rec)["code"] != "insufficient_quota" {

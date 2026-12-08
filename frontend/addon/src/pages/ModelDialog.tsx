@@ -4,6 +4,7 @@ import {
   AlertTitle,
   Badge,
   Button,
+  Checkbox,
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
@@ -44,11 +45,13 @@ import {
   fitNodes,
   formatGb,
   formatTokens,
+  imageOlderThan,
   inspectableReference,
   mergeArgs,
   suggestName,
 } from '../model-sizing';
-import type { Model, ModelInspection, ModelRecommendation } from '../types';
+import type { Capability, Model, ModelInspection, ModelRecommendation } from '../types';
+import { capabilitiesOf } from './playground/decision';
 
 type MemoryUnit = 'GB' | 'MB';
 
@@ -62,9 +65,10 @@ interface FormState {
   memoryUnit: MemoryUnit;
   vgpus: string;
   auto: boolean;
+  capabilities: Capability[];
 }
 
-type FieldName = 'name' | 'reference' | 'memory' | 'vgpus';
+type FieldName = 'name' | 'reference' | 'capabilities' | 'memory' | 'vgpus';
 type Errors = Partial<Record<FieldName, string>>;
 
 const MB_PER_GB = 1024;
@@ -93,7 +97,33 @@ const fromModel = (model?: Model): FormState => ({
   // The default engine is vLLM for GPUs; a new model on CPU would not start.
   vgpus: String(model?.vgpus ?? 1),
   auto: model?.auto ?? true,
+  capabilities: model ? capabilitiesOf(model) : ['chat'],
 });
+
+const CAPABILITIES: { value: Capability; label: string; description: string }[] = [
+  {
+    value: 'chat',
+    label: 'Chat',
+    description: 'Chat completions, completions and embeddings.',
+  },
+  {
+    value: 'decisions',
+    label: 'Decisions',
+    description: "vLLM's structured decisions: /v1/systemone and /v1/decisions.",
+  },
+];
+
+/**
+ * Added to the engine arguments when Decisions is ticked: every question of a decision request
+ * repeats the same state, so the engine can reuse that prefix instead of computing it again.
+ */
+const DECISION_ARGS = ['--enable-prefix-caching'];
+
+/** vLLM serves /v1/decisions from 0.33 (/v1/systemone from 0.32). */
+const DECISIONS_SINCE: [number, number] = [0, 33];
+
+const withDecisionArgs = (args: string[], capabilities: Capability[]): string[] =>
+  capabilities.includes('decisions') ? mergeArgs(args, DECISION_ARGS) : args;
 
 /** Fields the inspection fills in until the user edits them. */
 const PREFILLED = ['name', 'memory', 'vgpus', 'engineArgs'] as const;
@@ -116,7 +146,9 @@ function prefill(
   if (!touched.has('name')) next.name = suggestName(reference) || form.name;
   if (!touched.has('memory')) Object.assign(next, memoryFields(rec.memory_mb));
   if (!touched.has('vgpus')) next.vgpus = String(rec.vgpus);
-  if (!touched.has('engineArgs')) next.engineArgs = rec.engine_args.join('\n');
+  if (!touched.has('engineArgs')) {
+    next.engineArgs = withDecisionArgs(rec.engine_args, form.capabilities).join('\n');
+  }
   return next;
 }
 
@@ -151,6 +183,7 @@ function validate(form: FormState): Errors {
     errors.name = '"auto" is reserved for automatic model selection.';
 
   if (!form.reference.trim()) errors.reference = 'Enter the ModelPack reference.';
+  if (form.capabilities.length === 0) errors.capabilities = 'Pick at least one.';
 
   const memory = Number(form.memory);
   if (!form.memory.trim()) errors.memory = 'Enter how much memory the engine needs.';
@@ -168,6 +201,7 @@ function validate(form: FormState): Errors {
 const FIELD_IDS: Record<FieldName, string> = {
   name: 'model-name',
   reference: 'model-reference',
+  capabilities: 'model-serves-chat',
   memory: 'model-memory',
   vgpus: 'model-gpus',
 };
@@ -185,8 +219,19 @@ const PLACEHOLDERS = ['{model_path}', '{name}', '{port}', '{api_key}'];
 const chip =
   'oai:rounded oai:bg-muted oai:px-1 oai:py-0.5 oai:font-mono oai:text-xs oai:text-foreground';
 
-/** Create dialog, or edit dialog when `model` is set. Remount it (key) to reset the form. */
-export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => void }) {
+/**
+ * Create dialog, or edit dialog when `model` is set. Remount it (key) to reset the form.
+ * `deployed` locks what the backend refuses to change while the model has deployments.
+ */
+export function ModelDialog({
+  model,
+  deployed = false,
+  onClose,
+}: {
+  model?: Model;
+  deployed?: boolean;
+  onClose: () => void;
+}) {
   const [form, setForm] = useState(() => fromModel(model));
   // No errors before the first submit; after that they update while typing.
   const [submitted, setSubmitted] = useState(false);
@@ -218,6 +263,20 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
 
   const errors = submitted ? validate(form) : {};
   const memoryMb = toMb(form.memory, form.memoryUnit);
+
+  function toggleCapability(capability: Capability, on: boolean) {
+    setForm((current) => {
+      const capabilities = CAPABILITIES.map((c) => c.value).filter((c) =>
+        c === capability ? on : current.capabilities.includes(c),
+      );
+      // Merged rather than counted as an edit, so a later inspection still fills in the rest.
+      const engineArgs =
+        capability === 'decisions' && on
+          ? withDecisionArgs(splitLines(current.engineArgs), capabilities).join('\n')
+          : current.engineArgs;
+      return { ...current, capabilities, engineArgs };
+    });
+  }
 
   function changeUnit(unit: MemoryUnit) {
     // Converting keeps the amount the same; a bare unit flip would silently change 16 GB to 16 MB.
@@ -253,6 +312,7 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
           memory_mb: memoryMb,
           vgpus: Number(form.vgpus) || 0,
           auto: form.auto,
+          capabilities: form.capabilities,
         },
       },
       { onSuccess: onClose },
@@ -321,6 +381,13 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
                   <FieldError>{errors.reference}</FieldError>
                   {reference ? <InspectionSummary inspection={inspection} /> : null}
                 </Field>
+                <ServesField
+                  value={form.capabilities}
+                  engineImage={form.engineImage}
+                  locked={deployed}
+                  error={errors.capabilities}
+                  onToggle={toggleCapability}
+                />
               </FieldSet>
 
               <FieldSeparator />
@@ -524,6 +591,79 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Which API families the model serves, as checkbox cards. */
+function ServesField({
+  value,
+  engineImage,
+  locked,
+  error,
+  onToggle,
+}: {
+  value: Capability[];
+  engineImage: string;
+  locked: boolean;
+  error: string | undefined;
+  onToggle: (capability: Capability, on: boolean) => void;
+}) {
+  const decisions = value.includes('decisions');
+  // An empty image is the backend's default, which is new enough.
+  const oldImage = decisions && imageOlderThan(engineImage, ...DECISIONS_SINCE);
+  return (
+    <FieldSet className="oai:gap-0" data-invalid={!!error} aria-describedby="model-serves-hint">
+      <FieldLegend variant="label">Serves</FieldLegend>
+      <div className="oai:grid oai:gap-2 oai:sm:grid-cols-2">
+        {CAPABILITIES.map((option) => {
+          const id = `model-serves-${option.value}`;
+          return (
+            <label
+              key={option.value}
+              htmlFor={id}
+              className="oai:flex oai:cursor-pointer oai:items-start oai:gap-3 oai:rounded-lg oai:border oai:p-3 oai:transition-colors oai:hover:bg-muted/40 oai:has-[[data-state=checked]]:border-primary/50 oai:has-[[data-state=checked]]:bg-primary/5 oai:has-[:disabled]:cursor-not-allowed oai:has-[:disabled]:opacity-70"
+            >
+              <Checkbox
+                id={id}
+                className="oai:mt-0.5"
+                checked={value.includes(option.value)}
+                disabled={locked}
+                onCheckedChange={(checked) => onToggle(option.value, checked === true)}
+                aria-labelledby={`${id}-label`}
+                aria-describedby={`${id}-hint`}
+                aria-invalid={!!error}
+              />
+              <span className="oai:grid oai:gap-0.5">
+                <span id={`${id}-label`} className="oai:text-sm oai:font-medium">
+                  {option.label}
+                </span>
+                <span id={`${id}-hint`} className="oai:text-xs oai:text-muted-foreground">
+                  {option.description}
+                </span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <FieldDescription id="model-serves-hint" className="oai:mt-2">
+        {locked
+          ? 'Locked while the model has deployments. Remove them on the Placement page to change it.'
+          : decisions
+            ? 'vLLM is started with --logprobs-mode=raw_logprobs, which decisions need. Ticking Decisions also adds --enable-prefix-caching under Engine.'
+            : 'A general model like Qwen3 serves both from one engine; a dedicated decision checkpoint only serves decisions.'}
+      </FieldDescription>
+      <FieldError className="oai:mt-2">{error}</FieldError>
+      {oldImage ? (
+        <Alert variant="warning" className="oai:mt-3">
+          <AlertTriangleIcon aria-hidden />
+          <AlertTitle>This engine image is too old for decisions</AlertTitle>
+          <AlertDescription>
+            vLLM serves /v1/systemone from v0.32 and /v1/decisions from v0.33. Use a newer image, or
+            leave the image empty for the default.
+          </AlertDescription>
+        </Alert>
+      ) : null}
+    </FieldSet>
   );
 }
 
