@@ -22,7 +22,8 @@ import { useState } from 'react';
 
 import { useDeleteModel, useDeployments, useIsAdmin, useModels } from '../api';
 import { formatMb } from '../lib';
-import type { Model } from '../types';
+import type { CatalogModel, Model } from '../types';
+import { CatalogDialog } from './CatalogDialog';
 import { ModelDialog } from './ModelDialog';
 import { capabilitiesOf } from './playground/decision';
 
@@ -68,16 +69,25 @@ export function ModelsPage() {
   const models = useModels();
   const deployments = useDeployments();
   const admin = useIsAdmin();
-  // `true` is the create dialog; a model edits that one.
-  const [editing, setEditing] = useState<Model | true | null>(null);
+  const [picking, setPicking] = useState(false);
+  // `true` is the empty create dialog, a catalog entry prefills it, a model edits that one.
+  const [editing, setEditing] = useState<Model | CatalogModel | true | null>(null);
   const [deleting, setDeleting] = useState<Model | null>(null);
   const remove = useDeleteModel();
 
   const deploymentCount = (model: Model) =>
     deployments.data?.filter((d) => d.model_id === model.id).length;
 
+  const deleteDescription = (() => {
+    const own = deleting ? (deployments.data?.filter((d) => d.model_id === deleting.id) ?? []) : [];
+    if (own.length === 0) return 'The model definition is removed. Clients can no longer request it.';
+    if (own.every((d) => d.state === 'deleting'))
+      return 'This model is still being removed from its nodes, so the backend will refuse for now. Wait until that finishes, then delete it.';
+    return 'This model still has deployments, so the backend will refuse. Remove them on the Placement page first.';
+  })();
+
   const addButton = (
-    <Button onClick={() => setEditing(true)}>
+    <Button onClick={() => setPicking(true)}>
       <PlusIcon aria-hidden /> Add model
     </Button>
   );
@@ -202,11 +212,22 @@ export function ModelsPage() {
         </div>
       )}
 
+      {picking ? (
+        <CatalogDialog
+          models={models.data ?? []}
+          onPick={(entry) => {
+            setPicking(false);
+            setEditing(entry ?? true);
+          }}
+          onClose={() => setPicking(false)}
+        />
+      ) : null}
       {editing !== null ? (
         <ModelDialog
-          key={editing === true ? 'new' : editing.id}
-          model={editing === true ? undefined : editing}
-          deployed={editing !== true && !!deploymentCount(editing)}
+          key={editing === true ? 'new' : 'id' in editing ? editing.id : `catalog:${editing.reference}`}
+          model={typeof editing === 'object' && 'id' in editing ? editing : undefined}
+          catalog={typeof editing === 'object' && !('id' in editing) ? editing : undefined}
+          deployed={typeof editing === 'object' && 'id' in editing && !!deploymentCount(editing)}
           onClose={() => setEditing(null)}
         />
       ) : null}
@@ -214,11 +235,7 @@ export function ModelsPage() {
         open={deleting !== null}
         onOpenChange={(open) => !open && setDeleting(null)}
         title={`Delete ${deleting?.name ?? 'model'}?`}
-        description={
-          deleting && deploymentCount(deleting)
-            ? 'This model still has deployments, so the backend will refuse. Remove them on the Placement page first.'
-            : 'The model definition is removed. Clients can no longer request it.'
-        }
+        description={deleteDescription}
         confirmLabel="Delete"
         destructive
         pending={remove.isPending}

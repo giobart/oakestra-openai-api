@@ -404,7 +404,6 @@ export interface DecisionPreset {
   title: string;
   description: string;
   state: string;
-  instructions: string;
   questions: PresetQuestion[];
 }
 
@@ -421,7 +420,6 @@ export const PRESETS: DecisionPreset[] = [
       null,
       2,
     ),
-    instructions: 'You triage incoming support tickets for a SaaS product.',
     questions: [
       {
         key: 'team',
@@ -453,7 +451,6 @@ export const PRESETS: DecisionPreset[] = [
     description: 'Judge the tone and check for contact details',
     state:
       'The battery died after two days and support never answered. Write to jane.doe@example.com if you want the details. Avoid this shop.',
-    instructions: '',
     questions: [
       {
         key: 'tone',
@@ -476,7 +473,8 @@ export function draftFromPreset(preset: DecisionPreset, model: string): Decision
   return {
     model,
     state: preset.state,
-    instructions: preset.instructions,
+    // No preset sets it: Decision 3.0 and Clef answer 400 to any instructions.
+    instructions: '',
     questions: preset.questions.map((q) => ({
       id: newId(),
       key: q.key,

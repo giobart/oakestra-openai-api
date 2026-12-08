@@ -46,6 +46,10 @@ type NodeList struct {
 	// Warnings name clusters whose nodes could not be listed. One broken
 	// abstractor must not hide the nodes of the others.
 	Warnings []string `json:"warnings"`
+	// Drains are the model references nodes may still be downloading for
+	// removed deployments. Unlike the nodes they are read on every call:
+	// a drain must show up the moment its deployment is removed.
+	Drains []Drain `json:"drains"`
 
 	failedClusters []string
 }
@@ -73,6 +77,11 @@ func (m *Manager) nodeList(ctx context.Context, fresh bool) (NodeList, error) {
 	nl := m.nodes
 	nl.Nodes = slices.Clone(nl.Nodes)
 	nl.Warnings = slices.Clone(nl.Warnings)
+	drains, err := m.drains(ctx)
+	if err != nil {
+		return NodeList{}, err
+	}
+	nl.Drains = drains
 	return nl, nil
 }
 

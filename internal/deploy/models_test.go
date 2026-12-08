@@ -1,13 +1,25 @@
 package deploy
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
 	"testing"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 )
+
+type fakeChecker struct {
+	err   error
+	calls []string
+}
+
+func (f *fakeChecker) Check(_ context.Context, ref string) error {
+	f.calls = append(f.calls, ref)
+	return f.err
+}
 
 func TestCreateModelDefaults(t *testing.T) {
 	h := newHarness(t, nil)
@@ -146,6 +158,87 @@ func TestDeployedModelIsLocked(t *testing.T) {
 		t.Errorf("auto and labels not updated: %+v", up)
 	}
 	assertStatus(t, h.m.DeleteModel(t.Context(), mod.ID), http.StatusConflict)
+}
+
+func TestReferenceCheck(t *testing.T) {
+	refErr := func(sentinel error) error {
+		return httpx.Unprocessable("registry.example/x:1 is gone").Wrap(sentinel)
+	}
+	blocked := []error{
+		refErr(modelpack.ErrInvalidReference), refErr(modelpack.ErrNotFound), refErr(modelpack.ErrNotModelPack)}
+	for _, cause := range blocked {
+		h := newHarness(t, nil)
+		fc := &fakeChecker{err: cause}
+		h.m.refs = fc
+		_, err := h.m.CreateModel(t.Context(), ModelInput{Name: "qwen", Reference: "registry.example/x:1", MemoryMB: 1})
+		assertStatus(t, err, http.StatusUnprocessableEntity)
+		var he *httpx.Error
+		if !errors.As(err, &he) {
+			t.Fatalf("err = %v", err)
+		}
+		d, _ := he.Details.(map[string]string)
+		if d["reference"] != "registry.example/x:1 is gone" {
+			t.Errorf("details = %v", he.Details)
+		}
+		if list, _ := h.m.ListModels(t.Context()); len(list) != 0 {
+			t.Errorf("blocked model was stored: %+v", list)
+		}
+	}
+
+	t.Run("denied and unreachable are saved", func(t *testing.T) {
+		for _, cause := range []error{refErr(modelpack.ErrDenied), refErr(modelpack.ErrUnreachable), errors.New("boom")} {
+			h := newHarness(t, nil)
+			h.m.refs = &fakeChecker{err: cause}
+			if _, err := h.m.CreateModel(t.Context(), ModelInput{Name: "qwen", Reference: "r", MemoryMB: 1}); err != nil {
+				t.Errorf("%v: %v", cause, err)
+			}
+		}
+	})
+
+	t.Run("update checks only a changed reference", func(t *testing.T) {
+		h := newHarness(t, nil)
+		fc := &fakeChecker{}
+		h.m.refs = fc
+		mod, err := h.m.CreateModel(t.Context(), ModelInput{Name: "qwen", Reference: "r1", MemoryMB: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		same, other := "r1", "r2"
+		if _, err := h.m.UpdateModel(t.Context(), mod.ID, ModelPatch{Reference: &same}); err != nil {
+			t.Fatal(err)
+		}
+		mem := 2
+		if _, err := h.m.UpdateModel(t.Context(), mod.ID, ModelPatch{MemoryMB: &mem}); err != nil {
+			t.Fatal(err)
+		}
+		if len(fc.calls) != 1 {
+			t.Fatalf("checked %v, want only the create", fc.calls)
+		}
+		fc.err = refErr(modelpack.ErrNotFound)
+		_, err = h.m.UpdateModel(t.Context(), mod.ID, ModelPatch{Reference: &other})
+		assertStatus(t, err, http.StatusUnprocessableEntity)
+		if got, _ := h.m.GetModel(t.Context(), mod.ID); got.Reference != "r1" {
+			t.Errorf("reference = %q after a blocked update", got.Reference)
+		}
+		fc.err = nil
+		if got, err := h.m.UpdateModel(t.Context(), mod.ID, ModelPatch{Reference: &other}); err != nil || got.Reference != "r2" {
+			t.Errorf("UpdateModel = %+v, %v", got, err)
+		}
+		if len(fc.calls) != 3 || fc.calls[2] != "r2" {
+			t.Errorf("calls = %v", fc.calls)
+		}
+	})
+
+	t.Run("malformed model skips the registry", func(t *testing.T) {
+		h := newHarness(t, nil)
+		fc := &fakeChecker{}
+		h.m.refs = fc
+		_, err := h.m.CreateModel(t.Context(), ModelInput{Name: "bad name", Reference: "r", MemoryMB: 1})
+		assertStatus(t, err, http.StatusUnprocessableEntity)
+		if len(fc.calls) != 0 {
+			t.Errorf("registry called for an invalid model: %v", fc.calls)
+		}
+	})
 }
 
 func TestModelCapabilities(t *testing.T) {

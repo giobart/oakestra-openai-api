@@ -15,6 +15,7 @@ import (
 
 	"github.com/robertjndw/oakestra-openai-api/internal/api"
 	"github.com/robertjndw/oakestra-openai-api/internal/auth"
+	"github.com/robertjndw/oakestra-openai-api/internal/catalog"
 	"github.com/robertjndw/oakestra-openai-api/internal/config"
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
@@ -63,7 +64,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	mgr, err := deploy.New(deploy.Options{Config: cfg, DB: db, Oakestra: oak, Logger: logger})
+	registry := modelpack.NewClient(nil)
+	mgr, err := deploy.New(deploy.Options{Config: cfg, DB: db, Oakestra: oak, Logger: logger, References: registry})
 	if err != nil {
 		return err
 	}
@@ -94,9 +96,25 @@ func run() error {
 	if cfg.AdminAuth == config.AdminAuthIntrospect {
 		in = auth.NewIntrospector(cfg.AuthURL, nil)
 	}
+	var models api.ModelCatalog
+	if cfg.CatalogRepo != "" {
+		cat, err := catalog.New(catalog.Options{
+			Repo: cfg.CatalogRepo, Ref: cfg.CatalogRef, Logger: logger,
+			Enrich: func(ctx context.Context, ref string) (catalog.Facts, error) {
+				return catalogFacts(ctx, registry, ref)
+			},
+		})
+		if err != nil {
+			return err
+		}
+		// Warm the cache so the first visit to the Models page does not
+		// wait for GitHub and every model's registry.
+		go func() { _, _ = cat.List(ctx) }()
+		models = cat
+	}
 	admin := api.New(api.Options{
 		DB: db, Deploy: mgr, Keys: keys, Access: access, Gateway: gw, Playground: gw.ServePlayground, Usage: usage,
-		SchedulerDeps: deps, Scheduler: setting, Inspector: modelpack.NewClient(nil),
+		SchedulerDeps: deps, Scheduler: setting, Inspector: registry, Catalog: models,
 		AuthMode: cfg.AdminAuth, Introspector: in,
 		PublicURL: cfg.PublicURL, Version: version, Logger: logger,
 	})
@@ -230,4 +248,25 @@ func checkOakestra(ctx context.Context, mgr *deploy.Manager, logger *slog.Logger
 		return
 	}
 	logger.Info("Oakestra reachable with the service account")
+}
+
+// catalogTimeout bounds the registry reads for one catalog entry.
+const catalogTimeout = 30 * time.Second
+
+// catalogFacts sizes a catalog entry the way the model dialog sizes a
+// reference, so both suggest the same memory and engine arguments.
+func catalogFacts(ctx context.Context, registry *modelpack.Client, ref string) (catalog.Facts, error) {
+	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
+	info, err := registry.Inspect(ctx, ref)
+	if err != nil {
+		return catalog.Facts{}, err
+	}
+	rec := deploy.Recommend(info)
+	return catalog.Facts{
+		Params: info.ParamSize, Precision: info.Precision,
+		DownloadBytes: info.WeightsBytes, MaxContext: info.MaxContext,
+		MemoryMB: rec.MemoryMB, VGPUs: rec.VGPUs, EngineArgs: rec.EngineArgs,
+		Reasoning: info.Reasoning, ToolCalls: info.ToolCalls != "",
+	}, nil
 }

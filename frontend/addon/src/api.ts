@@ -12,6 +12,7 @@ import { ADDON_ID } from 'virtual:oakestra-addon';
 import { isTransient } from './lib';
 
 import type {
+  CatalogModel,
   AccessSettings,
   AccessSettingsInput,
   AccessUser,
@@ -39,9 +40,12 @@ import type {
 export class BackendError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Structured context, such as `reason` from an inspection or `reference` from validation. */
+  readonly details: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details: Record<string, unknown> = {}) {
     super(message);
+    this.details = details;
     this.name = 'BackendError';
     this.status = status;
     this.code = code;
@@ -59,6 +63,7 @@ async function errorFrom(response: Response): Promise<BackendError> {
     response.status,
     body.error?.code ?? 'unknown',
     body.error?.message || `The backend answered with HTTP ${response.status}.`,
+    body.error?.details,
   );
 }
 
@@ -98,6 +103,8 @@ export function createClient(api: AddonApi) {
     overview: (signal?: AbortSignal) => request<Overview>(api, '/v1/overview', { signal }),
     models: (signal?: AbortSignal) =>
       request<{ models: Model[] }>(api, '/v1/models', { signal }).then((r) => r.models),
+    catalog: (signal?: AbortSignal) =>
+      request<{ models: CatalogModel[] }>(api, '/v1/catalog', { signal }).then((r) => r.models),
     createModel: (input: ModelInput) =>
       request<Model>(api, '/v1/models', jsonBody('POST', input)),
     inspectModel: (reference: string, signal?: AbortSignal) =>
@@ -225,6 +232,16 @@ export const usePublicUrl = () => {
 export const useModels = () => {
   const client = useClient();
   return useQuery({ queryKey: key('models'), queryFn: ({ signal }) => client.models(signal) });
+};
+
+// The server caches the catalog for an hour, so refetching within one visit would gain nothing.
+export const useCatalog = () => {
+  const client = useClient();
+  return useQuery({
+    queryKey: key('catalog'),
+    queryFn: ({ signal }) => client.catalog(signal),
+    staleTime: Infinity,
+  });
 };
 
 export const useNodes = () => {

@@ -12,11 +12,22 @@ import (
 	"time"
 )
 
-// errNotFound is returned for a 404 from the registry.
-var errNotFound = errors.New("not found in the registry")
-
-// errDenied is returned when the registry refuses an anonymous pull.
-var errDenied = errors.New("the registry refused an anonymous pull")
+// The sentinels classify why a reference could not be read. Inspect and
+// Check wrap them in httpx errors, so callers outside this package (the
+// model validation in deploy) can branch with errors.Is.
+var (
+	// ErrInvalidReference means the reference does not parse.
+	ErrInvalidReference = errors.New("not a valid OCI reference")
+	// ErrNotFound is returned for a 404 from the registry.
+	ErrNotFound = errors.New("not found in the registry")
+	// ErrDenied is returned when the registry refuses an anonymous pull.
+	// Registries such as ghcr.io answer this for a missing repository too.
+	ErrDenied = errors.New("the registry refused an anonymous pull")
+	// ErrNotModelPack means the artifact exists but is not a ModelPack model.
+	ErrNotModelPack = errors.New("not a ModelPack model")
+	// ErrUnreachable covers network failures and unexpected registry answers.
+	ErrUnreachable = errors.New("registry unreachable")
+)
 
 // tooLarge is returned for a blob over the caller's limit.
 type tooLarge struct{ limit int64 }
@@ -69,9 +80,9 @@ func (s *session) get(ctx context.Context, path, accept string, limit int64) ([]
 			}
 			continue
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-			return nil, errDenied
+			return nil, ErrDenied
 		case resp.StatusCode == http.StatusNotFound:
-			return nil, errNotFound
+			return nil, ErrNotFound
 		case resp.StatusCode != http.StatusOK:
 			return nil, fmt.Errorf("registry answered %s for %s", resp.Status, path)
 		}
@@ -84,7 +95,7 @@ func (s *session) get(ctx context.Context, path, accept string, limit int64) ([]
 func (s *session) fetchToken(ctx context.Context, challenge string) error {
 	scheme, params, _ := strings.Cut(challenge, " ")
 	if !strings.EqualFold(scheme, "Bearer") {
-		return errDenied
+		return ErrDenied
 	}
 	p := parseChallenge(params)
 	realm, err := url.Parse(p["realm"])
@@ -112,7 +123,7 @@ func (s *session) fetchToken(ctx context.Context, challenge string) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return errDenied
+		return ErrDenied
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("token request answered %s", resp.Status)
@@ -133,7 +144,7 @@ func (s *session) fetchToken(ctx context.Context, challenge string) error {
 		s.token = tok.AccessToken
 	}
 	if s.token == "" {
-		return errDenied
+		return ErrDenied
 	}
 	return nil
 }

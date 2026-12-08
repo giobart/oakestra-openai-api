@@ -272,7 +272,12 @@ export function DecisionMode({
               onChange={(e) => setDraft((d) => ({ ...d, instructions: e.target.value }))}
               placeholder="You triage incoming support tickets."
               className="oai:max-h-40 oai:min-h-16"
+              aria-describedby="dec-instructions-hint"
             />
+            <FieldDescription id="dec-instructions-hint">
+              Leave empty for Decision 3.0 (d3) and Clef models: their prompt is fixed and vLLM
+              rejects instructions.
+            </FieldDescription>
           </Field>
 
           <fieldset className="oai:flex oai:flex-col oai:gap-3">

@@ -24,6 +24,12 @@
 //     Authorization header when a redirect leaves the registry host, which
 //     is what those signed URLs require.
 //
+// Check reads the manifest only and is what model creation and reference
+// edits run. Failures carry one of the Err* sentinels and a details.reason
+// (invalid_reference, not_found, private, not_modelpack, unreachable) so the
+// caller can tell a reference that is wrong from a registry that cannot be
+// asked: the former blocks saving, the latter must not.
+//
 // The KV cache estimate counts only layers that keep a KV cache: hybrid
 // models such as Qwen3.5 list linear attention layers in layer_types (or
 // set full_attention_interval), and counting those as well would overstate

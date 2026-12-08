@@ -209,3 +209,61 @@ func TestInspectErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestErrorReasons(t *testing.T) {
+	image := newFakeRegistry(t, "application/vnd.oci.image.config.v1+json")
+	model := newFakeRegistry(t, mediaTypeModelConfig)
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(denied.Close)
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	gone := httptest.NewServer(http.NotFoundHandler())
+	goneRef := strings.TrimPrefix(gone.URL, "http://") + "/org/qwen:v1"
+	gone.Close()
+	t.Cleanup(broken.Close)
+
+	tests := []struct {
+		name, ref, reason string
+		sentinel          error
+		status            int
+	}{
+		{"invalid", "https://example.com/x", ReasonInvalidReference, ErrInvalidReference, http.StatusUnprocessableEntity},
+		{"not found", model.ref("qwen:v2"), ReasonNotFound, ErrNotFound, http.StatusUnprocessableEntity},
+		{"private", strings.TrimPrefix(denied.URL, "http://") + "/org/qwen:v1", ReasonPrivate, ErrDenied, http.StatusUnprocessableEntity},
+		{"not modelpack", image.ref("qwen:v1"), ReasonNotModelPack, ErrNotModelPack, http.StatusUnprocessableEntity},
+		{"unexpected status", strings.TrimPrefix(broken.URL, "http://") + "/org/qwen:v1", ReasonUnreachable, ErrUnreachable, http.StatusServiceUnavailable},
+		{"connection refused", goneRef, ReasonUnreachable, ErrUnreachable, http.StatusServiceUnavailable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewClient(nil)
+			for name, call := range map[string]func() error{
+				"Check":   func() error { return c.Check(t.Context(), tt.ref) },
+				"Inspect": func() error { _, err := c.Inspect(t.Context(), tt.ref); return err },
+			} {
+				err := call()
+				var he *httpx.Error
+				if !errors.As(err, &he) || he.Status != tt.status {
+					t.Fatalf("%s: err = %v, want status %d", name, err, tt.status)
+				}
+				if !errors.Is(err, tt.sentinel) {
+					t.Errorf("%s: %v does not wrap %v", name, err, tt.sentinel)
+				}
+				d, _ := he.Details.(map[string]string)
+				if d["reason"] != tt.reason {
+					t.Errorf("%s: details = %v, want reason %q", name, he.Details, tt.reason)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckSkipsBlobs(t *testing.T) {
+	reg := newFakeRegistry(t, mediaTypeModelConfig)
+	if err := NewClient(nil).Check(t.Context(), reg.ref("qwen:v1")); err != nil {
+		t.Fatal(err)
+	}
+}

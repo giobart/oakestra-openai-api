@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/auth"
+	"github.com/robertjndw/oakestra-openai-api/internal/catalog"
 	"github.com/robertjndw/oakestra-openai-api/internal/config"
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
@@ -65,6 +66,9 @@ type Options struct {
 	// Inspector reads ModelPack artifacts for the model dialog's
 	// recommendations. Optional: without it the inspect route answers 503.
 	Inspector ModelInspector
+	// Catalog lists ready-made models for the Models page. Optional:
+	// without it the catalog is empty.
+	Catalog ModelCatalog
 
 	AuthMode     config.AdminAuthMode
 	Introspector *auth.Introspector
@@ -77,6 +81,11 @@ type Options struct {
 // ModelInspector reads what a ModelPack artifact says about its model.
 type ModelInspector interface {
 	Inspect(ctx context.Context, reference string) (modelpack.Info, error)
+}
+
+// ModelCatalog lists the models the Models page offers to add.
+type ModelCatalog interface {
+	List(ctx context.Context) ([]catalog.Entry, error)
 }
 
 // API is the admin API.
@@ -115,6 +124,9 @@ func (a *API) Handler() http.Handler {
 	// Admin only although it changes nothing: it makes the server fetch
 	// from a registry the caller names.
 	write("POST "+Prefix+"/models/inspect", a.inspectModel)
+	// Admin only: only admins add models, and a cold catalog makes the
+	// server call GitHub and every listed model's registry.
+	write("GET "+Prefix+"/catalog", a.listCatalog)
 	mux.HandleFunc("GET "+Prefix+"/models/{id}", a.getModel)
 	write("PATCH "+Prefix+"/models/{id}", a.updateModel)
 	write("DELETE "+Prefix+"/models/{id}", a.deleteModel)
@@ -296,6 +308,19 @@ func (a *API) inspectModel(w http.ResponseWriter, r *http.Request) {
 		"model":       info,
 		"recommended": deploy.Recommend(info),
 	})
+}
+
+func (a *API) listCatalog(w http.ResponseWriter, r *http.Request) {
+	entries := []catalog.Entry{}
+	if a.opts.Catalog != nil {
+		list, err := a.opts.Catalog.List(r.Context())
+		if err != nil {
+			httpx.WriteError(w, r, err)
+			return
+		}
+		entries = list
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"models": entries})
 }
 
 func (a *API) deleteModel(w http.ResponseWriter, r *http.Request) {

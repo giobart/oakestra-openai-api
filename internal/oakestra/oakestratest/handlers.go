@@ -403,8 +403,9 @@ func (f *Fake) undeployed(ds []Deployment) {
 }
 
 // deployInstance places one instance. The real system manager schedules in
-// a background thread and answers {"message":"ok"} regardless; the fake
-// places synchronously so tests see the result right after the call.
+// a background thread and answers {"message":"ok"} regardless; without a
+// StageDelay the fake places synchronously so tests see the result right
+// after the call.
 func (f *Fake) deployInstance(w http.ResponseWriter, r *http.Request, user string) {
 	f.mu.Lock()
 	s := f.ownedServiceLocked(user, r.PathValue("id"))
@@ -423,11 +424,15 @@ func (f *Fake) deployInstance(w http.ResponseWriter, r *http.Request, user strin
 	}
 	c := f.clusterByIDLocked(n.clusterID)
 	hostPort, _ := firstPortMapping(s.view.Port)
+	status = oakestra.StatusCreating
+	if f.opts.StageDelay > 0 {
+		status = oakestra.StatusNodeScheduled
+	}
 	inst := oakestra.Instance{
 		InstanceNumber:  s.view.NextInstanceNumber,
 		ClusterID:       c.info.ID,
 		ClusterLocation: c.info.Location,
-		Status:          oakestra.StatusCreating,
+		Status:          status,
 		PublicIP:        n.res.IP,
 		HostIP:          n.res.IP,
 		WorkerID:        n.res.ID,
@@ -436,35 +441,90 @@ func (f *Fake) deployInstance(w http.ResponseWriter, r *http.Request, user strin
 	}
 	s.view.NextInstanceNumber++
 	s.view.InstanceList = append(s.view.InstanceList, inst)
-	s.view.Status = oakestra.StatusCreating
+	s.view.Status = status
 	d := f.deploymentLocked(s, inst, n)
 	f.mu.Unlock()
 
+	if f.opts.StageDelay > 0 {
+		// The walk outlives the request, as the real node's work does.
+		go f.walkInstance(context.WithoutCancel(r.Context()), d)
+		message(w, http.StatusOK, "ok")
+		return
+	}
+	f.startInstance(context.WithoutCancel(r.Context()), d)
+	message(w, http.StatusOK, "ok")
+}
+
+// walkInstance moves an instance through the node's steps, StageDelay each,
+// and starts it. It stops as soon as the instance is gone or no longer in
+// the step it left it in, e.g. because a test or node removal changed it.
+func (f *Fake) walkInstance(ctx context.Context, d Deployment) {
+	time.Sleep(f.opts.StageDelay)
+	if !f.advanceInstance(d, oakestra.StatusNodeScheduled, oakestra.StatusInstantiation) {
+		return
+	}
+	time.Sleep(f.opts.StageDelay)
+	f.startInstance(ctx, d)
+}
+
+// advanceInstance sets d's instance from status from to status to and
+// reports whether it was in from.
+func (f *Fake) advanceInstance(d Deployment, from, to string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	inst := f.instanceLocked(d)
+	if inst == nil || inst.Status != from {
+		return false
+	}
+	inst.Status = to
+	inst.LastModified = oakestra.Timestamp{Time: f.opts.Now().UTC()}
+	f.services[d.ServiceID].view.Status = to
+	return true
+}
+
+// startInstance runs OnDeploy and marks the instance RUNNING or FAILED.
+func (f *Fake) startInstance(ctx context.Context, d Deployment) {
 	var deployErr error
 	if f.opts.OnDeploy != nil {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		deployErr = f.opts.OnDeploy(ctx, d)
 		cancel()
 	}
 
 	f.mu.Lock()
-	if s, ok := f.services[d.ServiceID]; ok {
-		for i := range s.view.InstanceList {
-			inst := &s.view.InstanceList[i]
-			if inst.InstanceNumber != d.InstanceNumber {
-				continue
-			}
-			inst.Status, inst.StatusDetail = oakestra.StatusRunning, ""
-			if deployErr != nil {
-				inst.Status, inst.StatusDetail = oakestra.StatusFailed, deployErr.Error()
-			}
-			inst.LastModified = oakestra.Timestamp{Time: f.opts.Now().UTC()}
-			s.view.Status = inst.Status
-			s.view.StatusDetail = inst.StatusDetail
+	inst := f.instanceLocked(d)
+	if inst == nil || inst.Status == oakestra.StatusFailed {
+		f.mu.Unlock()
+		// Undeployed or lost with its node while OnDeploy ran, so
+		// OnUndeploy came too early to stop what OnDeploy started.
+		if deployErr == nil {
+			f.undeployed([]Deployment{d})
+		}
+		return
+	}
+	inst.Status, inst.StatusDetail = oakestra.StatusRunning, ""
+	if deployErr != nil {
+		inst.Status, inst.StatusDetail = oakestra.StatusFailed, deployErr.Error()
+	}
+	inst.LastModified = oakestra.Timestamp{Time: f.opts.Now().UTC()}
+	s := f.services[d.ServiceID]
+	s.view.Status = inst.Status
+	s.view.StatusDetail = inst.StatusDetail
+	f.mu.Unlock()
+}
+
+// instanceLocked returns d's instance, or nil once its service is gone.
+func (f *Fake) instanceLocked(d Deployment) *oakestra.Instance {
+	s, ok := f.services[d.ServiceID]
+	if !ok {
+		return nil
+	}
+	for i := range s.view.InstanceList {
+		if s.view.InstanceList[i].InstanceNumber == d.InstanceNumber {
+			return &s.view.InstanceList[i]
 		}
 	}
-	f.mu.Unlock()
-	message(w, http.StatusOK, "ok")
+	return nil
 }
 
 // scheduleLocked honours a direct constraint by candidate names, like the

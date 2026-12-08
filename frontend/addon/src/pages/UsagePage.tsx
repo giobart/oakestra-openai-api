@@ -43,6 +43,7 @@ const GROUPS: readonly { value: UsageGroupBy; label: string }[] = [
   { value: 'model', label: 'Model' },
   { value: 'node', label: 'Node' },
   { value: 'user', label: 'User' },
+  { value: 'type', label: 'Type' },
 ];
 const METRICS: readonly { value: UsageMetric; label: string }[] = [
   { value: 'tokens', label: 'Tokens' },
@@ -77,8 +78,8 @@ export function UsagePage() {
         title="Usage"
         description={
           admin
-            ? 'Requests and tokens served by the endpoint, per key, model, node or user.'
-            : 'Your requests and tokens, per key or model.'
+            ? 'Requests and tokens served by the endpoint, per key, model, node, user or type.'
+            : 'Your requests and tokens, per key, model or type.'
         }
         actions={
           <div className="oai:flex oai:flex-wrap oai:items-center oai:gap-2">

@@ -18,6 +18,9 @@ const (
 	GroupModel  = "model"
 	GroupNode   = "node"
 	GroupUser   = "user"
+	// GroupType groups by the capability the request's API needs, so chat
+	// and decision traffic can be told apart.
+	GroupType = "type"
 )
 
 // usageTopGroups is how many groups get their own series; the rest fold
@@ -29,7 +32,7 @@ const maxUsageBuckets = 1000
 
 // usageGroupOrder lists the group-by names in the order error messages
 // name them.
-var usageGroupOrder = []string{GroupSource, GroupAPIKey, GroupModel, GroupNode, GroupUser}
+var usageGroupOrder = []string{GroupSource, GroupAPIKey, GroupModel, GroupNode, GroupUser, GroupType}
 
 // groupExprs maps the group-by names to SQL. It is a whitelist: the
 // expression is concatenated into the statement, so nothing a client sends
@@ -41,6 +44,25 @@ var groupExprs = map[string]string{
 	GroupModel:  "COALESCE(NULLIF(served_model, ''), model)",
 	GroupNode:   "CASE WHEN node_name <> '' THEN cluster_name || '/' || node_name ELSE '' END",
 	GroupUser:   "username",
+	GroupType:   typeExpr(),
+}
+
+// typeExpr maps the recorded endpoint to its route's capability. It is built
+// from routes so a new API lands in the right group without a second list;
+// the endpoint names are our own constants, never client input.
+func typeExpr() string {
+	apis := make([]string, 0, len(routes))
+	for api := range routes {
+		apis = append(apis, api)
+	}
+	sort.Strings(apis)
+	var b strings.Builder
+	b.WriteString("CASE endpoint")
+	for _, api := range apis {
+		fmt.Fprintf(&b, " WHEN '%s' THEN '%s'", api, routes[api].capability)
+	}
+	b.WriteString(" ELSE '' END")
+	return b.String()
 }
 
 // genRow selects the rows OutputTPS counts. Failed requests and requests

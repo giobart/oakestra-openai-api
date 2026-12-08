@@ -1,4 +1,4 @@
-import type { Deployment, Key, Me, Model, Node, UsageReport } from '../src/types';
+import type { CatalogModel, Deployment, Key, Me, Model, Node, UsageReport } from '../src/types';
 
 export interface RecordedCall {
   method: string;
@@ -99,6 +99,8 @@ export const deployment: Deployment = {
   cluster: 'edge',
   node: 'worker-1',
   state: 'failed',
+  phase: '',
+  phase_since: 0,
   error: 'image pull failed',
   created_at: 1,
   updated_at: 1,
@@ -129,3 +131,22 @@ export const usageReport = (overrides: Partial<UsageReport> = {}): UsageReport =
     ...overrides,
   };
 };
+
+export const catalogEntry = (overrides: Partial<CatalogModel> = {}): CatalogModel => ({
+  name: 'qwen3.8-27b',
+  title: 'Qwen 3.8 27B (FP8)',
+  summary: 'A general purpose model with thinking.',
+  reference: 'ghcr.io/robertjndw/models/qwen3.8-27b-fp8:v1',
+  use_cases: ['chat', 'reasoning', 'tool_calls'],
+  capabilities: ['chat'],
+  params: '27b',
+  precision: 'fp8',
+  download_bytes: 30866866928,
+  max_context: 262144,
+  memory_mb: 38912,
+  vgpus: 1,
+  engine_args: ['--reasoning-parser=qwen3'],
+  license: 'apache-2.0',
+  source_url: 'https://huggingface.co/Qwen/Qwen3.8-27B-FP8',
+  ...overrides,
+});

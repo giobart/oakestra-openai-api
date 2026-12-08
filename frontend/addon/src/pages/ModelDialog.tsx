@@ -39,7 +39,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
-import { useModelInspection, useNodes, useSaveModel } from '../api';
+import { BackendError, useModelInspection, useNodes, useSaveModel } from '../api';
 import { formatMb, splitLines } from '../lib';
 import {
   fitNodes,
@@ -50,7 +50,7 @@ import {
   mergeArgs,
   suggestName,
 } from '../model-sizing';
-import type { Capability, Model, ModelInspection, ModelRecommendation } from '../types';
+import type { CatalogModel, Capability, Model, ModelInspection, ModelRecommendation } from '../types';
 import { capabilitiesOf } from './playground/decision';
 
 type MemoryUnit = 'GB' | 'MB';
@@ -113,17 +113,32 @@ const CAPABILITIES: { value: Capability; label: string; description: string }[] 
   },
 ];
 
-/**
- * Added to the engine arguments when Decisions is ticked: every question of a decision request
- * repeats the same state, so the engine can reuse that prefix instead of computing it again.
- */
-const DECISION_ARGS = ['--enable-prefix-caching'];
-
 /** vLLM serves /v1/decisions from 0.33 (/v1/systemone from 0.32). */
 const DECISIONS_SINCE: [number, number] = [0, 33];
 
-const withDecisionArgs = (args: string[], capabilities: Capability[]): string[] =>
-  capabilities.includes('decisions') ? mergeArgs(args, DECISION_ARGS) : args;
+const fromCatalog = (entry: CatalogModel): FormState => ({
+  ...fromModel(),
+  name: entry.name,
+  reference: entry.reference,
+  capabilities: entry.capabilities,
+  engineArgs: entry.engine_args.join('\n'),
+  ...memoryFields(entry.memory_mb),
+  ...(entry.memory_mb > 0 ? { vgpus: String(entry.vgpus) } : {}),
+});
+
+/**
+ * Catalog facts are all zero when the backend could not read the registry. Those fields stay
+ * untouched so the inspection fills them in; the ones the entry did supply are kept as they are.
+ */
+function catalogTouched(entry: CatalogModel): Set<Prefilled> {
+  const touched = new Set<Prefilled>(['name']);
+  if (entry.memory_mb > 0) {
+    touched.add('memory');
+    touched.add('vgpus');
+  }
+  if (entry.engine_args.length > 0) touched.add('engineArgs');
+  return touched;
+}
 
 /** Fields the inspection fills in until the user edits them. */
 const PREFILLED = ['name', 'memory', 'vgpus', 'engineArgs'] as const;
@@ -147,7 +162,7 @@ function prefill(
   if (!touched.has('memory')) Object.assign(next, memoryFields(rec.memory_mb));
   if (!touched.has('vgpus')) next.vgpus = String(rec.vgpus);
   if (!touched.has('engineArgs')) {
-    next.engineArgs = withDecisionArgs(rec.engine_args, form.capabilities).join('\n');
+    next.engineArgs = rec.engine_args.join('\n');
   }
   return next;
 }
@@ -159,6 +174,14 @@ const applyRecommendation = (form: FormState, rec: ModelRecommendation): FormSta
   vgpus: String(rec.vgpus),
   engineArgs: mergeArgs(splitLines(form.engineArgs), rec.engine_args).join('\n'),
 });
+
+/** Registry answers that say the reference cannot work; the others only mean "could not check". */
+const BLOCKING_REASONS = new Set(['not_found', 'not_modelpack', 'invalid_reference']);
+
+const reasonOf = (error: unknown): string | undefined =>
+  error instanceof BackendError && typeof error.details.reason === 'string'
+    ? error.details.reason
+    : undefined;
 
 function useDebounced<T>(value: T, ms: number): T {
   const [debounced, setDebounced] = useState(value);
@@ -225,23 +248,28 @@ const chip =
  */
 export function ModelDialog({
   model,
+  catalog,
   deployed = false,
   onClose,
 }: {
   model?: Model;
+  /** Prefills a new model from a catalog entry; ignored when editing. */
+  catalog?: CatalogModel;
   deployed?: boolean;
   onClose: () => void;
 }) {
-  const [form, setForm] = useState(() => fromModel(model));
+  const [form, setForm] = useState(() => (catalog && !model ? fromCatalog(catalog) : fromModel(model)));
   // No errors before the first submit; after that they update while typing.
   const [submitted, setSubmitted] = useState(false);
   // The stored engine_image is never empty (the backend fills in its default), so only args and
   // a command count as "this model has custom engine settings worth showing".
   const [engineOpen, setEngineOpen] = useState(
-    () => (model?.engine_args.length ?? 0) > 0 || (model?.command?.length ?? 0) > 0,
+    () => form.engineArgs.trim() !== '' || (model?.command?.length ?? 0) > 0,
   );
   const save = useSaveModel();
-  const touched = useRef(new Set<Prefilled>());
+  // Catalog values are curated, so they count as already set: the inspection of the same artifact
+  // must not replace them with its own guesses.
+  const touched = useRef(catalog && !model ? catalogTouched(catalog) : new Set<Prefilled>());
   const set = <K extends keyof FormState>(field: K, value: FormState[K]) => {
     if (isPrefilled(field)) touched.current.add(field);
     setForm((current) => ({ ...current, [field]: value }));
@@ -261,7 +289,21 @@ export function ModelDialog({
     setForm((current) => prefill(current, data, reference, touched.current));
   }, [model, inspection.data, reference]);
 
-  const errors = submitted ? validate(form) : {};
+  // The inspection is for the debounced reference; while the input is ahead of it, its verdict
+  // is about the previous text and must not block Save.
+  const inspectedCurrent = !!reference && reference === inspectableReference(form.reference);
+  const inspectionReason = inspectedCurrent && inspection.isError ? reasonOf(inspection.error) : undefined;
+  const referenceRefused =
+    inspectionReason !== undefined && BLOCKING_REASONS.has(inspectionReason) && inspection.isError
+      ? inspection.error.message
+      : undefined;
+  // The server's verdict on the reference as last submitted; typing a new one clears it.
+  const [refused, setRefused] = useState<{ reference: string; message: string } | null>(null);
+  const serverRefused = refused && refused.reference === form.reference.trim() ? refused.message : undefined;
+
+  const errors: Errors = submitted ? validate(form) : {};
+  const referenceError = errors.reference ?? referenceRefused ?? serverRefused;
+  if (referenceError) errors.reference = referenceError;
   const memoryMb = toMb(form.memory, form.memoryUnit);
 
   function toggleCapability(capability: Capability, on: boolean) {
@@ -269,12 +311,7 @@ export function ModelDialog({
       const capabilities = CAPABILITIES.map((c) => c.value).filter((c) =>
         c === capability ? on : current.capabilities.includes(c),
       );
-      // Merged rather than counted as an edit, so a later inspection still fills in the rest.
-      const engineArgs =
-        capability === 'decisions' && on
-          ? withDecisionArgs(splitLines(current.engineArgs), capabilities).join('\n')
-          : current.engineArgs;
-      return { ...current, capabilities, engineArgs };
+      return { ...current, capabilities };
     });
   }
 
@@ -315,7 +352,16 @@ export function ModelDialog({
           capabilities: form.capabilities,
         },
       },
-      { onSuccess: onClose },
+      {
+        onSuccess: onClose,
+        onError: (error) => {
+          const message = error instanceof BackendError ? error.details.reference : undefined;
+          if (typeof message === 'string') {
+            setRefused({ reference: form.reference.trim(), message });
+            document.getElementById(FIELD_IDS.reference)?.focus();
+          }
+        },
+      },
     );
   }
 
@@ -333,7 +379,7 @@ export function ModelDialog({
 
           <div className="oai:min-h-0 oai:flex-1 oai:overflow-y-auto oai:px-6 oai:py-5">
             <FieldGroup className="oai:gap-6">
-              {save.isError ? (
+              {save.isError && !serverRefused ? (
                 <Alert variant="destructive">
                   <AlertCircleIcon aria-hidden />
                   <AlertTitle>Could not save the model</AlertTitle>
@@ -379,7 +425,9 @@ export function ModelDialog({
                     CSI driver.
                   </FieldDescription>
                   <FieldError>{errors.reference}</FieldError>
-                  {reference ? <InspectionSummary inspection={inspection} /> : null}
+                  {reference ? (
+                    <InspectionSummary inspection={inspection} refused={!!referenceRefused} />
+                  ) : null}
                 </Field>
                 <ServesField
                   value={form.capabilities}
@@ -575,7 +623,7 @@ export function ModelDialog({
             <Button type="button" variant="outline" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" disabled={save.isPending}>
+            <Button type="submit" disabled={save.isPending || !!referenceRefused}>
               {save.isPending ? (
                 <>
                   <LoaderCircleIcon aria-hidden className="oai:animate-spin" />
@@ -649,7 +697,7 @@ function ServesField({
         {locked
           ? 'Locked while the model has deployments. Remove them on the Placement page to change it.'
           : decisions
-            ? 'vLLM is started with --logprobs-mode=raw_logprobs, which decisions need. Ticking Decisions also adds --enable-prefix-caching under Engine.'
+            ? 'vLLM is started with --logprobs-mode=raw_logprobs, which decisions need.'
             : 'A general model like Qwen3 serves both from one engine; a dedicated decision checkpoint only serves decisions.'}
       </FieldDescription>
       <FieldError className="oai:mt-2">{error}</FieldError>
@@ -670,8 +718,11 @@ function ServesField({
 /** What the artifact says about the model, under the reference field. */
 function InspectionSummary({
   inspection,
+  refused,
 }: {
   inspection: ReturnType<typeof useModelInspection>;
+  /** The reference field already shows this error in red. */
+  refused: boolean;
 }) {
   if (inspection.isPending) {
     return (
@@ -682,6 +733,17 @@ function InspectionSummary({
     );
   }
   if (inspection.isError) {
+    if (refused) return null;
+    const reason = reasonOf(inspection.error);
+    // Private or unreachable registries are common and fine: the node may have the credentials
+    // this server lacks, so the reference is kept as typed.
+    if (reason === 'private' || reason === 'unreachable') {
+      return (
+        <p role="status" className="oai:text-sm oai:text-warning">
+          Could not verify this reference: {inspection.error.message}. It will be saved as is.
+        </p>
+      );
+    }
     return (
       <FieldDescription role="status">
         Could not read the model: {inspection.error.message}

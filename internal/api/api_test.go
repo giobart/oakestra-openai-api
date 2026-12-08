@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/auth"
+	"github.com/robertjndw/oakestra-openai-api/internal/catalog"
 	"github.com/robertjndw/oakestra-openai-api/internal/config"
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
@@ -316,6 +318,9 @@ func TestNodesAndDeployments(t *testing.T) {
 	if w, _ := nodes["warnings"].([]any); w == nil || len(w) != 0 {
 		t.Fatalf("warnings = %v", nodes["warnings"])
 	}
+	if d, _ := nodes["drains"].([]any); d == nil || len(d) != 0 {
+		t.Fatalf("drains = %v", nodes["drains"])
+	}
 
 	m := e.want(e.do(http.MethodPost, "/models", `{"name":"m1","reference":"r/m:1","memory_mb":1024}`), http.StatusCreated)
 	model, _ := m["id"].(string)
@@ -324,7 +329,7 @@ func TestNodesAndDeployments(t *testing.T) {
 	e.want(e.do(http.MethodPost, "/deployments", `{"model_id":"`+model+`"}`), http.StatusUnprocessableEntity)
 	d := e.want(e.do(http.MethodPost, "/deployments", `{"model_id":"`+model+`","cluster":"c1","node":"good"}`), http.StatusCreated)
 	id, _ := d["id"].(string)
-	if d["state"] != "pending" || d["model_name"] != "m1" {
+	if d["state"] != "pending" || d["model_name"] != "m1" || d["phase"] != "creating" || d["phase_since"] == float64(0) {
 		t.Fatalf("deployment = %v", d)
 	}
 	list := e.want(e.do(http.MethodGet, "/deployments", ""), http.StatusOK)
@@ -342,6 +347,37 @@ func TestNodesAndDeployments(t *testing.T) {
 		t.Fatalf("after delete = %v", got)
 	}
 	e.want(e.do(http.MethodDelete, "/deployments/d_missing", ""), http.StatusNotFound)
+}
+
+func TestCreateDeploymentRefusedWhileNodeDrains(t *testing.T) {
+	e := newEnv(t, nil)
+	m := e.want(e.do(http.MethodPost, "/models", `{"name":"m1","reference":"r/m:1","memory_mb":1024}`), http.StatusCreated)
+	model, _ := m["id"].(string)
+	// What removing a downloading deployment leaves behind; the loop that
+	// gets a deployment there does not run in these tests.
+	until := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := e.db.ExecContext(t.Context(),
+		`INSERT INTO node_drains (cluster_name, node_name, reference, model_name, deployment_id, until)
+		 VALUES ('c1', 'good', 'r/m:1', 'm1', 'd_old', ?)`, until); err != nil {
+		t.Fatal(err)
+	}
+
+	body := e.want(e.do(http.MethodPost, "/deployments", `{"model_id":"`+model+`","cluster":"c1","node":"good"}`), http.StatusConflict)
+	msg, _ := obj(body["error"])["message"].(string)
+	if errCode(body) != "conflict" || !strings.Contains(msg, "still downloading on node good") {
+		t.Fatalf("create = %v", body)
+	}
+	nodes := e.want(e.do(http.MethodGet, "/nodes", ""), http.StatusOK)
+	drains := arr(nodes["drains"])
+	if len(drains) != 1 {
+		t.Fatalf("drains = %v", nodes["drains"])
+	}
+	want := map[string]any{"cluster": "c1", "node": "good", "reference": "r/m:1", "model_name": "m1", "until": float64(until)}
+	for k, v := range want {
+		if obj(drains[0])[k] != v {
+			t.Errorf("drain %s = %v, want %v", k, obj(drains[0])[k], v)
+		}
+	}
 }
 
 func TestKeys(t *testing.T) {
@@ -519,4 +555,35 @@ func TestPlaygroundReachesGateway(t *testing.T) {
 	if body := e.want(e.do(http.MethodPost, "/playground/systemone", `{}`), http.StatusOK); body["answered_by"] != "systemone" {
 		t.Fatalf("systemone body = %v", body)
 	}
+}
+
+type fakeCatalog struct{ err error }
+
+func (f fakeCatalog) List(context.Context) ([]catalog.Entry, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return []catalog.Entry{{Name: "qwen", Reference: "ghcr.io/acme/models/qwen:v1", UseCases: []string{catalog.UseChat}}}, nil
+}
+
+func TestCatalog(t *testing.T) {
+	e := newEnv(t, nil)
+	body := e.want(e.do(http.MethodGet, "/catalog", ""), http.StatusOK)
+	if models, ok := body["models"].([]any); !ok || len(models) != 0 {
+		t.Errorf("without a catalog: %v, want an empty list", body)
+	}
+
+	e.rebuild(func(o *Options) { o.Catalog = fakeCatalog{} })
+	body = e.want(e.do(http.MethodGet, "/catalog", ""), http.StatusOK)
+	models, _ := body["models"].([]any)
+	var first map[string]any
+	if len(models) == 1 {
+		first, _ = models[0].(map[string]any)
+	}
+	if first["reference"] != "ghcr.io/acme/models/qwen:v1" {
+		t.Errorf("catalog = %v", body)
+	}
+
+	e.rebuild(func(o *Options) { o.Catalog = fakeCatalog{err: httpx.Unavailable("github down")} })
+	e.want(e.do(http.MethodGet, "/catalog", ""), http.StatusServiceUnavailable)
 }

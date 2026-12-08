@@ -189,10 +189,17 @@ you type their names.
 
 ## Models page
 
+"Add model" first shows the catalog: the chat and decision models of
+[oakestra-modelpack-models](https://github.com/robertjndw/oakestra-modelpack-models) (set by
+`OOA_CATALOG_REPO`), each with its use cases, download size, the memory and GPU a node needs, its
+context length and license. A decision model is added with Serves set to Decisions. The list is read from GitHub and the model registry and cached for an
+hour; a model whose build has not been published yet is left out. "Add" opens the dialog filled in
+for that model, and "Add your own" opens it empty.
+
 | Field | Meaning |
 |---|---|
 | Name | The value clients pass as `model`. Unique; `auto` is reserved. Also the name the engine serves. |
-| ModelPack reference | OCI reference of the model, passed to the CSI driver. |
+| ModelPack reference | OCI reference of the model, passed to the CSI driver. Saving checks the registry: a reference that does not exist or is not a ModelPack model is refused. A private repository or an unreachable registry only logs a warning, since the node may hold credentials the addon lacks. |
 | Engine image | Container image of the engine. Empty means `OOA_DEFAULT_ENGINE_IMAGE` (vLLM). A short Docker Hub name such as `vllm/vllm-openai` is sent to Oakestra as `docker.io/vllm/vllm-openai`, because the node engine's containerd does not add the registry itself. |
 | Extra engine arguments | One per line, appended to the engine command. |
 | Command override | Optional argv, one element per line, for engines other than vLLM. |
@@ -210,20 +217,32 @@ deleted once its deployments are removed.
 
 ## Deployment states
 
-| State | Meaning |
-|---|---|
-| `pending` | Row created. The addon creates (or adopts) the Oakestra service and deploys an instance. |
-| `scheduling` | Waiting for Oakestra to report the instance RUNNING. This includes the model pull. Times out after `OOA_SCHEDULE_TIMEOUT`. |
-| `starting` | The container runs; waiting for `/health` and `/v1/models`. Times out after `OOA_STARTUP_TIMEOUT`. |
-| `ready` | Serving. Probed every tick; three failures in a row make it `unhealthy`. |
-| `unhealthy` | Not routed. Becomes `ready` again on the first successful probe. |
-| `failed` | Stays until you act. The error is shown. |
-| `deleting` | The Oakestra service is being deleted, then the row. |
+| State | Phase | Meaning |
+|---|---|---|
+| `pending` | `creating` | Row created. The addon creates (or adopts) the Oakestra service and deploys an instance. |
+| `scheduling` | `placing` | Oakestra is choosing the cluster and node (`REQUESTED`, `CLUSTER_SCHEDULED`). |
+| | `sending` | The instance was handed to the node (`NODE_SCHEDULED`). |
+| | `downloading` | The node pulls the engine image, downloads the model and creates the container (`INSTANTIATION`). Oakestra reports no progress for this, and it is usually the longest step. The whole `scheduling` state times out after `OOA_SCHEDULE_TIMEOUT`. |
+| `starting` | `loading` | The container runs and the engine loads the model; waiting for `/health` and `/v1/models`. Times out after `OOA_STARTUP_TIMEOUT`. |
+| `ready` | | Serving. Probed every tick; three failures in a row make it `unhealthy`. |
+| `unhealthy` | | Not routed. Becomes `ready` again on the first successful probe. |
+| `failed` | | Stays until you act. The error is shown. |
+| `deleting` | `stopping` | The Oakestra service is being deleted, then the row. |
+
+The UI shows the phase and how long it has lasted. The admin API returns it as `phase` and
+`phase_since` (unix ms) on each deployment.
 
 Retry is only offered for failed deployments. It clears the error and starts again from `pending`.
 Remove deletes the Oakestra service and then the deployment, in any state. Nothing is ever removed
 because a node vanished from a listing; if the node is gone, the deployment fails or turns unhealthy
 and waits for you.
+
+Removing a deployment while it is `sending` or `downloading` does not stop the download: the
+Oakestra node engine cannot cancel a model mount in progress, so the node keeps downloading until
+the mount finishes or fails. To avoid a second copy downloading alongside it, placing the same
+model reference on that node again is refused (HTTP 409) for `OOA_SCHEDULE_TIMEOUT` after the
+removal. Other nodes and other models are not affected, and deleting and re-creating the model does
+not lift the block. The placement page shows these nodes with the time the block ends.
 
 ## Configuration
 
@@ -246,6 +265,8 @@ All variables are optional except the service account. Durations use Go syntax (
 | `OOA_APP_NS` | `ooa` | Namespace of that application. Same pattern. |
 | `OOA_ENGINE_PORT_RANGE` | `18000-18999` | Host ports engines are published on, per node IP. |
 | `OOA_DEFAULT_ENGINE_IMAGE` | `docker.io/vllm/vllm-openai:v0.34.0` | Prefilled engine image. Pinned because the default argv is written against that vLLM. |
+| `OOA_CATALOG_REPO` | `robertjndw/oakestra-modelpack-models` | GitHub repository (`owner/name`) whose `models/*.yaml` the Models page offers as ready-made models. Empty turns the catalog off. |
+| `OOA_CATALOG_REF` | `main` | Branch, tag or commit of that repository. |
 | `OOA_MODEL_CSI_DRIVER` | `model.csi.modelpack.org` | CSI driver name. Must equal the name the driver reports on the nodes. |
 | `OOA_MODEL_CSI_REF_KEY` | `model.csi.modelpack.org/reference` | Volume attribute that carries the OCI reference. |
 | `OOA_MODEL_MOUNT_PATH` | `/model` | Where the model appears inside the engine. Absolute path. |

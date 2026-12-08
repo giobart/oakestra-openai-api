@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path"
 	"strings"
@@ -95,27 +96,66 @@ type modelConfig struct {
 	} `json:"config"`
 }
 
-// Inspect reads the artifact at reference. Errors are httpx errors whose
-// messages say what to do about them.
-func (c *Client) Inspect(ctx context.Context, reference string) (Info, error) {
+// Reasons for the details.reason field of the errors Inspect and Check
+// return; the dashboard maps them to messages and to whether saving anyway
+// makes sense.
+const (
+	ReasonInvalidReference = "invalid_reference"
+	ReasonNotFound         = "not_found"
+	ReasonPrivate          = "private"
+	ReasonNotModelPack     = "not_modelpack"
+	ReasonUnreachable      = "unreachable"
+)
+
+func withReason(e *httpx.Error, reason string, cause error) *httpx.Error {
+	e.Details = map[string]string{"reason": reason}
+	return e.Wrap(cause)
+}
+
+// Check reports whether reference names a ModelPack artifact. It reads the
+// manifest only, so it is cheap enough to run when a model is saved. Errors
+// are those of Inspect.
+func (c *Client) Check(ctx context.Context, reference string) error {
+	_, _, err := c.fetchManifest(ctx, reference)
+	return err
+}
+
+// fetchManifest parses reference, reads its manifest and verifies that the
+// artifact is a ModelPack model.
+func (c *Client) fetchManifest(ctx context.Context, reference string) (*session, manifest, error) {
 	ref, err := ParseReference(reference)
 	if err != nil {
-		return Info{}, httpx.Unprocessable("%v", err)
+		return nil, manifest{}, withReason(httpx.Unprocessable("%v", err), ReasonInvalidReference,
+			fmt.Errorf("%w: %w", ErrInvalidReference, err))
 	}
 	s := &session{http: c.http, ref: ref}
 
 	raw, err := s.get(ctx, "manifests/"+ref.Ref, manifestAccept, manifestLimit)
 	if err != nil {
-		return Info{}, registryError(ref, "the manifest", err)
+		return nil, manifest{}, registryError(ref, "the manifest", err)
 	}
 	var m manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return Info{}, httpx.Unprocessable("%s/%s:%s has no readable OCI manifest", ref.Host, ref.Repository, ref.Ref).Wrap(err)
+		return nil, manifest{}, withReason(
+			httpx.Unprocessable("%s/%s:%s has no readable OCI manifest", ref.Host, ref.Repository, ref.Ref),
+			ReasonNotModelPack, fmt.Errorf("%w: %w", ErrNotModelPack, err))
 	}
 	if m.Config.MediaType != mediaTypeModelConfig {
-		return Info{}, httpx.Unprocessable(
-			"%s is not a ModelPack model; package the model with modctl", reference)
+		return nil, manifest{}, withReason(
+			httpx.Unprocessable("%s is not a ModelPack model; package the model with modctl", reference),
+			ReasonNotModelPack, ErrNotModelPack)
 	}
+	return s, m, nil
+}
+
+// Inspect reads the artifact at reference. Errors are httpx errors whose
+// messages say what to do about them and whose details.reason says why.
+func (c *Client) Inspect(ctx context.Context, reference string) (Info, error) {
+	s, m, err := c.fetchManifest(ctx, reference)
+	if err != nil {
+		return Info{}, err
+	}
+	ref := s.ref
 
 	info := Info{Repository: path.Base(ref.Repository)}
 	files := map[string]descriptor{}
@@ -209,18 +249,21 @@ func depth(p string) int { return strings.Count(path.Clean(p), "/") }
 func registryError(ref Reference, what string, err error) error {
 	name := ref.Host + "/" + ref.Repository + ":" + ref.Ref
 	switch {
-	case errors.Is(err, errNotFound):
-		return httpx.Unprocessable("%s does not exist in the registry; check the name and tag", name).Wrap(err)
-	case errors.Is(err, errDenied):
+	case errors.Is(err, ErrNotFound):
+		return withReason(httpx.Unprocessable("%s does not exist in the registry; check the name and tag", name),
+			ReasonNotFound, err)
+	case errors.Is(err, ErrDenied):
 		// Registries such as ghcr.io deny rather than 404 a missing
 		// repository, since it might be a private one.
-		return httpx.Unprocessable(
-			"%s does not exist or is private; the addon reads public models only, so check the name or set memory and GPUs yourself", name).Wrap(err)
+		return withReason(httpx.Unprocessable(
+			"%s does not exist or is private; the addon reads public models only, so check the name or set memory and GPUs yourself", name),
+			ReasonPrivate, err)
 	default:
+		cause := fmt.Errorf("%w: %w", ErrUnreachable, err)
 		if _, ok := errors.AsType[tooLarge](err); ok {
-			return httpx.Unprocessable("%s of %s is too large to inspect", what, name).Wrap(err)
+			return withReason(httpx.Unprocessable("%s of %s is too large to inspect", what, name), ReasonUnreachable, cause)
 		}
-		return httpx.Unavailable("cannot reach the registry for %s: %v", name, err).Wrap(err)
+		return withReason(httpx.Unavailable("cannot reach the registry for %s: %v", name, err), ReasonUnreachable, cause)
 	}
 }
 

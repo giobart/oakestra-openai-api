@@ -42,7 +42,8 @@ internal/store        SQLite, migrations, settings (keys listed in settings.go)
 internal/httpx        JSON helpers, error envelope, middleware, Serve
 internal/oakestra     Oakestra client, SLA builder, oakestratest fake
 internal/modelpack    reads ModelPack artifacts from their OCI registry; registry facts in doc.go
-internal/deploy       owns tables models and deployments; lifecycle loop, port allocation
+internal/catalog      ready-made models, read live from the oakestra-modelpack-models repo; facts in doc.go
+internal/deploy       owns tables models, deployments and node_drains; lifecycle loop, port allocation
 internal/scheduler    Strategy, registry, least-inflight; stdlib only
 internal/gateway      owns table usage; /v1 proxy; endpoint table fed by SetEndpoints
 internal/auth         owns tables api_keys and user_access; access policy, quotas, token introspection
@@ -50,8 +51,8 @@ internal/api          admin REST handlers (/admin/v1)
 frontend/addon        UI addon
 ```
 
-Import direction: `cmd -> api -> {deploy, gateway, auth, scheduler} -> {oakestra, modelpack, store,
-httpx, config}`. Rules that follow from it:
+Import direction: `cmd -> api -> {deploy, gateway, auth, scheduler, catalog} -> {oakestra, modelpack,
+store, httpx, config}`. Rules that follow from it:
 
 - Only `internal/oakestra` builds requests to Oakestra.
 - `gateway` never imports `deploy`; `cmd` wires `deploy.Manager.OnChange` to

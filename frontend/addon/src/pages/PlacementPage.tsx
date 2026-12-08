@@ -33,7 +33,9 @@ import {
 import { baseUrl } from '../lib';
 import {
   assign,
+  drainsOn,
   EMPTY_PLAN,
+  lingeringRemovals,
   planSize,
   prune,
   restore,
@@ -42,7 +44,7 @@ import {
   unassign,
   type Plan,
 } from '../placement-plan';
-import type { Model, Node } from '../types';
+import type { Deployment, Drain, Model, Node } from '../types';
 import { Canvas } from './Canvas';
 import {
   BoardContext,
@@ -191,11 +193,13 @@ function BoardBox({ box, children }: { box: Box; children: React.ReactNode }) {
 /** Only shown while there is something to apply. */
 function ApplyBar({
   plan,
+  lingering,
   applying,
   onApply,
   onDiscard,
 }: {
   plan: Plan;
+  lingering: readonly Deployment[];
   applying: boolean;
   onApply: () => void;
   onDiscard: () => void;
@@ -218,10 +222,12 @@ function ApplyBar({
       <p role="status" className="oai:sr-only">
         {summary}
       </p>
+      {/* At the top because the canvas keeps the wheel for panning, so the page cannot be
+          scrolled to reach a bar at the bottom of a board taller than the window. */}
       <div
         inert={!visible}
-        className={`oai:absolute oai:bottom-4 oai:left-1/2 oai:-translate-x-1/2 oai:transition-[opacity,translate] oai:duration-200 ${
-          visible ? 'oai:pointer-events-auto' : 'oai:pointer-events-none oai:translate-y-3 oai:opacity-0'
+        className={`oai:absolute oai:top-4 oai:left-1/2 oai:-translate-x-1/2 oai:transition-[opacity,translate] oai:duration-200 ${
+          visible ? 'oai:pointer-events-auto' : 'oai:pointer-events-none oai:-translate-y-3 oai:opacity-0'
         }`}
       >
         <div className={`${FLOATING} oai:flex oai:items-center oai:gap-3 oai:py-1.5 oai:pr-1.5 oai:pl-4`}>
@@ -245,6 +251,20 @@ function ApplyBar({
             </Button>
           </span>
         </div>
+        {lingering.length > 0 ? (
+          <p
+            role="alert"
+            className={`${FLOATING} oai:mt-2 oai:flex oai:max-w-md oai:items-start oai:gap-2 oai:px-3 oai:py-2 oai:text-xs oai:text-muted-foreground`}
+          >
+            <TriangleAlertIcon aria-hidden className="oai:mt-0.5 oai:size-3.5 oai:shrink-0 oai:text-warning" />
+            <span>
+              {lingering.map((d) => d.model_name).join(', ')}{' '}
+              {lingering.length === 1 ? 'is' : 'are'} still downloading. The node keeps downloading
+              until it finishes or times out, and the model cannot be placed on that node again
+              until then.
+            </span>
+          </p>
+        ) : null}
       </div>
     </>
   );
@@ -265,6 +285,7 @@ export function PlacementPage() {
   const models = useMemo(() => modelsQuery.data ?? [], [modelsQuery.data]);
   const deployments = useMemo(() => deploymentsQuery.data ?? [], [deploymentsQuery.data]);
   const warnings = nodesQuery.data?.warnings ?? [];
+  const drains = useMemo<Drain[]>(() => nodesQuery.data?.drains ?? [], [nodesQuery.data]);
 
   // The data refreshes underneath the plan; entries that lost their subject are dropped.
   useEffect(() => {
@@ -289,8 +310,13 @@ export function PlacementPage() {
     return counts;
   }, [slots]);
   const layout = useMemo(
-    () => layoutBoard(nodes, (node) => slotsOfNode(node).length),
-    [nodes, slotsOfNode],
+    () =>
+      layoutBoard(
+        nodes,
+        (node) => slotsOfNode(node).length,
+        (node) => drainsOn(node, drains).length,
+      ),
+    [nodes, slotsOfNode, drains],
   );
   const routes = useMemo(
     () =>
@@ -311,6 +337,7 @@ export function PlacementPage() {
       models,
       drag,
       slotsOn: slotsOfNode,
+      drainsOn: (node) => drainsOn(node, drains),
       onDrop: (target) => {
         if (!drag) return;
         const lifted = drag.from ? unassign(plan, drag.from.slot, drag.from.node) : plan;
@@ -323,7 +350,7 @@ export function PlacementPage() {
       onUnassign: (node, slot) => setPlan(unassign(plan, slot, node)),
       onRestore: (deployment) => setPlan(restore(plan, deployment.id)),
     }),
-    [editable, drag, deployments, models, plan, slotsOfNode],
+    [editable, drag, deployments, drains, models, plan, slotsOfNode],
   );
   const placed = (model: Model) => placedCounts.get(model.id) ?? 0;
 
@@ -410,6 +437,7 @@ export function PlacementPage() {
                     {admin ? (
                       <ApplyBar
                         plan={plan}
+                        lingering={lingeringRemovals(plan, deployments)}
                         applying={applying}
                         onApply={() => void apply()}
                         onDiscard={() => setPlan(EMPTY_PLAN)}

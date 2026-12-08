@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
@@ -46,6 +47,7 @@ type flags struct {
 	spawnEngines bool
 	engineBind   string
 	publicURL    string
+	stageDelay   time.Duration
 }
 
 // parseFlags reads args with defaults taken from the environment through
@@ -71,6 +73,8 @@ func parseFlags(args []string, lookup func(string) (string, bool)) (flags, error
 	fs.BoolVar(&f.spawnEngines, "spawn-engines", true, "start a fake OpenAI engine on <engine-bind>:<host port> for every deployed instance")
 	fs.StringVar(&f.engineBind, "engine-bind", "127.0.0.1", "address spawned engines listen on; 0.0.0.0 in containers")
 	fs.StringVar(&f.publicURL, "public-url", "", "base URL the server reaches this fake at, for the printed settings")
+	fs.DurationVar(&f.stageDelay, "stage-delay", 3*time.Second,
+		"how long a new instance stays NODE_SCHEDULED and then INSTANTIATION before it runs; 0 starts it at once")
 
 	var envErrs []error
 	fs.VisitAll(func(fl *flag.Flag) {
@@ -103,6 +107,8 @@ func parseFlags(args []string, lookup func(string) (string, bool)) (flags, error
 		return flags{}, errors.New("-user and -password go together")
 	case f.nodeIP == "":
 		return flags{}, errors.New("-node-ip is empty")
+	case f.stageDelay < 0:
+		return flags{}, errors.New("-stage-delay must not be negative")
 	}
 	// A typo here would silently give every node the driver, which defeats
 	// the point of the flag.
@@ -132,7 +138,8 @@ func run(args []string) error {
 	defer closeEngines()
 
 	logger.Info("starting ooa-fakeoak", "listen", f.listen, "clusters", f.clusters, "nodes", f.nodes,
-		"node_ip", f.nodeIP, "no_modelpack", f.noModelpack, "spawn_engines", f.spawnEngines, "engine_bind", f.engineBind)
+		"node_ip", f.nodeIP, "no_modelpack", f.noModelpack, "spawn_engines", f.spawnEngines, "engine_bind", f.engineBind,
+		"stage_delay", f.stageDelay)
 	logSettings(logger, f)
 	return httpx.Serve(ctx, f.listen, h)
 }
@@ -140,7 +147,7 @@ func run(args []string) error {
 // newHandler builds the seeded fake with its admin API. The returned func
 // stops every spawned engine.
 func newHandler(f flags, logger *slog.Logger) (http.Handler, func(), error) {
-	opts := oakestratest.Options{Logger: logger}
+	opts := oakestratest.Options{Logger: logger, StageDelay: f.stageDelay}
 	if f.user != "" {
 		opts.Users = map[string]string{f.user: f.password}
 	}

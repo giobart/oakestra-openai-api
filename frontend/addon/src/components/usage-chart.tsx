@@ -27,6 +27,7 @@ export const GROUP_NAMES: Record<UsageGroupBy, string> = {
   model: 'model',
   node: 'node',
   user: 'user',
+  type: 'type',
 };
 
 const dayHour = new Intl.DateTimeFormat(undefined, {

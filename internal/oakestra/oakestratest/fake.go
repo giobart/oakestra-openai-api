@@ -37,6 +37,13 @@ type Options struct {
 	// OnUndeploy runs for every instance that goes away: undeployed,
 	// deleted with its service, or lost with its node.
 	OnUndeploy func(d Deployment)
+	// StageDelay is how long a new instance stays NODE_SCHEDULED and then
+	// INSTANTIATION before OnDeploy runs and it turns RUNNING, the way a
+	// node reports pulling the image and mounting the model. With a delay
+	// the deploy request answers at once and the instance walks on in the
+	// background, like the real system manager. Zero (the default) places
+	// it within the deploy request, so tests see RUNNING right after it.
+	StageDelay time.Duration
 	// Logger defaults to a discarding logger.
 	Logger *slog.Logger
 }
@@ -455,6 +462,23 @@ func (f *Fake) Service(id string) (ServiceView, bool) {
 		return ServiceView{}, false
 	}
 	return cloneView(s.view), true
+}
+
+// SetInstanceStatus sets the status and detail of the service's latest
+// instance, and of the service, so tests can hold an instance in any step.
+// It runs no callbacks.
+func (f *Fake) SetInstanceStatus(serviceID, status, detail string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.services[serviceID]
+	if !ok || len(s.view.InstanceList) == 0 {
+		return fmt.Errorf("oakestratest: service %q has no instance", serviceID)
+	}
+	inst := &s.view.InstanceList[len(s.view.InstanceList)-1]
+	inst.Status, inst.StatusDetail = status, detail
+	inst.LastModified = oakestra.Timestamp{Time: f.opts.Now().UTC()}
+	s.view.Status, s.view.StatusDetail = status, detail
+	return nil
 }
 
 // Fail adds a failure rule. Rules are checked in the order added.

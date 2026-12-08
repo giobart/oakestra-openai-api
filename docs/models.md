@@ -79,6 +79,9 @@ gateway proxies two routes:
 | `POST /v1/decisions` | 0.33 or newer | an `input` string plus `questions`, an array of named questions |
 
 Both are plain JSON without streaming. The default engine image is vLLM 0.34, which serves both.
+Only generative models (Qwen3, Gemma 4 and the like) answer `/v1/decisions`. Dedicated decision
+checkpoints such as Decision 3.0 or Clef only answer `/v1/systemone`; vLLM returns 501 for them on
+`/v1/decisions`.
 
 **Capabilities.** A model's "Serves" field (`capabilities` in the admin API) lists `chat` and/or
 `decisions`. The default is chat only, and it is locked while the model has deployments. Plain
@@ -91,8 +94,11 @@ the route, and `/v1/models` shows each model's `capabilities`.
 For a model that serves decisions, the addon appends `--logprobs-mode=raw_logprobs` when the engine
 runs `vllm serve` (the default command or an override that starts with it) and neither the command
 nor the extra arguments set `--logprobs-mode`. With any other command, pass the flag yourself.
-Ticking Decisions in the model dialog also adds `--enable-prefix-caching`, because questions about
-the same state share a long prefix.
+Do not add `--enable-prefix-caching`: vLLM already turns it on for generative models, and Decision
+3.0 is served as a pooling model that does not support it, so forcing it on can give wrong answers.
+
+Decision 3.0 and Clef build a fixed prompt and answer 400 to a top-level `instructions` field.
+Put the context in `state` or in each question's `instructions` instead.
 
 Usage and quotas count the response's `input_tokens` and `output_tokens` as prompt and completion
 tokens.

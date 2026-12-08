@@ -10,8 +10,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
 
@@ -96,6 +98,49 @@ type ModelPatch struct {
 	Capabilities  *[]string          `json:"capabilities,omitempty"`
 }
 
+// referenceCheckTimeout bounds the registry call made while saving a model.
+const referenceCheckTimeout = 15 * time.Second
+
+// ReferenceChecker verifies that an OCI reference names a ModelPack model.
+// It returns errors that wrap the modelpack sentinels.
+type ReferenceChecker interface {
+	Check(ctx context.Context, ref string) error
+}
+
+// checkReference refuses a reference that provably is not a usable model.
+// Anything else (private, registry down, odd answer) saves anyway: the CSI
+// driver on the node may hold credentials the addon lacks, and a registry
+// outage must not block editing models.
+func (m *Manager) checkReference(ctx context.Context, ref string) error {
+	if m.refs == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, referenceCheckTimeout)
+	defer cancel()
+	err := m.refs.Check(ctx, ref)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, modelpack.ErrInvalidReference), errors.Is(err, modelpack.ErrNotFound), errors.Is(err, modelpack.ErrNotModelPack):
+		msg := referenceMessage(err)
+		e := httpx.Unprocessable("invalid model: reference %s", msg).Wrap(err)
+		e.Details = map[string]string{"reference": msg}
+		return e
+	default:
+		m.log.Warn("model reference not verified, saving anyway", "reference", ref, "err", err)
+		return nil
+	}
+}
+
+// referenceMessage prefers the registry error's own message, which says
+// what to do about the problem.
+func referenceMessage(err error) string {
+	if he, ok := errors.AsType[*httpx.Error](err); ok {
+		return he.Message
+	}
+	return err.Error()
+}
+
 // CreateModel validates in and stores it as a new model.
 func (m *Manager) CreateModel(ctx context.Context, in ModelInput) (Model, error) {
 	now := store.Millis(m.now())
@@ -117,6 +162,9 @@ func (m *Manager) CreateModel(ctx context.Context, in ModelInput) (Model, error)
 	}
 	m.normalize(&mod)
 	if err := validateModel(mod); err != nil {
+		return Model{}, err
+	}
+	if err := m.checkReference(ctx, mod.Reference); err != nil {
 		return Model{}, err
 	}
 	cols, err := modelColumns(mod)
@@ -171,6 +219,27 @@ func (m *Manager) ListModels(ctx context.Context) ([]Model, error) {
 // locked fields is accepted for a deployed model, so a form that always
 // sends every field still works.
 func (m *Manager) UpdateModel(ctx context.Context, id string, p ModelPatch) (Model, error) {
+	// The registry call stays outside the transaction, which holds the
+	// database's only writer. The transaction re-reads the model, so a
+	// reference changed in between is checked again below.
+	var checked string
+	if p.Reference != nil && m.refs != nil {
+		cur, err := m.GetModel(ctx, id)
+		if err != nil {
+			return Model{}, err
+		}
+		next := applyPatch(cur, p)
+		m.normalize(&next)
+		if err := validateModel(next); err != nil {
+			return Model{}, err
+		}
+		if next.Reference != cur.Reference {
+			if err := m.checkReference(ctx, next.Reference); err != nil {
+				return Model{}, err
+			}
+			checked = next.Reference
+		}
+	}
 	var out Model
 	err := m.db.Tx(ctx, func(tx *sql.Tx) error {
 		cur, err := getModel(ctx, tx, `WHERE id = ?`, id)
@@ -181,6 +250,9 @@ func (m *Manager) UpdateModel(ctx context.Context, id string, p ModelPatch) (Mod
 		m.normalize(&next)
 		if err := validateModel(next); err != nil {
 			return err
+		}
+		if m.refs != nil && next.Reference != cur.Reference && next.Reference != checked {
+			return httpx.Conflict("model %q changed while it was being updated; try again", cur.Name)
 		}
 		if !sameEngine(cur, next) {
 			n, err := countDeployments(ctx, tx, id)

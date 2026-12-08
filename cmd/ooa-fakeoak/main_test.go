@@ -40,7 +40,9 @@ type stack struct {
 
 func newStack(t *testing.T, args ...string) *stack {
 	t.Helper()
-	f, err := parseFlags(args, noEnv)
+	// Instances start within the deploy request unless a test asks for
+	// the staged walk.
+	f, err := parseFlags(append([]string{"-stage-delay=0"}, args...), noEnv)
 	if err != nil {
 		t.Fatal(err)
 	}

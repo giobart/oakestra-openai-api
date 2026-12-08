@@ -1,6 +1,6 @@
-// Package deploy owns models and deployments: the models and deployments
-// tables, the node listing used for manual placement, and the loop that
-// walks each deployment through Oakestra until its engine answers.
+// Package deploy owns models and deployments: the models, deployments and
+// node_drains tables, the node listing used for manual placement, and the
+// loop that walks each deployment through Oakestra until its engine answers.
 //
 // It is deliberately not a reconciler. Every deployment row carries its
 // own state, and each tick of the loop runs one idempotent step per row:
@@ -12,6 +12,28 @@
 //	unhealthy   probe; the first success makes it ready again
 //	failed      untouched until Retry or Delete
 //	deleting    delete the service, then the row
+//
+// Each row also carries a phase for the UI (Phase), which the lifecycle
+// never reads. Every state but scheduling has one fixed phase: pending is
+// creating, starting is loading, deleting is stopping, and ready,
+// unhealthy and failed have none. Scheduling takes its phase from the
+// status Oakestra reports for the instance on each tick: placing while a
+// cluster and node are chosen (REQUESTED, CLUSTER_SCHEDULED or no instance
+// yet), sending once it is handed to the node (NODE_SCHEDULED), and
+// downloading while the node pulls the image, the CSI driver fetches the
+// model and the container is created (INSTANTIATION, CREATING, CREATED).
+// phase_since only moves when the phase changes.
+//
+// Removing a deployment does not stop a download already under way: the
+// node engine cannot cancel a CSI mount in progress, so the node keeps
+// fetching the weights until the mount ends. DeleteDeployment therefore
+// records a drain (Drain, table node_drains) for the node and the model
+// reference when the phase was sending or downloading, lasting
+// OOA_SCHEDULE_TIMEOUT. While it lasts CreateDeployment refuses that
+// reference on that node with a 409, so two copies do not download at
+// once. Drains are keyed by reference, so deleting and re-creating the
+// model does not lift one; the node list carries the current drains, and
+// the loop deletes the ended ones.
 //
 // A failed deployment is never retried on its own and nothing is placed
 // automatically. A transient Oakestra error leaves the row in its state with

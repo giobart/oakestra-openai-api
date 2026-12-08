@@ -203,14 +203,14 @@ func TestAggregate(t *testing.T) {
 	from := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
 	at := func(h int, m time.Duration) time.Time { return from.Add(time.Duration(h)*time.Hour + m) }
 	writeUsage(t, s,
-		Usage{Time: at(0, 1), Source: SourceAPIKey, APIKeyID: "k1", Model: "auto", ServedModel: "llama",
+		Usage{Time: at(0, 1), Source: SourceAPIKey, APIKeyID: "k1", Endpoint: APIChat, Model: "auto", ServedModel: "llama",
 			Cluster: "c1", Node: "n1", Status: 200, PromptTokens: 10, CompletionTokens: 5, TTFT: 100 * time.Millisecond,
 			Duration: 500 * time.Millisecond},
-		Usage{Time: at(1, 1), Source: SourceAPIKey, APIKeyID: "k2", Model: "qwen", ServedModel: "qwen",
+		Usage{Time: at(1, 1), Source: SourceAPIKey, APIKeyID: "k2", Endpoint: APISystemOne, Model: "qwen", ServedModel: "qwen",
 			Cluster: "c1", Node: "n2", Status: 200, PromptTokens: 1, CompletionTokens: 1, TTFT: 300 * time.Millisecond,
 			Duration: 1500 * time.Millisecond},
 		// Failed, so its tokens and time stay out of OutputTPS.
-		Usage{Time: at(1, 2), Source: SourcePlayground, Model: "qwen", Status: 503, CompletionTokens: 4,
+		Usage{Time: at(1, 2), Source: SourcePlayground, Endpoint: APIDecisions, Model: "qwen", Status: 503, CompletionTokens: 4,
 			Duration: 10 * time.Second},
 		// Outside the window on both ends.
 		Usage{Time: from.Add(-time.Minute), Source: SourceAPIKey, Model: "x", Status: 200, PromptTokens: 99},
@@ -254,6 +254,16 @@ func TestAggregate(t *testing.T) {
 	}
 	if !keys["c1/n1"] || !keys["c1/n2"] || !keys[""] {
 		t.Fatalf("node groups %+v", rep.Groups)
+	}
+
+	q.GroupBy = GroupType
+	rep, _ = s.Aggregate(t.Context(), q)
+	byType := map[string]int64{}
+	for _, g := range rep.Groups {
+		byType[g.Key] = g.Requests
+	}
+	if len(byType) != 2 || byType[CapabilityChat] != 1 || byType[CapabilityDecisions] != 2 {
+		t.Fatalf("type groups %+v", rep.Groups)
 	}
 
 	q.GroupBy, q.APIKeyID = GroupSource, "k2"

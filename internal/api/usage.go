@@ -148,6 +148,9 @@ func (a *API) usageLabels(ctx context.Context, groupBy string, groups []gateway.
 		labels[""] = "No engine"
 	case gateway.GroupUser:
 		labels[""] = "(none)"
+	case gateway.GroupType:
+		labels[gateway.CapabilityChat], labels[gateway.CapabilityDecisions] = "Chat", "Decisions"
+		labels[""] = "Other"
 	}
 	return labels
 }

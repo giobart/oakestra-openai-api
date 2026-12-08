@@ -15,6 +15,7 @@ import {
   BanIcon,
   BoxesIcon,
   CirclePlusIcon,
+  LoaderCircleIcon,
   MinusIcon,
   NetworkIcon,
   PlusIcon,
@@ -27,9 +28,16 @@ import {
 import { createContext, useContext, useState, type DragEvent } from 'react';
 
 import { useRetryDeployment } from '../api';
-import { DeploymentStateBadge, formatMb } from '../lib';
-import { capacity, dropBlocker, nodeBlocker, type Route, type Slot } from '../placement-plan';
-import type { Deployment, Model, Node } from '../types';
+import { DeploymentBadge, formatMb, PHASE_LABELS } from '../lib';
+import {
+  capacity,
+  dropBlocker,
+  formatClock,
+  nodeBlocker,
+  type Route,
+  type Slot,
+} from '../placement-plan';
+import type { Deployment, Drain, Model, Node } from '../types';
 import { Hint } from './Canvas';
 
 /** What is being dragged: a model from the palette, or one already sitting on a node. */
@@ -44,6 +52,7 @@ export interface Board {
   models: readonly Model[];
   drag: Drag | null;
   slotsOn: (node: Node) => Slot[];
+  drainsOn: (node: Node) => Drain[];
   onDrop: (node: Node) => void;
   /** The keyboard and menu path to the same result as dropping a palette model on `node`. */
   onPlace: (node: Node, model: Model) => void;
@@ -140,7 +149,10 @@ export function dragProps(enabled: boolean, label: string, onStart: () => void, 
 const CARD_WIDTH = 300;
 const CARD_BASE_HEIGHT = 108;
 const SLOT_HEIGHT = 42;
-const cardHeight = (slots: number) => CARD_BASE_HEIGHT + Math.max(slots, 1) * SLOT_HEIGHT;
+// Each drain note is one h-7 row below the slots, after a gap-3: 28 + 12.
+const DRAIN_HEIGHT = 40;
+const cardHeight = (slots: number, drains = 0) =>
+  CARD_BASE_HEIGHT + Math.max(slots, 1) * SLOT_HEIGHT + drains * DRAIN_HEIGHT;
 
 export const GRAB = 'oai:cursor-grab oai:active:cursor-grabbing';
 
@@ -181,14 +193,45 @@ export function DiffBadge({
   );
 }
 
+/**
+ * A slot is narrow, so the badge says the phase in one word and the tooltip carries the full
+ * phase and any error. It may shrink and clip, so a long label never pushes the slot's buttons
+ * out of the card.
+ */
+function DeployedBadge({ deployment }: { deployment: Deployment }) {
+  const badge = (
+    <span className="oai:flex oai:min-w-0 oai:overflow-hidden">
+      <DeploymentBadge deployment={deployment} short />
+    </span>
+  );
+  const hint = [deployment.phase ? PHASE_LABELS[deployment.phase] : '', deployment.error]
+    .filter(Boolean)
+    .join(': ');
+  if (!hint) return badge;
+  // A title attribute never reaches keyboard and touch users, so the hint gets a focusable
+  // trigger. Transient states can carry an error too (a problem the loop is retrying).
+  return (
+    <Hint label={hint}>
+      <button
+        type="button"
+        className="oai:flex oai:min-w-0 oai:cursor-help oai:rounded-sm oai:outline-none oai:focus-visible:ring-2 oai:focus-visible:ring-ring"
+      >
+        {badge}
+      </button>
+    </Hint>
+  );
+}
+
 function SlotChip({ node, slot }: { node: Node; slot: Slot }) {
   const board = useBoard();
   const retry = useRetryDeployment();
   const name = slot.kind === 'added' ? slot.model.name : slot.deployment.model_name;
   const removing = slot.kind === 'removing';
   const deployed = slot.kind === 'deployed' ? slot.deployment : null;
+  // The loop is already tearing it down; moving or removing it again would only confuse the plan.
+  const stopping = deployed?.state === 'deleting';
   // A deployment whose model was deleted cannot be moved, only removed.
-  const movable = board.admin && !removing && slot.model !== undefined;
+  const movable = board.admin && !removing && !stopping && slot.model !== undefined;
   const from = board.drag?.from;
   const lifted =
     from !== undefined &&
@@ -210,8 +253,9 @@ function SlotChip({ node, slot }: { node: Node; slot: Slot }) {
       {...dragProps(movable, name, () => board.onDragSlot(node, slot), board.onDragEnd)}
     >
       <Swatch modelId={slot.model?.id} className={`oai:size-2.5 ${removing ? 'oai:opacity-50' : ''}`} />
+      {/* min-w-16 keeps the name readable when a badge is long; the badge gives way instead. */}
       <span
-        className={`oai:min-w-0 oai:flex-1 oai:truncate oai:text-sm oai:font-medium ${
+        className={`oai:min-w-16 oai:flex-1 oai:truncate oai:text-sm oai:font-medium ${
           removing ? 'oai:text-muted-foreground oai:line-through' : ''
         }`}
       >
@@ -225,18 +269,10 @@ function SlotChip({ node, slot }: { node: Node; slot: Slot }) {
         >
           {slot.kind === 'added' ? 'new' : 'to remove'}
         </DiffBadge>
-      ) : deployed?.state === 'failed' && deployed.error ? (
-        // A title attribute never reaches keyboard and touch users, so the error gets a
-        // focusable trigger.
-        <Hint label={deployed.error}>
-          <button type="button" className="oai:shrink-0 oai:cursor-help oai:rounded-sm oai:outline-none oai:focus-visible:ring-2 oai:focus-visible:ring-ring">
-            <DeploymentStateBadge state="failed" />
-          </button>
-        </Hint>
       ) : deployed ? (
-        <DeploymentStateBadge state={deployed.state} />
+        <DeployedBadge deployment={deployed} />
       ) : null}
-      {board.admin ? (
+      {board.admin && !stopping ? (
         <span className="oai:flex oai:shrink-0 oai:items-center">
           {deployed?.state === 'failed' ? (
             <Hint label="Retry">
@@ -277,7 +313,15 @@ function SlotChip({ node, slot }: { node: Node; slot: Slot }) {
 }
 
 /** Same result as dragging from the palette, for keyboard users. */
-function AddModelMenu({ node, slots }: { node: Node; slots: readonly Slot[] }) {
+function AddModelMenu({
+  node,
+  slots,
+  drains,
+}: {
+  node: Node;
+  slots: readonly Slot[];
+  drains: readonly Drain[];
+}) {
   const board = useBoard();
   return (
     <DropdownMenu>
@@ -295,7 +339,7 @@ function AddModelMenu({ node, slots }: { node: Node; slots: readonly Slot[] }) {
           <DropdownMenuItem disabled>No models yet</DropdownMenuItem>
         ) : (
           board.models.map((model) => {
-            const refusal = dropBlocker(node, model, slots);
+            const refusal = dropBlocker(node, model, slots, drains);
             return (
               <DropdownMenuItem
                 key={model.id}
@@ -334,12 +378,13 @@ export function WorkerCard({ node }: { node: Node }) {
   const board = useBoard();
   const { drag } = board;
   const slots = board.slotsOn(node);
+  const drains = board.drainsOn(node);
   const left = capacity(node, slots);
   const blocked = nodeBlocker(node);
   // Dragging a model within its own node changes nothing, so the node is not a target then.
   const home = drag?.from?.node === node;
   const dragging = drag !== null && !home;
-  const refusal = dragging ? dropBlocker(node, drag.model, slots) : null;
+  const refusal = dragging ? dropBlocker(node, drag.model, slots, drains) : null;
   const accepts = dragging && refusal === null;
   const target = useDropTarget(accepts, () => board.onDrop(node));
 
@@ -370,7 +415,7 @@ export function WorkerCard({ node }: { node: Node }) {
             {node.active ? 'unavailable' : 'inactive'}
           </StatusBadge>
         ) : board.admin ? (
-          <AddModelMenu node={node} slots={slots} />
+          <AddModelMenu node={node} slots={slots} drains={drains} />
         ) : null}
       </div>
       {blocked ? (
@@ -400,6 +445,17 @@ export function WorkerCard({ node }: { node: Node }) {
           No models on this node
         </p>
       )}
+      {drains.map((drain) => (
+        <p
+          key={drain.reference}
+          className="oai:flex oai:h-7 oai:items-center oai:gap-2 oai:rounded-md oai:bg-warning/10 oai:px-2.5 oai:text-xs oai:leading-3.5 oai:text-muted-foreground"
+        >
+          <LoaderCircleIcon aria-hidden className="oai:size-3.5 oai:shrink-0 oai:animate-spin oai:text-warning" />
+          <span className="oai:line-clamp-2">
+            Still stopping {drain.model_name} here until {formatClock(drain.until)}
+          </span>
+        </p>
+      ))}
       {dragging && !blocked ? (
         // Sits over everything below the header (top-[54px] is half way through the gap under
         // the h-9 header), so the node stays identifiable and the card keeps its height. A
@@ -491,6 +547,7 @@ const GATEWAY_GAP = 72;
 export function layoutBoard(
   nodes: readonly Node[],
   slotCount: (node: Node) => number,
+  drainCount: (node: Node) => number = () => 0,
 ): { items: BoardItem[]; gateway: Box; width: number; height: number } {
   const clusters = new Map<string, Node[]>();
   for (const node of nodes) clusters.set(node.cluster, [...(clusters.get(node.cluster) ?? []), node]);
@@ -513,14 +570,14 @@ export function layoutBoard(
           x: cardX,
           y,
           width: CARD_WIDTH,
-          height: cardHeight(slotCount(node)),
+          height: cardHeight(slotCount(node), drainCount(node)),
           row: start / columns,
           // The strip left of a card is free in every row (frame padding or the gap between
           // columns), so a route to a lower row drops down there without crossing a card.
           gutterX: cardX - (column === 0 ? FRAME_PADDING : GAP) / 2,
         });
       });
-      y += Math.max(...row.map((node) => cardHeight(slotCount(node)))) + GAP;
+      y += Math.max(...row.map((node) => cardHeight(slotCount(node), drainCount(node)))) + GAP;
     }
     const width = 2 * FRAME_PADDING + columns * CARD_WIDTH + (columns - 1) * GAP;
     const height = y - GAP + FRAME_PADDING - top;

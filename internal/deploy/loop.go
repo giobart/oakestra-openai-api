@@ -59,12 +59,18 @@ func (m *Manager) tick(ctx context.Context) {
 			delete(m.probeFailures, id)
 		}
 	}
+	m.pruneDrains(ctx)
 	m.publish(ctx, false)
 }
 
 // step advances a deployment that is not serving; serving ones are
 // handled by tick, which probes them together.
 func (m *Manager) step(ctx context.Context, r row) {
+	// Scheduling has its phase from Oakestra; the other states have one
+	// phase each, set here for rows from before phases existed.
+	if r.State != StateScheduling {
+		m.setPhase(ctx, &r, phaseFor(r.State, ""))
+	}
 	switch r.State {
 	case StatePending:
 		m.stepPending(ctx, r)
@@ -198,6 +204,7 @@ func (m *Manager) stepScheduling(ctx context.Context, r row) {
 		m.transition(ctx, r, StateFailed, reason)
 		return
 	}
+	m.setPhase(ctx, &r, phaseFor(r.State, currentStatus(svc)))
 	if waited := m.now().Sub(r.stateSince); waited > m.cfg.ScheduleTimeout {
 		m.transition(ctx, r, StateFailed, fmt.Sprintf("Oakestra did not report the engine running within %s (status %q)",
 			m.cfg.ScheduleTimeout, currentStatus(svc)))
@@ -422,9 +429,10 @@ func (m *Manager) setServiceID(ctx context.Context, id, serviceID string) error 
 // the step wins.
 func (m *Manager) transition(ctx context.Context, r row, to State, errText string) {
 	now := store.Millis(m.now())
+	args := append([]any{to, errText, now, now}, phaseArgs(phaseFor(to, ""), now)...)
 	res, err := m.db.ExecContext(ctx,
-		`UPDATE deployments SET state = ?, error = ?, state_since = ?, updated_at = ? WHERE id = ? AND state = ?`,
-		to, errText, now, now, r.ID, r.State)
+		`UPDATE deployments SET state = ?, error = ?, state_since = ?, updated_at = ?, `+phaseSet+` WHERE id = ? AND state = ?`,
+		append(args, r.ID, r.State)...)
 	if err != nil {
 		m.log.Error("deploy: update deployment state", "deployment", r.ID, "to", to, "err", err)
 		return
@@ -438,6 +446,21 @@ func (m *Manager) transition(ctx context.Context, r row, to State, errText strin
 	}
 	m.log.Log(ctx, level, "deploy: deployment state changed", "deployment", r.ID, "model", r.ModelName,
 		"from", r.State, "to", to, "error", errText)
+}
+
+// setPhase records phase p for r, guarded by state like note.
+func (m *Manager) setPhase(ctx context.Context, r *row, p Phase) {
+	if r.Phase == p {
+		return
+	}
+	now := store.Millis(m.now())
+	args := append(phaseArgs(p, now), now, r.ID, r.State)
+	if _, err := m.db.ExecContext(ctx,
+		`UPDATE deployments SET `+phaseSet+`, updated_at = ? WHERE id = ? AND state = ?`, args...); err != nil {
+		m.log.Error("deploy: record deployment phase", "deployment", r.ID, "err", err)
+		return
+	}
+	r.Phase = p
 }
 
 // note records the outcome of a step that did not change the state: the

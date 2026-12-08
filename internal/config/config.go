@@ -61,6 +61,11 @@ type Config struct {
 	// DefaultEngineImage is prefilled for new models. The tag is pinned
 	// because the default engine argv is written against that vLLM's flags.
 	DefaultEngineImage string `env:"OOA_DEFAULT_ENGINE_IMAGE" envDefault:"docker.io/vllm/vllm-openai:v0.34.0"`
+	// CatalogRepo is the GitHub repository (owner/name) the Models page
+	// lists ready-made models from; empty turns the catalog off.
+	CatalogRepo string `env:"OOA_CATALOG_REPO" envDefault:"robertjndw/oakestra-modelpack-models"`
+	// CatalogRef is the branch, tag or commit of CatalogRepo to read.
+	CatalogRef string `env:"OOA_CATALOG_REF" envDefault:"main"`
 
 	// ModelCSIDriver and ModelCSIRefKey are the CSI driver name and the
 	// volume attribute that carries the OCI model reference. They must match

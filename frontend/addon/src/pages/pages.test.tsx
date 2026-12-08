@@ -1,12 +1,13 @@
 import { renderInHost } from '@oakestra/dashboard-sdk/testing';
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useLocation } from 'react-router';
 import { ADDON_ID } from 'virtual:oakestra-addon';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   adminMe,
+  catalogEntry,
   createBackend,
   created,
   deployment,
@@ -18,7 +19,18 @@ import {
   userMe,
 } from '../../test/backend';
 import { readChatStream, splitThinking } from '../chat-stream';
-import { assign, capacity, dropBlocker, EMPTY_PLAN, prune, routeOf, slotsOn, unassign } from '../placement-plan';
+import { DeploymentStateBadge, formatElapsed, PHASE_LABELS } from '../lib';
+import {
+  assign,
+  capacity,
+  dropBlocker,
+  EMPTY_PLAN,
+  lingeringRemovals,
+  prune,
+  routeOf,
+  slotsOn,
+  unassign,
+} from '../placement-plan';
 import type {
   AccessSettings,
   AccessUser,
@@ -34,6 +46,12 @@ import { PlacementPage } from './PlacementPage';
 import { PlaygroundPage } from './PlaygroundPage';
 import { SettingsPage } from './SettingsPage';
 import { UsagePage } from './UsagePage';
+
+const errorResponse = (status: number, code: string, message: string, details?: unknown) =>
+  new Response(JSON.stringify({ error: { code, message, details } }), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
 
 const render = (ui: React.ReactElement, addonFetch: (r: Request) => Promise<Response>) =>
   renderInHost(ui, { addon: { addonId: ADDON_ID }, addonFetch });
@@ -55,8 +73,7 @@ describe('OverviewPage', () => {
     expect(await screen.findByText('https://llm.example.com/v1')).toBeTruthy();
     expect(screen.getByText('2 of 4')).toBeTruthy();
     expect(screen.getByText('least-loaded')).toBeTruthy();
-    expect(screen.getByText(/"model": "auto"/)).toBeTruthy();
-    expect(screen.getByText(/llm\.example\.com\/v1\/chat\/completions/)).toBeTruthy();
+    expect(screen.getByText(/llm\.example\.com\/v1\/chat\/completions/).textContent).toContain('"model": "auto"');
   });
 
   it('switches the snippet to the OpenAI SDKs', async () => {
@@ -79,7 +96,7 @@ describe('OverviewPage', () => {
     expect(screen.getByText(/baseURL: "https:\/\/llm\.example\.com\/v1"/)).toBeTruthy();
   });
 
-  it('has a decisions snippet against /v1/systemone', async () => {
+  it('shows both decision APIs in their own card', async () => {
     const { addonFetch } = createBackend({
       'GET /v1/overview': () => ({
         public_url: 'https://llm.example.com/',
@@ -92,9 +109,19 @@ describe('OverviewPage', () => {
       }),
     });
     render(<OverviewPage />, addonFetch);
-    await userEvent.setup().click(await screen.findByRole('tab', { name: 'Decisions' }));
-    expect(screen.getByText(/llm\.example\.com\/v1\/systemone/)).toBeTruthy();
-    expect(screen.getByText(/"questions"/)).toBeTruthy();
+    // Its own card with both decision APIs, not a tab next to the client tools.
+    expect(await screen.findByText(/llm\.example\.com\/v1\/systemone/)).toBeTruthy();
+    expect(screen.getByText(/"state"/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Copy SystemOne snippet' })).toBeTruthy();
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'OpenAI Decisions' }));
+    expect(await screen.findByText(/llm\.example\.com\/v1\/decisions/)).toBeTruthy();
+    expect(screen.getByText(/"predicate"/)).toBeTruthy();
+    expect(screen.getByText(/d3 and Clef answer 501/)).toBeTruthy();
+    // Try it opens the chat mode, the decisions card the decision mode.
+    const links = screen.getAllByRole('link', { name: /Open in Playground/ }).map((l) => l.getAttribute('href'));
+    expect(links).toHaveLength(2);
+    expect(links[0]).toMatch(/playground\?mode=chat$/);
+    expect(links[1]).toMatch(/playground\?mode=decision$/);
   });
 
   it('points a new admin at the first missing step', async () => {
@@ -131,6 +158,7 @@ describe('ModelsPage', () => {
 
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
     // The engine settings stay folded away when creating.
     expect(screen.queryByLabelText('Extra engine arguments')).toBeNull();
 
@@ -195,6 +223,7 @@ describe('ModelsPage', () => {
     render(<ModelsPage />, backend.addonFetch);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
     await user.type(screen.getByLabelText('ModelPack reference'), 'ghcr.io/org/qwen3-27b:v1');
 
     const details = await screen.findByRole('status', { name: 'Model details' });
@@ -238,6 +267,7 @@ describe('ModelsPage', () => {
     render(<ModelsPage />, backend.addonFetch);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
     await user.type(screen.getByLabelText('Name'), 'mine');
     await user.type(screen.getByLabelText('Memory'), '64');
     await user.type(screen.getByLabelText('ModelPack reference'), 'ghcr.io/org/qwen3-27b:v1');
@@ -269,6 +299,7 @@ describe('ModelsPage', () => {
     render(<ModelsPage />, backend.addonFetch);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
     await user.type(screen.getByLabelText('ModelPack reference'), 'ghcr.io/org/x:v1');
     expect(await screen.findByText(/Could not read the model: .*does not exist or is private/)).toBeTruthy();
     expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('');
@@ -283,6 +314,7 @@ describe('ModelsPage', () => {
     render(<ModelsPage />, backend.addonFetch);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
     await user.type(screen.getByLabelText('Name'), 'Auto');
     await user.type(screen.getByLabelText('ModelPack reference'), 'reg/x:1');
     await user.type(screen.getByLabelText('Memory'), '4');
@@ -337,7 +369,8 @@ describe('ModelsPage', () => {
 
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: /add model/i }));
-    const chat = screen.getByRole('checkbox', { name: 'Chat' });
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
+    const chat = await screen.findByRole('checkbox', { name: 'Chat' });
     const decisions = screen.getByRole('checkbox', { name: 'Decisions' });
     expect(chat.getAttribute('aria-checked')).toBe('true');
     expect(decisions.getAttribute('aria-checked')).toBe('false');
@@ -346,9 +379,8 @@ describe('ModelsPage', () => {
     await user.click(chat);
     expect(screen.getByText(/--logprobs-mode=raw_logprobs/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: /Engine/ }));
-    expect((screen.getByLabelText('Extra engine arguments') as HTMLTextAreaElement).value).toBe(
-      '--enable-prefix-caching',
-    );
+    // vLLM already caches prefixes for generative models, and d3 cannot, so nothing is added.
+    expect((screen.getByLabelText('Extra engine arguments') as HTMLTextAreaElement).value).toBe('');
     await user.type(screen.getByLabelText('Engine image'), 'docker.io/vllm/vllm-openai:v0.31.0');
     expect(screen.getByText('This engine image is too old for decisions')).toBeTruthy();
 
@@ -359,7 +391,7 @@ describe('ModelsPage', () => {
     await waitFor(() => expect(backend.calls.some((c) => c.method === 'POST')).toBe(true));
     expect(backend.calls.find((c) => c.method === 'POST')?.body).toMatchObject({
       capabilities: ['decisions'],
-      engine_args: ['--enable-prefix-caching'],
+      engine_args: [],
     });
   });
 
@@ -372,7 +404,8 @@ describe('ModelsPage', () => {
     render(<ModelsPage />, backend.addonFetch);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
-    await user.click(screen.getByRole('checkbox', { name: 'Chat' }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
+    await user.click(await screen.findByRole('checkbox', { name: 'Chat' }));
     await user.click(screen.getByRole('button', { name: 'Create model' }));
     expect(screen.getByText('Pick at least one.')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
@@ -398,6 +431,7 @@ describe('ModelsPage', () => {
     render(<ModelsPage />, backend.addonFetch);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
     await user.type(screen.getByLabelText('Name'), 'llama');
     await user.type(screen.getByLabelText('ModelPack reference'), 'reg/llama:1');
     await user.type(screen.getByLabelText('Memory'), '8');
@@ -406,6 +440,109 @@ describe('ModelsPage', () => {
     const dialog = within(screen.getByRole('dialog'));
     expect(await dialog.findByText('model "llama" already exists')).toBeTruthy();
     expect(dialog.getByRole('button', { name: 'Create model' })).toBeTruthy();
+  });
+
+  const dialogRoutes = (inspect: () => Response, extra: Record<string, () => unknown> = {}) => ({
+    'GET /v1/me': () => adminMe,
+    'GET /v1/models': () => ({ models: [] }),
+    'GET /v1/deployments': () => ({ deployments: [] }),
+    'GET /v1/nodes': () => ({ nodes: [], warnings: [], drains: [] }),
+    'POST /v1/models/inspect': inspect,
+    ...extra,
+  });
+
+  it('shows a missing reference as a field error and disables Save', async () => {
+    const backend = createBackend(
+      dialogRoutes(() =>
+        errorResponse(422, 'unprocessable', 'reg/x:1 does not exist', { reason: 'not_found' }),
+      ),
+    );
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
+    const input = screen.getByLabelText('ModelPack reference');
+    await user.type(input, 'reg/x:1');
+    expect(await screen.findByText('reg/x:1 does not exist')).toBeTruthy();
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect((screen.getByRole('button', { name: 'Create model' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Editing the reference lifts the block until the next inspection answers.
+    await user.type(input, '2');
+    expect((screen.getByRole('button', { name: 'Create model' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('only warns about a private registry and still saves', async () => {
+    const backend = createBackend(
+      dialogRoutes(
+        () => errorResponse(422, 'unprocessable', 'registry asked for credentials', { reason: 'private' }),
+        { 'POST /v1/models': () => created(model) },
+      ),
+    );
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
+    await user.type(screen.getByLabelText('Name'), 'llama');
+    await user.type(screen.getByLabelText('ModelPack reference'), 'reg/llama:1');
+    await user.type(screen.getByLabelText('Memory'), '8');
+    expect(
+      await screen.findByText('Could not verify this reference: registry asked for credentials. It will be saved as is.'),
+    ).toBeTruthy();
+    expect(screen.getByLabelText('ModelPack reference').getAttribute('aria-invalid')).toBe('false');
+    await user.click(screen.getByRole('button', { name: 'Create model' }));
+    await waitFor(() => expect(backend.calls.some((c) => c.method === 'POST' && c.path === '/v1/models')).toBe(true));
+  });
+
+  it('does not wait for the inspection before saving', async () => {
+    const backend = createBackend(
+      dialogRoutes(() => errorResponse(503, 'unavailable', 'slow', { reason: 'unreachable' }), {
+        'POST /v1/models': () => created(model),
+      }),
+    );
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
+    await user.type(screen.getByLabelText('ModelPack reference'), 'reg/llama:1');
+    // Straight after typing the debounced inspection has not even started.
+    expect((screen.getByRole('button', { name: 'Create model' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('puts the server verdict on the reference field after a save', async () => {
+    const backend = createBackend(
+      dialogRoutes(() => errorResponse(404, 'not_found', 'no mock'), {
+        'POST /v1/models': () =>
+          errorResponse(422, 'unprocessable', 'invalid model', { reference: 'reg/llama:1 is not a ModelPack' }),
+      }),
+    );
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
+    await user.type(screen.getByLabelText('Name'), 'llama');
+    await user.type(screen.getByLabelText('ModelPack reference'), 'reg/llama:1');
+    await user.type(screen.getByLabelText('Memory'), '8');
+    await user.click(screen.getByRole('button', { name: 'Create model' }));
+    expect(await screen.findByText('reg/llama:1 is not a ModelPack')).toBeTruthy();
+    expect(screen.getByLabelText('ModelPack reference').getAttribute('aria-invalid')).toBe('true');
+  });
+
+  it('tells the user to wait when every deployment is already being removed', async () => {
+    const backend = createBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/models': () => ({ models: [model] }),
+      'GET /v1/deployments': () => ({
+        deployments: [{ ...deployment, state: 'deleting', phase: 'stopping', phase_since: 1 }],
+      }),
+    });
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await waitFor(() => expect(screen.getByRole('cell', { name: '1' })).toBeTruthy());
+    await user.click(await screen.findByRole('button', { name: `Actions for ${model.name}` }));
+    await user.click(await screen.findByRole('menuitem', { name: /delete/i }));
+    expect(await screen.findByText(/still being removed from its nodes/)).toBeTruthy();
+    expect(screen.queryByText(/Remove them on the Placement page/)).toBeNull();
   });
 
   it('offers the add action in the empty state', async () => {
@@ -430,6 +567,115 @@ describe('ModelsPage', () => {
     await waitFor(() => expect(calls.some((c) => c.path === '/v1/me')).toBe(true));
     expect(screen.queryByRole('button', { name: /add model/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /actions for/i })).toBeNull();
+  });
+});
+
+describe('model catalog', () => {
+  const routes = (models: Model[], catalog: () => unknown) => ({
+    'GET /v1/me': () => adminMe,
+    'GET /v1/models': () => ({ models }),
+    'GET /v1/deployments': () => ({ deployments: [] }),
+    'GET /v1/nodes': () => ({ nodes: [], warnings: [] }),
+    'GET /v1/catalog': catalog,
+  });
+
+  it('lists cards and opens the dialog prefilled from one', async () => {
+    const backend = createBackend(routes([], () => ({ models: [catalogEntry()] })));
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    expect(await screen.findByText('Qwen 3.8 27B (FP8)')).toBeTruthy();
+    expect(screen.getByText('Reasoning')).toBeTruthy();
+    expect(screen.getByText('28.7 GB download')).toBeTruthy();
+    expect(screen.getByText('256k context')).toBeTruthy();
+    expect(screen.getByText('Apache-2.0')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: 'Add Qwen 3.8 27B (FP8)' }));
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('qwen3.8-27b');
+    expect((screen.getByLabelText('ModelPack reference') as HTMLInputElement).value).toBe(
+      'ghcr.io/robertjndw/models/qwen3.8-27b-fp8:v1',
+    );
+    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('38');
+    expect((screen.getByLabelText('Extra engine arguments') as HTMLTextAreaElement).value).toBe(
+      '--reasoning-parser=qwen3',
+    );
+  });
+
+  it('adds a decision model with its capability and engine arguments', async () => {
+    const d3 = catalogEntry({
+      name: 'd3-mini',
+      title: 'vLLM-SR d3-mini',
+      reference: 'ghcr.io/robertjndw/models/d3-mini:v1',
+      use_cases: ['decisions'],
+      capabilities: ['decisions'],
+      engine_args: [],
+    });
+    const backend = createBackend(routes([], () => ({ models: [d3] })));
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    expect(await screen.findByText('Decisions')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: 'Add vLLM-SR d3-mini' }));
+    expect((await screen.findByRole('checkbox', { name: 'Decisions' })).getAttribute('aria-checked')).toBe('true');
+    expect((await screen.findByRole('checkbox', { name: 'Chat' })).getAttribute('aria-checked')).toBe('false');
+    await user.click(screen.getByRole('button', { name: /Engine/ }));
+    expect((screen.getByLabelText('Extra engine arguments') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  it('marks a reference that is already a model as added', async () => {
+    const backend = createBackend(
+      routes([{ ...model, reference: ' ghcr.io/robertjndw/models/qwen3.8-27b-fp8:v1 ' }], () => ({
+        models: [catalogEntry()],
+      })),
+    );
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    expect(await screen.findByText('Added')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Add Qwen 3.8 27B (FP8)' })).toBeNull();
+  });
+
+  it('opens an empty dialog for Add your own', async () => {
+    const backend = createBackend(routes([], () => ({ models: [catalogEntry()] })));
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('ModelPack reference') as HTMLInputElement).value).toBe('');
+  });
+
+  it('hides unknown facts and leaves memory empty for the inspection', async () => {
+    const unknown = catalogEntry({
+      download_bytes: 0,
+      max_context: 0,
+      memory_mb: 0,
+      params: '',
+      precision: '',
+      engine_args: [],
+    });
+    const backend = createBackend(routes([], () => ({ models: [unknown] })));
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await screen.findByText('Qwen 3.8 27B (FP8)');
+    expect(screen.queryByTitle('Memory the node needs')).toBeNull();
+    expect(screen.queryByTitle('Disk space for the weights')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Add Qwen 3.8 27B (FP8)' }));
+    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('');
+  });
+
+  it('still offers Add your own when the catalog fails', async () => {
+    const backend = createBackend(
+      routes([], () => errorResponse(503, 'unavailable', 'github is unreachable')),
+    );
+    render(<ModelsPage />, backend.addonFetch);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    expect(await screen.findByText('Could not load the catalog')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Add your own' }));
+    expect(screen.getByLabelText('Name')).toBeTruthy();
   });
 });
 
@@ -544,6 +790,76 @@ describe('PlacementPage', () => {
     await user.click(screen.getByRole('button', { name: 'Apply' }));
     await waitFor(() => expect(deletes()).toHaveLength(1));
   });
+  const downloading: Deployment = {
+    ...deployment,
+    state: 'scheduling',
+    phase: 'downloading',
+    phase_since: Date.now() - 12 * 60_000,
+    error: '',
+  };
+
+  it('shows the phase in one word with its elapsed time, and the full phase on hover', async () => {
+    const { addonFetch } = createBackend(routes([downloading]));
+    render(<PlacementPage />, addonFetch);
+    const first = within(await screen.findByTestId('node-worker-1'));
+    const badge = await first.findByRole('button', { name: /^Downloading · 12 min$/ });
+    expect(first.queryByText('scheduling')).toBeNull();
+    // The model name and the remove button stay in the slot next to the badge.
+    expect(first.getByText(model.name)).toBeTruthy();
+    expect(first.getByRole('button', { name: `Take ${model.name} off this node` })).toBeTruthy();
+    await userEvent.setup().hover(badge);
+    expect((await screen.findByRole('tooltip')).textContent).toContain('Downloading image and model');
+  });
+
+  it('shows a transient problem behind the phase badge', async () => {
+    const { addonFetch } = createBackend(routes([{ ...downloading, error: 'node unreachable, retrying' }]));
+    render(<PlacementPage />, addonFetch);
+    const first = within(await screen.findByTestId('node-worker-1'));
+    const user = userEvent.setup();
+    await user.hover(await first.findByRole('button', { name: /^Downloading/ }));
+    expect((await screen.findByRole('tooltip')).textContent).toContain(
+      'Downloading image and model: node unreachable, retrying',
+    );
+  });
+
+  it('gives a stopping deployment no remove or move controls', async () => {
+    const stopping: Deployment = { ...downloading, state: 'deleting', phase: 'stopping' };
+    const { addonFetch } = createBackend(routes([stopping]));
+    render(<PlacementPage />, addonFetch);
+    const first = within(await screen.findByTestId('node-worker-1'));
+    expect(await first.findByText(/Stopping/)).toBeTruthy();
+    expect(first.queryByRole('button', { name: `Take ${model.name} off this node` })).toBeNull();
+    expect(first.getByText(model.name).closest('li')?.getAttribute('draggable')).toBeNull();
+  });
+
+  it('warns before removing a model that is still downloading', async () => {
+    const { addonFetch } = createBackend(routes([downloading]));
+    render(<PlacementPage />, addonFetch);
+    const user = userEvent.setup();
+    const first = within(await screen.findByTestId('node-worker-1'));
+    await user.click(await first.findByRole('button', { name: `Take ${model.name} off this node` }));
+    expect(await screen.findByText(/keeps downloading until it finishes or times out/)).toBeTruthy();
+  });
+
+  it('notes a drain on the node and refuses its reference there', async () => {
+    const until = Date.now() + 20 * 60_000;
+    const { addonFetch } = createBackend({
+      ...routes([]),
+      'GET /v1/nodes': () => ({
+        nodes: [node()],
+        warnings: [],
+        drains: [{ cluster: 'edge', node: 'worker-1', reference: model.reference, model_name: 'old-qwen', until }],
+      }),
+    });
+    render(<PlacementPage />, addonFetch);
+    const user = userEvent.setup();
+    const first = within(await screen.findByTestId('node-worker-1'));
+    expect(await first.findByText(/Still stopping old-qwen here until/)).toBeTruthy();
+    await user.click(first.getByRole('button', { name: 'Add a model to worker-1' }));
+    const item = await screen.findByRole('menuitem', { name: new RegExp(model.name) });
+    expect(item.getAttribute('aria-disabled')).toBe('true');
+    expect(item.textContent).toContain('Still stopping old-qwen here until');
+  });
 });
 
 describe('placement plan', () => {
@@ -584,6 +900,46 @@ describe('placement plan', () => {
     const taken = slotsOn(worker, [ready], [model], EMPTY_PLAN);
     expect(dropBlocker(worker, model, taken)).toMatch(/already on this node/);
     expect(dropBlocker(worker, { ...big, memory_mb: 1, vgpus: 1 }, taken)).toMatch(/Needs 1 GPU, 0 free/);
+  });
+
+  it('refuses a reference that a node is still draining, until the drain ends', () => {
+    const w = node();
+    const drain = { cluster: w.cluster, node: w.name, reference: model.reference, model_name: 'old', until: 5000 };
+    expect(dropBlocker(w, model, [], [drain])).toMatch(/Still stopping old here until/);
+    expect(dropBlocker(w, { ...model, reference: 'other/ref:1' }, [], [drain])).toBeNull();
+  });
+
+  it('flags removals whose node may keep downloading', () => {
+    const sending: Deployment = { ...deployment, phase: 'sending' };
+    const loading: Deployment = { ...deployment, id: 'd2', phase: 'loading' };
+    const plan = { added: [], removed: ['d1', 'd2'] };
+    expect(lingeringRemovals(plan, [sending, loading]).map((d) => d.id)).toEqual(['d1']);
+  });
+
+  it('labels every phase and formats the elapsed time coarsely', () => {
+    expect(PHASE_LABELS).toEqual({
+      creating: 'Creating service',
+      placing: 'Choosing node',
+      sending: 'Sending to node',
+      downloading: 'Downloading image and model',
+      loading: 'Loading model',
+      stopping: 'Stopping',
+    });
+    expect(formatElapsed(45_000)).toBe('45 s');
+    expect(formatElapsed(12 * 60_000)).toBe('12 min');
+    expect(formatElapsed(125 * 60_000)).toBe('2 h 5 min');
+  });
+
+  it('keeps counting the elapsed time while the polled data stays the same', () => {
+    vi.useFakeTimers();
+    try {
+      renderBare(<DeploymentStateBadge state="scheduling" phase="downloading" phaseSince={Date.now() - 5_000} />);
+      expect(screen.getByText('Downloading image and model · 5 s')).toBeTruthy();
+      act(() => vi.advanceTimersByTime(3_000));
+      expect(screen.getByText('Downloading image and model · 8 s')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps a deployment when its model is dropped back on the node', () => {
@@ -1240,7 +1596,6 @@ describe('PlaygroundPage', () => {
         body: expect.any(String) as string,
         customer_tier: 'enterprise',
       },
-      instructions: 'You triage incoming support tickets for a SaaS product.',
       questions: {
         team: {
           type: 'choice',
@@ -1430,6 +1785,20 @@ describe('UsagePage', () => {
     );
     await user.click(screen.getByRole('radio', { name: 'Requests' }));
     expect(await screen.findByText('Requests over time')).toBeTruthy();
+  });
+
+  it('groups by type: chat or decisions', async () => {
+    const backend = createBackend({
+      'GET /v1/keys': () => ({ keys: [key] }),
+      'GET /v1/usage': (call) => usageReport({ group_by: call.query.get('group_by') as 'type' }),
+    });
+    renderInHost(<UsagePage />, {
+      addon: { addonId: ADDON_ID },
+      addonFetch: backend.addonFetch,
+      route: `/addons/${ADDON_ID}/usage?group_by=type`,
+    });
+    expect(await screen.findByRole('table', { name: 'Usage by type' })).toBeTruthy();
+    expect(backend.calls.find((c) => c.path === '/v1/usage')?.query.get('group_by')).toBe('type');
   });
 
   it('narrows to one key from the table', async () => {
