@@ -10,12 +10,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/auth"
+	"github.com/robertjndw/oakestra-openai-api/internal/catalog"
 	"github.com/robertjndw/oakestra-openai-api/internal/config"
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra/oakestratest"
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
@@ -110,8 +113,10 @@ func newEnv(t *testing.T, user *auth.User) *env {
 	opts := Options{
 		DB: db, Deploy: m, Keys: auth.NewKeys(db, access), Access: access, Gateway: e.gw, Usage: e.usage,
 		Scheduler: SchedulerSetting{Strategy: scheduler.LeastInflight, Config: json.RawMessage("null")},
-		Chat: func(w http.ResponseWriter, r *http.Request) {
-			httpx.WriteJSON(w, http.StatusOK, map[string]string{"answered_by": "chat"})
+		Playground: func(api string) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				httpx.WriteJSON(w, http.StatusOK, map[string]string{"answered_by": api})
+			}
 		},
 		AuthMode:  config.AdminAuthNone,
 		PublicURL: "http://gw.example", Version: "test",
@@ -271,6 +276,39 @@ func TestModelsCRUD(t *testing.T) {
 	}
 }
 
+func TestModelCapabilitiesRoundTrip(t *testing.T) {
+	e := newEnv(t, nil)
+	m := e.want(e.do(http.MethodPost, "/models", `{"name":"m1","reference":"r/m:1","memory_mb":1024}`), http.StatusCreated)
+	id, _ := m["id"].(string)
+	if caps, _ := json.Marshal(m["capabilities"]); string(caps) != `["chat"]` {
+		t.Fatalf("default capabilities = %s", caps)
+	}
+	got := e.want(e.do(http.MethodPatch, "/models/"+id, `{"capabilities":["decisions","chat"]}`), http.StatusOK)
+	if caps, _ := json.Marshal(got["capabilities"]); string(caps) != `["chat","decisions"]` {
+		t.Fatalf("patched capabilities = %s", caps)
+	}
+	got = e.want(e.do(http.MethodGet, "/models/"+id, ""), http.StatusOK)
+	if caps, _ := json.Marshal(got["capabilities"]); string(caps) != `["chat","decisions"]` {
+		t.Fatalf("stored capabilities = %s", caps)
+	}
+	m = e.want(e.do(http.MethodPost, "/models", `{"name":"m2","reference":"r/m:1","memory_mb":1024,"capabilities":["decisions"]}`), http.StatusCreated)
+	if caps, _ := json.Marshal(m["capabilities"]); string(caps) != `["decisions"]` {
+		t.Fatalf("created capabilities = %s", caps)
+	}
+
+	for _, body := range []string{
+		`{"name":"m3","reference":"r","memory_mb":1,"capabilities":[]}`,
+		`{"name":"m3","reference":"r","memory_mb":1,"capabilities":["vision"]}`,
+	} {
+		res := e.want(e.do(http.MethodPost, "/models", body), http.StatusUnprocessableEntity)
+		errObj, _ := res["error"].(map[string]any)
+		details, _ := errObj["details"].(map[string]any)
+		if errCode(res) != "unprocessable" || details["capabilities"] == nil {
+			t.Errorf("%s = %v", body, res)
+		}
+	}
+}
+
 func TestNodesAndDeployments(t *testing.T) {
 	e := newEnv(t, nil)
 	nodes := e.want(e.do(http.MethodGet, "/nodes", ""), http.StatusOK)
@@ -280,6 +318,9 @@ func TestNodesAndDeployments(t *testing.T) {
 	if w, _ := nodes["warnings"].([]any); w == nil || len(w) != 0 {
 		t.Fatalf("warnings = %v", nodes["warnings"])
 	}
+	if d, _ := nodes["drains"].([]any); d == nil || len(d) != 0 {
+		t.Fatalf("drains = %v", nodes["drains"])
+	}
 
 	m := e.want(e.do(http.MethodPost, "/models", `{"name":"m1","reference":"r/m:1","memory_mb":1024}`), http.StatusCreated)
 	model, _ := m["id"].(string)
@@ -288,7 +329,7 @@ func TestNodesAndDeployments(t *testing.T) {
 	e.want(e.do(http.MethodPost, "/deployments", `{"model_id":"`+model+`"}`), http.StatusUnprocessableEntity)
 	d := e.want(e.do(http.MethodPost, "/deployments", `{"model_id":"`+model+`","cluster":"c1","node":"good"}`), http.StatusCreated)
 	id, _ := d["id"].(string)
-	if d["state"] != "pending" || d["model_name"] != "m1" {
+	if d["state"] != "pending" || d["model_name"] != "m1" || d["phase"] != "creating" || d["phase_since"] == float64(0) {
 		t.Fatalf("deployment = %v", d)
 	}
 	list := e.want(e.do(http.MethodGet, "/deployments", ""), http.StatusOK)
@@ -306,6 +347,37 @@ func TestNodesAndDeployments(t *testing.T) {
 		t.Fatalf("after delete = %v", got)
 	}
 	e.want(e.do(http.MethodDelete, "/deployments/d_missing", ""), http.StatusNotFound)
+}
+
+func TestCreateDeploymentRefusedWhileNodeDrains(t *testing.T) {
+	e := newEnv(t, nil)
+	m := e.want(e.do(http.MethodPost, "/models", `{"name":"m1","reference":"r/m:1","memory_mb":1024}`), http.StatusCreated)
+	model, _ := m["id"].(string)
+	// What removing a downloading deployment leaves behind; the loop that
+	// gets a deployment there does not run in these tests.
+	until := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := e.db.ExecContext(t.Context(),
+		`INSERT INTO node_drains (cluster_name, node_name, reference, model_name, deployment_id, until)
+		 VALUES ('c1', 'good', 'r/m:1', 'm1', 'd_old', ?)`, until); err != nil {
+		t.Fatal(err)
+	}
+
+	body := e.want(e.do(http.MethodPost, "/deployments", `{"model_id":"`+model+`","cluster":"c1","node":"good"}`), http.StatusConflict)
+	msg, _ := obj(body["error"])["message"].(string)
+	if errCode(body) != "conflict" || !strings.Contains(msg, "still downloading on node good") {
+		t.Fatalf("create = %v", body)
+	}
+	nodes := e.want(e.do(http.MethodGet, "/nodes", ""), http.StatusOK)
+	drains := arr(nodes["drains"])
+	if len(drains) != 1 {
+		t.Fatalf("drains = %v", nodes["drains"])
+	}
+	want := map[string]any{"cluster": "c1", "node": "good", "reference": "r/m:1", "model_name": "m1", "until": float64(until)}
+	for k, v := range want {
+		if obj(drains[0])[k] != v {
+			t.Errorf("drain %s = %v, want %v", k, obj(drains[0])[k], v)
+		}
+	}
 }
 
 func TestKeys(t *testing.T) {
@@ -402,6 +474,7 @@ func TestAdminGate(t *testing.T) {
 	}
 	for _, c := range []struct{ method, path, body string }{
 		{http.MethodPost, "/models", `{"name":"m","reference":"r","memory_mb":1}`},
+		{http.MethodPost, "/models/inspect", `{"reference":"ghcr.io/org/m:v1"}`},
 		{http.MethodPatch, "/models/m_1", `{"auto":false}`},
 		{http.MethodDelete, "/models/m_1", ""},
 		{http.MethodPost, "/deployments", `{"model_id":"m","cluster":"c1","node":"good"}`},
@@ -410,6 +483,7 @@ func TestAdminGate(t *testing.T) {
 		{http.MethodPost, "/keys", `{"name":"k"}`},
 		{http.MethodPut, "/settings", `{"scheduler":{"strategy":"least-inflight","config":null}}`},
 		{http.MethodPost, "/playground/chat/completions", `{"model":"auto","messages":[]}`},
+		{http.MethodPost, "/playground/systemone", `{"model":"auto","state":"x","questions":{"q":{"type":"noul"}}}`},
 		{http.MethodGet, "/access", ""},
 		{http.MethodPut, "/access", `{"policy":"everyone"}`},
 		{http.MethodGet, "/access/directory", ""},
@@ -433,6 +507,39 @@ func TestAdminGate(t *testing.T) {
 	e.want(e.do(http.MethodGet, "/me", ""), http.StatusUnauthorized)
 }
 
+type fakeInspector struct{ got string }
+
+func (f *fakeInspector) Inspect(_ context.Context, ref string) (modelpack.Info, error) {
+	f.got = ref
+	if ref == "bad" {
+		return modelpack.Info{}, httpx.Unprocessable("bad is not a ModelPack model")
+	}
+	return modelpack.Info{Repository: "m", ModelType: "qwen3", WeightsBytes: 8 << 30, ToolCalls: "json"}, nil
+}
+
+func TestInspectModel(t *testing.T) {
+	e := newEnv(t, nil)
+	e.want(e.do(http.MethodPost, "/models/inspect", `{"reference":"ghcr.io/org/m:v1"}`), http.StatusServiceUnavailable)
+
+	insp := &fakeInspector{}
+	e.rebuild(func(o *Options) { o.Inspector = insp })
+	body := e.want(e.do(http.MethodPost, "/models/inspect", `{"reference":"ghcr.io/org/m:v1"}`), http.StatusOK)
+	if insp.got != "ghcr.io/org/m:v1" {
+		t.Errorf("inspected %q", insp.got)
+	}
+	model, _ := body["model"].(map[string]any)
+	rec, _ := body["recommended"].(map[string]any)
+	if model["repository"] != "m" || rec["vgpus"] != 1.0 || rec["memory_mb"] != 15.0*1024 {
+		t.Errorf("body = %v", body)
+	}
+	if args, _ := rec["engine_args"].([]any); len(args) != 2 {
+		t.Errorf("engine_args = %v", rec["engine_args"])
+	}
+	if b := e.want(e.do(http.MethodPost, "/models/inspect", `{"reference":"bad"}`), http.StatusUnprocessableEntity); errCode(b) != "unprocessable" {
+		t.Errorf("bad reference = %v", b)
+	}
+}
+
 func TestUnknownRouteIsJSON404(t *testing.T) {
 	e := newEnv(t, nil)
 	if body := e.want(e.do(http.MethodGet, "/nope", ""), http.StatusNotFound); errCode(body) != "not_found" {
@@ -440,9 +547,43 @@ func TestUnknownRouteIsJSON404(t *testing.T) {
 	}
 }
 
-func TestPlaygroundReachesChat(t *testing.T) {
+func TestPlaygroundReachesGateway(t *testing.T) {
 	e := newEnv(t, nil)
-	if body := e.want(e.do(http.MethodPost, "/playground/chat/completions", `{}`), http.StatusOK); body["answered_by"] != "chat" {
-		t.Fatalf("body = %v", body)
+	if body := e.want(e.do(http.MethodPost, "/playground/chat/completions", `{}`), http.StatusOK); body["answered_by"] != "chat.completions" {
+		t.Fatalf("chat body = %v", body)
 	}
+	if body := e.want(e.do(http.MethodPost, "/playground/systemone", `{}`), http.StatusOK); body["answered_by"] != "systemone" {
+		t.Fatalf("systemone body = %v", body)
+	}
+}
+
+type fakeCatalog struct{ err error }
+
+func (f fakeCatalog) List(context.Context) ([]catalog.Entry, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return []catalog.Entry{{Name: "qwen", Reference: "ghcr.io/acme/models/qwen:v1", UseCases: []string{catalog.UseChat}}}, nil
+}
+
+func TestCatalog(t *testing.T) {
+	e := newEnv(t, nil)
+	body := e.want(e.do(http.MethodGet, "/catalog", ""), http.StatusOK)
+	if models, ok := body["models"].([]any); !ok || len(models) != 0 {
+		t.Errorf("without a catalog: %v, want an empty list", body)
+	}
+
+	e.rebuild(func(o *Options) { o.Catalog = fakeCatalog{} })
+	body = e.want(e.do(http.MethodGet, "/catalog", ""), http.StatusOK)
+	models, _ := body["models"].([]any)
+	var first map[string]any
+	if len(models) == 1 {
+		first, _ = models[0].(map[string]any)
+	}
+	if first["reference"] != "ghcr.io/acme/models/qwen:v1" {
+		t.Errorf("catalog = %v", body)
+	}
+
+	e.rebuild(func(o *Options) { o.Catalog = fakeCatalog{err: httpx.Unavailable("github down")} })
+	e.want(e.do(http.MethodGet, "/catalog", ""), http.StatusServiceUnavailable)
 }

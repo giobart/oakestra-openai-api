@@ -6,6 +6,7 @@ import {
   Button,
   EmptyState,
   PageHeader,
+  plural,
   QueryErrorAlert,
   Skeleton,
   TooltipProvider,
@@ -27,18 +28,23 @@ import {
   useIsAdmin,
   useModels,
   useNodes,
+  usePublicUrl,
 } from '../api';
+import { baseUrl } from '../lib';
 import {
   assign,
+  drainsOn,
   EMPTY_PLAN,
+  lingeringRemovals,
   planSize,
   prune,
   restore,
+  routeOf,
   slotsOn,
   unassign,
   type Plan,
 } from '../placement-plan';
-import type { Model, Node } from '../types';
+import type { Deployment, Drain, Model, Node } from '../types';
 import { Canvas } from './Canvas';
 import {
   BoardContext,
@@ -46,12 +52,15 @@ import {
   DiffBadge,
   dragProps,
   formatResources,
+  GatewayCard,
   GRAB,
   layoutBoard,
+  RouteLines,
   Swatch,
   useDropTarget,
   WorkerCard,
   type Board,
+  type Box,
   type Drag,
 } from './placement-canvas';
 
@@ -133,7 +142,7 @@ function ModelPalette({
                   <Badge
                     variant={count > 0 ? 'secondary' : 'outline'}
                     className={`oai:gap-1 oai:tabular-nums ${count > 0 ? '' : 'oai:text-muted-foreground'}`}
-                    title={`On ${count} ${count === 1 ? 'node' : 'nodes'}`}
+                    title={`On ${plural(count, 'node')}`}
                   >
                     <ServerIcon aria-hidden />
                     {count}
@@ -173,14 +182,24 @@ function DiffCount({ count, kind }: { count: number; kind: 'added' | 'removed' }
   );
 }
 
+function BoardBox({ box, children }: { box: Box; children: React.ReactNode }) {
+  return (
+    <div className="oai:absolute" style={{ left: box.x, top: box.y, width: box.width, height: box.height }}>
+      {children}
+    </div>
+  );
+}
+
 /** Only shown while there is something to apply. */
 function ApplyBar({
   plan,
+  lingering,
   applying,
   onApply,
   onDiscard,
 }: {
   plan: Plan;
+  lingering: readonly Deployment[];
   applying: boolean;
   onApply: () => void;
   onDiscard: () => void;
@@ -203,10 +222,12 @@ function ApplyBar({
       <p role="status" className="oai:sr-only">
         {summary}
       </p>
+      {/* At the top because the canvas keeps the wheel for panning, so the page cannot be
+          scrolled to reach a bar at the bottom of a board taller than the window. */}
       <div
         inert={!visible}
-        className={`oai:absolute oai:bottom-4 oai:left-1/2 oai:-translate-x-1/2 oai:transition-[opacity,translate] oai:duration-200 ${
-          visible ? 'oai:pointer-events-auto' : 'oai:pointer-events-none oai:translate-y-3 oai:opacity-0'
+        className={`oai:absolute oai:top-4 oai:left-1/2 oai:-translate-x-1/2 oai:transition-[opacity,translate] oai:duration-200 ${
+          visible ? 'oai:pointer-events-auto' : 'oai:pointer-events-none oai:-translate-y-3 oai:opacity-0'
         }`}
       >
         <div className={`${FLOATING} oai:flex oai:items-center oai:gap-3 oai:py-1.5 oai:pr-1.5 oai:pl-4`}>
@@ -230,6 +251,20 @@ function ApplyBar({
             </Button>
           </span>
         </div>
+        {lingering.length > 0 ? (
+          <p
+            role="alert"
+            className={`${FLOATING} oai:mt-2 oai:flex oai:max-w-md oai:items-start oai:gap-2 oai:px-3 oai:py-2 oai:text-xs oai:text-muted-foreground`}
+          >
+            <TriangleAlertIcon aria-hidden className="oai:mt-0.5 oai:size-3.5 oai:shrink-0 oai:text-warning" />
+            <span>
+              {lingering.map((d) => d.model_name).join(', ')}{' '}
+              {lingering.length === 1 ? 'is' : 'are'} still downloading. The node keeps downloading
+              until it finishes or times out, and the model cannot be placed on that node again
+              until then.
+            </span>
+          </p>
+        ) : null}
       </div>
     </>
   );
@@ -250,6 +285,7 @@ export function PlacementPage() {
   const models = useMemo(() => modelsQuery.data ?? [], [modelsQuery.data]);
   const deployments = useMemo(() => deploymentsQuery.data ?? [], [deploymentsQuery.data]);
   const warnings = nodesQuery.data?.warnings ?? [];
+  const drains = useMemo<Drain[]>(() => nodesQuery.data?.drains ?? [], [nodesQuery.data]);
 
   // The data refreshes underneath the plan; entries that lost their subject are dropped.
   useEffect(() => {
@@ -274,9 +310,26 @@ export function PlacementPage() {
     return counts;
   }, [slots]);
   const layout = useMemo(
-    () => layoutBoard(nodes, (node) => slotsOfNode(node).length),
-    [nodes, slotsOfNode],
+    () =>
+      layoutBoard(
+        nodes,
+        (node) => slotsOfNode(node).length,
+        (node) => drainsOn(node, drains).length,
+      ),
+    [nodes, slotsOfNode, drains],
   );
+  const routes = useMemo(
+    () =>
+      layout.items.flatMap((item) => {
+        if (item.kind !== 'worker') return [];
+        const route = routeOf(slotsOfNode(item.node));
+        return route ? [{ card: item, route }] : [];
+      }),
+    [layout, slotsOfNode],
+  );
+  const publicUrl = usePublicUrl().data;
+  // No scheme, to save width.
+  const endpoint = publicUrl ? baseUrl(publicUrl).replace(/^https?:\/\//, '') : '/v1';
   const editable = admin && !applying;
   const board = useMemo<Board>(
     () => ({
@@ -284,6 +337,7 @@ export function PlacementPage() {
       models,
       drag,
       slotsOn: slotsOfNode,
+      drainsOn: (node) => drainsOn(node, drains),
       onDrop: (target) => {
         if (!drag) return;
         const lifted = drag.from ? unassign(plan, drag.from.slot, drag.from.node) : plan;
@@ -296,7 +350,7 @@ export function PlacementPage() {
       onUnassign: (node, slot) => setPlan(unassign(plan, slot, node)),
       onRestore: (deployment) => setPlan(restore(plan, deployment.id)),
     }),
-    [editable, drag, deployments, models, plan, slotsOfNode],
+    [editable, drag, deployments, drains, models, plan, slotsOfNode],
   );
   const placed = (model: Model) => placedCounts.get(model.id) ?? 0;
 
@@ -383,6 +437,7 @@ export function PlacementPage() {
                     {admin ? (
                       <ApplyBar
                         plan={plan}
+                        lingering={lingeringRemovals(plan, deployments)}
                         applying={applying}
                         onApply={() => void apply()}
                         onDiscard={() => setPlan(EMPTY_PLAN)}
@@ -391,19 +446,35 @@ export function PlacementPage() {
                   </>
                 }
               >
-                {layout.items.map((item) => (
-                  <div
-                    key={item.kind === 'cluster' ? `cluster:${item.name}` : `${item.node.cluster}/${item.node.name}`}
-                    className="oai:absolute"
-                    style={{ left: item.x, top: item.y, width: item.width, height: item.height }}
-                  >
-                    {item.kind === 'cluster' ? (
+                {/* On top so the ports on the card edges show. Routes only use the gaps, so they
+                    never cover a card. */}
+                {layout.items.map((item) =>
+                  item.kind === 'cluster' ? (
+                    <BoardBox key={`cluster:${item.name}`} box={item}>
                       <ClusterFrame name={item.name} workers={item.workers} />
-                    ) : (
+                    </BoardBox>
+                  ) : null,
+                )}
+                <BoardBox box={layout.gateway}>
+                  <GatewayCard
+                    endpoint={endpoint}
+                    live={routes.filter((r) => r.route === 'live').length}
+                    planned={routes.filter((r) => r.route === 'planned').length}
+                  />
+                </BoardBox>
+                {layout.items.map((item) =>
+                  item.kind === 'worker' ? (
+                    <BoardBox key={`${item.node.cluster}/${item.node.name}`} box={item}>
                       <WorkerCard node={item.node} />
-                    )}
-                  </div>
-                ))}
+                    </BoardBox>
+                  ) : null,
+                )}
+                <RouteLines
+                  gateway={layout.gateway}
+                  routes={routes}
+                  width={layout.width}
+                  height={layout.height}
+                />
               </Canvas>
             </BoardContext>
           </div>

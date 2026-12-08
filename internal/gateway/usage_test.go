@@ -142,7 +142,7 @@ func TestUsageFromPlayground(t *testing.T) {
 	g := newGateway(t, Options{Usage: log})
 	g.SetEndpoints([]Endpoint{endpointFor("d1", "llama", newEngine(t, nil))})
 	r := httptest.NewRequest(http.MethodPost, "/admin/v1/playground/chat/completions", strings.NewReader(chatBody))
-	g.ServeChat(httptest.NewRecorder(), r)
+	g.ServePlayground(APIChat)(httptest.NewRecorder(), r)
 	if u := log.only(t); u.Source != SourcePlayground || u.APIKeyID != "" || u.Status != 200 {
 		t.Fatalf("usage = %+v", u)
 	}
@@ -160,6 +160,10 @@ func TestExtractUsage(t *testing.T) {
 		{`no json`, 0, 0, false},
 		// The tail of a large body: only the end is valid JSON.
 		{`.2,0.3]}],"usage":{"prompt_tokens":5,"total_tokens":5}}`, 5, 0, true},
+		// vLLM's decision endpoints.
+		{`{"answers":[],"usage":{"input_tokens":7,"output_tokens":2}}`, 7, 2, true},
+		{`{"usage":{"input_tokens":7}}`, 7, 0, true},
+		{`{"usage":{"prompt_tokens":3,"input_tokens":7,"output_tokens":2}}`, 3, 2, true},
 	} {
 		u, ok := extractUsage([]byte(tc.doc))
 		if ok != tc.ok || u.Prompt != tc.prompt || u.Completion != tc.comp {
@@ -199,14 +203,14 @@ func TestAggregate(t *testing.T) {
 	from := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
 	at := func(h int, m time.Duration) time.Time { return from.Add(time.Duration(h)*time.Hour + m) }
 	writeUsage(t, s,
-		Usage{Time: at(0, 1), Source: SourceAPIKey, APIKeyID: "k1", Model: "auto", ServedModel: "llama",
+		Usage{Time: at(0, 1), Source: SourceAPIKey, APIKeyID: "k1", Endpoint: APIChat, Model: "auto", ServedModel: "llama",
 			Cluster: "c1", Node: "n1", Status: 200, PromptTokens: 10, CompletionTokens: 5, TTFT: 100 * time.Millisecond,
 			Duration: 500 * time.Millisecond},
-		Usage{Time: at(1, 1), Source: SourceAPIKey, APIKeyID: "k2", Model: "qwen", ServedModel: "qwen",
+		Usage{Time: at(1, 1), Source: SourceAPIKey, APIKeyID: "k2", Endpoint: APISystemOne, Model: "qwen", ServedModel: "qwen",
 			Cluster: "c1", Node: "n2", Status: 200, PromptTokens: 1, CompletionTokens: 1, TTFT: 300 * time.Millisecond,
 			Duration: 1500 * time.Millisecond},
 		// Failed, so its tokens and time stay out of OutputTPS.
-		Usage{Time: at(1, 2), Source: SourcePlayground, Model: "qwen", Status: 503, CompletionTokens: 4,
+		Usage{Time: at(1, 2), Source: SourcePlayground, Endpoint: APIDecisions, Model: "qwen", Status: 503, CompletionTokens: 4,
 			Duration: 10 * time.Second},
 		// Outside the window on both ends.
 		Usage{Time: from.Add(-time.Minute), Source: SourceAPIKey, Model: "x", Status: 200, PromptTokens: 99},
@@ -250,6 +254,16 @@ func TestAggregate(t *testing.T) {
 	}
 	if !keys["c1/n1"] || !keys["c1/n2"] || !keys[""] {
 		t.Fatalf("node groups %+v", rep.Groups)
+	}
+
+	q.GroupBy = GroupType
+	rep, _ = s.Aggregate(t.Context(), q)
+	byType := map[string]int64{}
+	for _, g := range rep.Groups {
+		byType[g.Key] = g.Requests
+	}
+	if len(byType) != 2 || byType[CapabilityChat] != 1 || byType[CapabilityDecisions] != 2 {
+		t.Fatalf("type groups %+v", rep.Groups)
 	}
 
 	q.GroupBy, q.APIKeyID = GroupSource, "k2"

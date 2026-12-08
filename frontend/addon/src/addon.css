@@ -107,3 +107,18 @@
     -webkit-text-fill-color: currentColor;
   }
 }
+
+/* Dots flowing along placement routes. Moves one dash period (1 + 23 in RouteLines) per loop. */
+@keyframes route-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+@utility route-flow {
+  animation: route-flow 0.9s linear infinite;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}

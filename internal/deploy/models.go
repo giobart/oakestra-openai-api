@@ -10,8 +10,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
 
@@ -23,6 +25,18 @@ const DefaultContainerPort = 8000
 const AutoModel = "auto"
 
 var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// Capabilities name the API families a model serves. The gateway routes a
+// request only to models with the capability of its route.
+const (
+	// CapabilityChat covers chat and text completions and embeddings.
+	CapabilityChat = "chat"
+	// CapabilityDecisions covers vLLM's /v1/systemone and /v1/decisions.
+	// The engine needs logprobs for them (EnableDecisions).
+	CapabilityDecisions = "decisions"
+)
+
+var knownCapabilities = []string{CapabilityChat, CapabilityDecisions}
 
 // Model is something that can be deployed. Name is the public id clients
 // send as "model".
@@ -39,12 +53,15 @@ type Model struct {
 	VGPUs         int               `json:"vgpus"`
 	Auto          bool              `json:"auto"`
 	Labels        map[string]string `json:"labels"`
-	CreatedAt     int64             `json:"created_at"`
-	UpdatedAt     int64             `json:"updated_at"`
+	// Capabilities is sorted, free of duplicates and never empty.
+	Capabilities []string `json:"capabilities"`
+	CreatedAt    int64    `json:"created_at"`
+	UpdatedAt    int64    `json:"updated_at"`
 }
 
 // ModelInput creates a model. Empty engine_image means the configured
-// default, container_port 0 means 8000 and auto defaults to true.
+// default, container_port 0 means 8000, auto defaults to true and an absent
+// capabilities list means chat only.
 type ModelInput struct {
 	Name          string            `json:"name"`
 	Reference     string            `json:"reference"`
@@ -56,6 +73,7 @@ type ModelInput struct {
 	VGPUs         int               `json:"vgpus,omitempty"`
 	Auto          *bool             `json:"auto,omitempty"`
 	Labels        map[string]string `json:"labels,omitempty"`
+	Capabilities  []string          `json:"capabilities,omitempty"`
 }
 
 // ModelPatch changes the non-nil fields of a model. JSON null cannot be
@@ -64,7 +82,8 @@ type ModelInput struct {
 // the configured default image.
 //
 // While a model has deployments only Auto and Labels may change: every
-// other field is baked into running services.
+// other field is baked into running services (capabilities through the
+// argv, see EnableDecisions).
 type ModelPatch struct {
 	Name          *string            `json:"name,omitempty"`
 	Reference     *string            `json:"reference,omitempty"`
@@ -76,6 +95,50 @@ type ModelPatch struct {
 	VGPUs         *int               `json:"vgpus,omitempty"`
 	Auto          *bool              `json:"auto,omitempty"`
 	Labels        *map[string]string `json:"labels,omitempty"`
+	Capabilities  *[]string          `json:"capabilities,omitempty"`
+}
+
+// referenceCheckTimeout bounds the registry call made while saving a model.
+const referenceCheckTimeout = 15 * time.Second
+
+// ReferenceChecker verifies that an OCI reference names a ModelPack model.
+// It returns errors that wrap the modelpack sentinels.
+type ReferenceChecker interface {
+	Check(ctx context.Context, ref string) error
+}
+
+// checkReference refuses a reference that provably is not a usable model.
+// Anything else (private, registry down, odd answer) saves anyway: the CSI
+// driver on the node may hold credentials the addon lacks, and a registry
+// outage must not block editing models.
+func (m *Manager) checkReference(ctx context.Context, ref string) error {
+	if m.refs == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, referenceCheckTimeout)
+	defer cancel()
+	err := m.refs.Check(ctx, ref)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, modelpack.ErrInvalidReference), errors.Is(err, modelpack.ErrNotFound), errors.Is(err, modelpack.ErrNotModelPack):
+		msg := referenceMessage(err)
+		e := httpx.Unprocessable("invalid model: reference %s", msg).Wrap(err)
+		e.Details = map[string]string{"reference": msg}
+		return e
+	default:
+		m.log.Warn("model reference not verified, saving anyway", "reference", ref, "err", err)
+		return nil
+	}
+}
+
+// referenceMessage prefers the registry error's own message, which says
+// what to do about the problem.
+func referenceMessage(err error) string {
+	if he, ok := errors.AsType[*httpx.Error](err); ok {
+		return he.Message
+	}
+	return err.Error()
 }
 
 // CreateModel validates in and stores it as a new model.
@@ -93,11 +156,15 @@ func (m *Manager) CreateModel(ctx context.Context, in ModelInput) (Model, error)
 		VGPUs:         in.VGPUs,
 		Auto:          in.Auto == nil || *in.Auto,
 		Labels:        maps.Clone(in.Labels),
+		Capabilities:  slices.Clone(in.Capabilities),
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
 	m.normalize(&mod)
 	if err := validateModel(mod); err != nil {
+		return Model{}, err
+	}
+	if err := m.checkReference(ctx, mod.Reference); err != nil {
 		return Model{}, err
 	}
 	cols, err := modelColumns(mod)
@@ -106,8 +173,8 @@ func (m *Manager) CreateModel(ctx context.Context, in ModelInput) (Model, error)
 	}
 	_, err = m.db.ExecContext(ctx,
 		`INSERT INTO models (id, name, reference, engine_image, engine_args, command, container_port,
-		   memory_mb, vgpus, auto, labels, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, cols...)
+		   memory_mb, vgpus, auto, labels, created_at, updated_at, capabilities)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, cols...)
 	if isUniqueViolation(err) {
 		return Model{}, httpx.Conflict("a model named %q exists already", mod.Name)
 	}
@@ -152,6 +219,27 @@ func (m *Manager) ListModels(ctx context.Context) ([]Model, error) {
 // locked fields is accepted for a deployed model, so a form that always
 // sends every field still works.
 func (m *Manager) UpdateModel(ctx context.Context, id string, p ModelPatch) (Model, error) {
+	// The registry call stays outside the transaction, which holds the
+	// database's only writer. The transaction re-reads the model, so a
+	// reference changed in between is checked again below.
+	var checked string
+	if p.Reference != nil && m.refs != nil {
+		cur, err := m.GetModel(ctx, id)
+		if err != nil {
+			return Model{}, err
+		}
+		next := applyPatch(cur, p)
+		m.normalize(&next)
+		if err := validateModel(next); err != nil {
+			return Model{}, err
+		}
+		if next.Reference != cur.Reference {
+			if err := m.checkReference(ctx, next.Reference); err != nil {
+				return Model{}, err
+			}
+			checked = next.Reference
+		}
+	}
 	var out Model
 	err := m.db.Tx(ctx, func(tx *sql.Tx) error {
 		cur, err := getModel(ctx, tx, `WHERE id = ?`, id)
@@ -162,6 +250,9 @@ func (m *Manager) UpdateModel(ctx context.Context, id string, p ModelPatch) (Mod
 		m.normalize(&next)
 		if err := validateModel(next); err != nil {
 			return err
+		}
+		if m.refs != nil && next.Reference != cur.Reference && next.Reference != checked {
+			return httpx.Conflict("model %q changed while it was being updated; try again", cur.Name)
 		}
 		if !sameEngine(cur, next) {
 			n, err := countDeployments(ctx, tx, id)
@@ -179,7 +270,8 @@ func (m *Manager) UpdateModel(ctx context.Context, id string, p ModelPatch) (Mod
 		}
 		_, err = tx.ExecContext(ctx,
 			`UPDATE models SET name = ?2, reference = ?3, engine_image = ?4, engine_args = ?5, command = ?6,
-			   container_port = ?7, memory_mb = ?8, vgpus = ?9, auto = ?10, labels = ?11, updated_at = ?13
+			   container_port = ?7, memory_mb = ?8, vgpus = ?9, auto = ?10, labels = ?11, updated_at = ?13,
+			   capabilities = ?14
 			 WHERE id = ?1`, cols...)
 		if isUniqueViolation(err) {
 			return httpx.Conflict("a model named %q exists already", next.Name)
@@ -238,6 +330,18 @@ func (m *Manager) normalize(mod *Model) {
 	if mod.Labels == nil {
 		mod.Labels = map[string]string{}
 	}
+	// Only nil (absent) gets the default: an explicit empty list is a
+	// mistake that validateModel reports.
+	if mod.Capabilities == nil {
+		mod.Capabilities = []string{CapabilityChat}
+	}
+	slices.Sort(mod.Capabilities)
+	mod.Capabilities = slices.Compact(mod.Capabilities)
+}
+
+// Serves reports whether the model has capability c.
+func (m Model) Serves(c string) bool {
+	return slices.Contains(m.Capabilities, c)
 }
 
 func validateModel(mod Model) error {
@@ -265,6 +369,11 @@ func validateModel(mod Model) error {
 	}
 	if _, ok := mod.Labels[""]; ok {
 		problems["labels"] = "keys must not be empty"
+	}
+	if len(mod.Capabilities) == 0 || slices.ContainsFunc(mod.Capabilities, func(c string) bool {
+		return !slices.Contains(knownCapabilities, c)
+	}) {
+		problems["capabilities"] = `must be a non-empty list of "chat" and "decisions"`
 	}
 	if len(problems) == 0 {
 		return nil
@@ -308,6 +417,14 @@ func applyPatch(cur Model, p ModelPatch) Model {
 	if p.Labels != nil {
 		next.Labels = maps.Clone(*p.Labels)
 	}
+	if p.Capabilities != nil {
+		next.Capabilities = slices.Clone(*p.Capabilities)
+		if next.Capabilities == nil {
+			// Clone turns a nil slice inside the pointer into nil, which
+			// normalize would read as "absent" and default.
+			next.Capabilities = []string{}
+		}
+	}
 	return next
 }
 
@@ -317,11 +434,12 @@ func sameEngine(a, b Model) bool {
 	return a.Name == b.Name && a.Reference == b.Reference && a.EngineImage == b.EngineImage &&
 		slices.Equal(a.EngineArgs, b.EngineArgs) &&
 		(a.Command == nil) == (b.Command == nil) && slices.Equal(a.Command, b.Command) &&
-		a.ContainerPort == b.ContainerPort && a.MemoryMB == b.MemoryMB && a.VGPUs == b.VGPUs
+		a.ContainerPort == b.ContainerPort && a.MemoryMB == b.MemoryMB && a.VGPUs == b.VGPUs &&
+		slices.Equal(a.Capabilities, b.Capabilities)
 }
 
 const modelSelect = `SELECT id, name, reference, engine_image, engine_args, command, container_port,
-	memory_mb, vgpus, auto, labels, created_at, updated_at FROM models `
+	memory_mb, vgpus, auto, labels, created_at, updated_at, capabilities FROM models `
 
 // errModelNotFound lets a caller that refers to a model, rather than asks
 // for one, tell a missing model apart without reading HTTP statuses.
@@ -341,13 +459,13 @@ func getModel(ctx context.Context, q store.Querier, where, arg string) (Model, e
 
 func scanModel(s scanner) (Model, error) {
 	var (
-		mod          Model
-		args, labels string
-		command      sql.NullString
-		auto         int
+		mod                Model
+		args, labels, caps string
+		command            sql.NullString
+		auto               int
 	)
 	err := s.Scan(&mod.ID, &mod.Name, &mod.Reference, &mod.EngineImage, &args, &command,
-		&mod.ContainerPort, &mod.MemoryMB, &mod.VGPUs, &auto, &labels, &mod.CreatedAt, &mod.UpdatedAt)
+		&mod.ContainerPort, &mod.MemoryMB, &mod.VGPUs, &auto, &labels, &mod.CreatedAt, &mod.UpdatedAt, &caps)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Model{}, err
@@ -366,6 +484,9 @@ func scanModel(s scanner) (Model, error) {
 	if err := json.Unmarshal([]byte(labels), &mod.Labels); err != nil {
 		return Model{}, fmt.Errorf("deploy: model %s labels: %w", mod.ID, err)
 	}
+	if err := json.Unmarshal([]byte(caps), &mod.Capabilities); err != nil {
+		return Model{}, fmt.Errorf("deploy: model %s capabilities: %w", mod.ID, err)
+	}
 	if mod.EngineArgs == nil {
 		mod.EngineArgs = []string{}
 	}
@@ -375,7 +496,8 @@ func scanModel(s scanner) (Model, error) {
 	return mod, nil
 }
 
-// modelColumns returns the column values in table order, id first.
+// modelColumns returns the column values in table order, id first; columns
+// added by later migrations come after updated_at, as in the table.
 func modelColumns(mod Model) ([]any, error) {
 	args, err := json.Marshal(mod.EngineArgs)
 	if err != nil {
@@ -384,6 +506,10 @@ func modelColumns(mod Model) ([]any, error) {
 	labels, err := json.Marshal(mod.Labels)
 	if err != nil {
 		return nil, fmt.Errorf("deploy: encode labels: %w", err)
+	}
+	caps, err := json.Marshal(mod.Capabilities)
+	if err != nil {
+		return nil, fmt.Errorf("deploy: encode capabilities: %w", err)
 	}
 	var command sql.NullString
 	if mod.Command != nil {
@@ -398,7 +524,7 @@ func modelColumns(mod Model) ([]any, error) {
 		auto = 1
 	}
 	return []any{mod.ID, mod.Name, mod.Reference, mod.EngineImage, string(args), command,
-		mod.ContainerPort, mod.MemoryMB, mod.VGPUs, auto, string(labels), mod.CreatedAt, mod.UpdatedAt}, nil
+		mod.ContainerPort, mod.MemoryMB, mod.VGPUs, auto, string(labels), mod.CreatedAt, mod.UpdatedAt, string(caps)}, nil
 }
 
 func countDeployments(ctx context.Context, q store.Querier, modelID string) (int, error) {

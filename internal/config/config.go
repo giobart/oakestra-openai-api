@@ -76,7 +76,12 @@ type Config struct {
 	EnginePortRange PortRange `env:"OOA_ENGINE_PORT_RANGE" envDefault:"18000-18999"`
 	// DefaultEngineImage is prefilled for new models. The tag is pinned
 	// because the default engine argv is written against that vLLM's flags.
-	DefaultEngineImage string `env:"OOA_DEFAULT_ENGINE_IMAGE" envDefault:"docker.io/vllm/vllm-openai:v0.29.0"`
+	DefaultEngineImage string `env:"OOA_DEFAULT_ENGINE_IMAGE" envDefault:"docker.io/vllm/vllm-openai:v0.34.0"`
+	// CatalogRepo is the GitHub repository (owner/name) the Models page
+	// lists ready-made models from; empty turns the catalog off.
+	CatalogRepo string `env:"OOA_CATALOG_REPO" envDefault:"robertjndw/oakestra-modelpack-models"`
+	// CatalogRef is the branch, tag or commit of CatalogRepo to read.
+	CatalogRef string `env:"OOA_CATALOG_REF" envDefault:"main"`
 
 	// ModelCSIDriver and ModelCSIRefKey are the CSI driver name and the
 	// volume attribute that carries the OCI model reference. They must match
@@ -326,9 +331,6 @@ func (p *PortRange) UnmarshalText(b []byte) error {
 
 // String formats the range as "lo-hi".
 func (p PortRange) String() string { return fmt.Sprintf("%d-%d", p.Lo, p.Hi) }
-
-// Contains reports whether port is inside the range.
-func (p PortRange) Contains(port int) bool { return port >= p.Lo && port <= p.Hi }
 
 // Size is the number of ports in the range.
 func (p PortRange) Size() int {

@@ -91,9 +91,18 @@ func TestCSIDriversReported(t *testing.T) {
 
 func deployModel(t *testing.T, node string) (oakestratest.ServiceView, *oakestratest.Fake, []oakestratest.Deployment) {
 	t.Helper()
+	svc, fake, deployed := deployStaged(t, node, 0)
+	return svc, fake, deployed()
+}
+
+// deployStaged is deployModel with a StageDelay; deployed reports what
+// OnDeploy has seen so far.
+func deployStaged(t *testing.T, node string, delay time.Duration) (oakestratest.ServiceView, *oakestratest.Fake, func() []oakestratest.Deployment) {
+	t.Helper()
 	var mu sync.Mutex
 	var deployed []oakestratest.Deployment
 	fake := oakestratest.New(oakestratest.Options{
+		StageDelay: delay,
 		OnDeploy: func(_ context.Context, d oakestratest.Deployment) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -143,9 +152,52 @@ func deployModel(t *testing.T, node string) (oakestratest.ServiceView, *oakestra
 	if !ok {
 		t.Fatal("service vanished")
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	return svc, fake, slices.Clone(deployed)
+	return svc, fake, func() []oakestratest.Deployment {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(deployed)
+	}
+}
+
+func TestStageDelayWalksInstance(t *testing.T) {
+	svc, fake, deployed := deployStaged(t, "gpu1", 50*time.Millisecond)
+	if st := svc.InstanceList[0].Status; st != oakestra.StatusNodeScheduled || len(deployed()) != 0 {
+		t.Fatalf("right after deploy: status %s, deployed %d", st, len(deployed()))
+	}
+	var seen []string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s, _ := fake.Service(svc.ID)
+		st := s.InstanceList[0].Status
+		if len(seen) == 0 || seen[len(seen)-1] != st {
+			seen = append(seen, st)
+		}
+		if st == oakestra.StatusRunning {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	want := []string{oakestra.StatusNodeScheduled, oakestra.StatusInstantiation, oakestra.StatusRunning}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("statuses = %v, want %v", seen, want)
+	}
+	if len(deployed()) != 1 {
+		t.Fatalf("OnDeploy ran %d times", len(deployed()))
+	}
+}
+
+func TestSetInstanceStatus(t *testing.T) {
+	svc, fake, _ := deployModel(t, "gpu1")
+	if err := fake.SetInstanceStatus(svc.ID, oakestra.StatusInstantiation, "pulling"); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := fake.Service(svc.ID)
+	if st, detail := s.CurrentStatus(); st != oakestra.StatusInstantiation || detail != "pulling" {
+		t.Fatalf("status = %s %q", st, detail)
+	}
+	if err := fake.SetInstanceStatus("missing", oakestra.StatusRunning, ""); err == nil {
+		t.Fatal("missing service accepted")
+	}
 }
 
 func TestSchedulerRejectsMissingCSIDriver(t *testing.T) {

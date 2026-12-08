@@ -2,7 +2,9 @@ import {
   Alert,
   AlertDescription,
   AlertTitle,
+  Badge,
   Button,
+  Checkbox,
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
@@ -28,12 +30,28 @@ import {
   ToggleGroupItem,
   plural,
 } from '@oakestra/ui';
-import { AlertCircleIcon, ChevronDownIcon, LoaderCircleIcon } from 'lucide-react';
-import { useState } from 'react';
+import {
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  LoaderCircleIcon,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 
-import { useSaveModel } from '../api';
-import { splitLines } from '../lib';
-import type { Model } from '../types';
+import { BackendError, useModelInspection, useNodes, useSaveModel } from '../api';
+import { formatMb, splitLines } from '../lib';
+import {
+  fitNodes,
+  formatGb,
+  formatTokens,
+  imageOlderThan,
+  inspectableReference,
+  mergeArgs,
+  suggestName,
+} from '../model-sizing';
+import type { CatalogModel, Capability, Model, ModelInspection, ModelRecommendation } from '../types';
+import { capabilitiesOf } from './playground/decision';
 
 type MemoryUnit = 'GB' | 'MB';
 
@@ -47,9 +65,10 @@ interface FormState {
   memoryUnit: MemoryUnit;
   vgpus: string;
   auto: boolean;
+  capabilities: Capability[];
 }
 
-type FieldName = 'name' | 'reference' | 'memory' | 'vgpus';
+type FieldName = 'name' | 'reference' | 'capabilities' | 'memory' | 'vgpus';
 type Errors = Partial<Record<FieldName, string>>;
 
 const MB_PER_GB = 1024;
@@ -75,9 +94,103 @@ const fromModel = (model?: Model): FormState => ({
   engineArgs: model?.engine_args.join('\n') ?? '',
   command: model?.command?.join('\n') ?? '',
   ...memoryFields(model?.memory_mb),
-  vgpus: String(model?.vgpus ?? 0),
+  // The default engine is vLLM for GPUs; a new model on CPU would not start.
+  vgpus: String(model?.vgpus ?? 1),
   auto: model?.auto ?? true,
+  capabilities: model ? capabilitiesOf(model) : ['chat'],
 });
+
+const CAPABILITIES: { value: Capability; label: string; description: string }[] = [
+  {
+    value: 'chat',
+    label: 'Chat',
+    description: 'Chat completions, completions and embeddings.',
+  },
+  {
+    value: 'decisions',
+    label: 'Decisions',
+    description: "vLLM's structured decisions: /v1/systemone and /v1/decisions.",
+  },
+];
+
+/** vLLM serves /v1/decisions from 0.33 (/v1/systemone from 0.32). */
+const DECISIONS_SINCE: [number, number] = [0, 33];
+
+const fromCatalog = (entry: CatalogModel): FormState => ({
+  ...fromModel(),
+  name: entry.name,
+  reference: entry.reference,
+  capabilities: entry.capabilities,
+  engineArgs: entry.engine_args.join('\n'),
+  ...memoryFields(entry.memory_mb),
+  ...(entry.memory_mb > 0 ? { vgpus: String(entry.vgpus) } : {}),
+});
+
+/**
+ * Catalog facts are all zero when the backend could not read the registry. Those fields stay
+ * untouched so the inspection fills them in; the ones the entry did supply are kept as they are.
+ */
+function catalogTouched(entry: CatalogModel): Set<Prefilled> {
+  const touched = new Set<Prefilled>(['name']);
+  if (entry.memory_mb > 0) {
+    touched.add('memory');
+    touched.add('vgpus');
+  }
+  if (entry.engine_args.length > 0) touched.add('engineArgs');
+  return touched;
+}
+
+/** Fields the inspection fills in until the user edits them. */
+const PREFILLED = ['name', 'memory', 'vgpus', 'engineArgs'] as const;
+type Prefilled = (typeof PREFILLED)[number];
+const isPrefilled = (field: string): field is Prefilled => (PREFILLED as readonly string[]).includes(field);
+
+/**
+ * The fields the user has not edited, set from the inspection. Untouched engine arguments hold
+ * only an earlier suggestion, so they are replaced rather than merged: switching from a Qwen to a
+ * Llama reference must not keep the Qwen parsers.
+ */
+function prefill(
+  form: FormState,
+  inspection: ModelInspection,
+  reference: string,
+  touched: ReadonlySet<Prefilled>,
+): FormState {
+  const rec = inspection.recommended;
+  const next = { ...form };
+  if (!touched.has('name')) next.name = suggestName(reference) || form.name;
+  if (!touched.has('memory')) Object.assign(next, memoryFields(rec.memory_mb));
+  if (!touched.has('vgpus')) next.vgpus = String(rec.vgpus);
+  if (!touched.has('engineArgs')) {
+    next.engineArgs = rec.engine_args.join('\n');
+  }
+  return next;
+}
+
+/** The recommendation applied on request: memory and GPUs replaced, missing flags added. */
+const applyRecommendation = (form: FormState, rec: ModelRecommendation): FormState => ({
+  ...form,
+  ...memoryFields(rec.memory_mb),
+  vgpus: String(rec.vgpus),
+  engineArgs: mergeArgs(splitLines(form.engineArgs), rec.engine_args).join('\n'),
+});
+
+/** Registry answers that say the reference cannot work; the others only mean "could not check". */
+const BLOCKING_REASONS = new Set(['not_found', 'not_modelpack', 'invalid_reference']);
+
+const reasonOf = (error: unknown): string | undefined =>
+  error instanceof BackendError && typeof error.details.reason === 'string'
+    ? error.details.reason
+    : undefined;
+
+function useDebounced<T>(value: T, ms: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return debounced;
+}
 
 // Mirrors validateModel in internal/deploy/models.go; the backend stays the authority and its
 // message is shown when it disagrees.
@@ -93,6 +206,7 @@ function validate(form: FormState): Errors {
     errors.name = '"auto" is reserved for automatic model selection.';
 
   if (!form.reference.trim()) errors.reference = 'Enter the ModelPack reference.';
+  if (form.capabilities.length === 0) errors.capabilities = 'Pick at least one.';
 
   const memory = Number(form.memory);
   if (!form.memory.trim()) errors.memory = 'Enter how much memory the engine needs.';
@@ -110,6 +224,7 @@ function validate(form: FormState): Errors {
 const FIELD_IDS: Record<FieldName, string> = {
   name: 'model-name',
   reference: 'model-reference',
+  capabilities: 'model-serves-chat',
   memory: 'model-memory',
   vgpus: 'model-gpus',
 };
@@ -127,22 +242,78 @@ const PLACEHOLDERS = ['{model_path}', '{name}', '{port}', '{api_key}'];
 const chip =
   'oai:rounded oai:bg-muted oai:px-1 oai:py-0.5 oai:font-mono oai:text-xs oai:text-foreground';
 
-/** Create dialog, or edit dialog when `model` is set. Remount it (key) to reset the form. */
-export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => void }) {
-  const [form, setForm] = useState(() => fromModel(model));
+/**
+ * Create dialog, or edit dialog when `model` is set. Remount it (key) to reset the form.
+ * `deployed` locks what the backend refuses to change while the model has deployments.
+ */
+export function ModelDialog({
+  model,
+  catalog,
+  deployed = false,
+  onClose,
+}: {
+  model?: Model;
+  /** Prefills a new model from a catalog entry; ignored when editing. */
+  catalog?: CatalogModel;
+  deployed?: boolean;
+  onClose: () => void;
+}) {
+  const [form, setForm] = useState(() => (catalog && !model ? fromCatalog(catalog) : fromModel(model)));
   // No errors before the first submit; after that they update while typing.
   const [submitted, setSubmitted] = useState(false);
   // The stored engine_image is never empty (the backend fills in its default), so only args and
   // a command count as "this model has custom engine settings worth showing".
   const [engineOpen, setEngineOpen] = useState(
-    () => (model?.engine_args.length ?? 0) > 0 || (model?.command?.length ?? 0) > 0,
+    () => form.engineArgs.trim() !== '' || (model?.command?.length ?? 0) > 0,
   );
   const save = useSaveModel();
-  const set = <K extends keyof FormState>(field: K, value: FormState[K]) =>
+  // Catalog values are curated, so they count as already set: the inspection of the same artifact
+  // must not replace them with its own guesses.
+  const touched = useRef(catalog && !model ? catalogTouched(catalog) : new Set<Prefilled>());
+  const set = <K extends keyof FormState>(field: K, value: FormState[K]) => {
+    if (isPrefilled(field)) touched.current.add(field);
     setForm((current) => ({ ...current, [field]: value }));
+  };
 
-  const errors = submitted ? validate(form) : {};
+  // Waits for a pause in typing, so the registry is asked once per reference and not per key.
+  const reference = useDebounced(inspectableReference(form.reference), 500);
+  const inspection = useModelInspection(reference);
+  const recommended = inspection.data?.recommended;
+  const prefilledFrom = useRef<ModelInspection | undefined>(undefined);
+  useEffect(() => {
+    // Only a new model is filled in by itself; editing one keeps its values and offers the
+    // recommendation instead.
+    const data = inspection.data;
+    if (model || !data || prefilledFrom.current === data) return;
+    prefilledFrom.current = data;
+    setForm((current) => prefill(current, data, reference, touched.current));
+  }, [model, inspection.data, reference]);
+
+  // The inspection is for the debounced reference; while the input is ahead of it, its verdict
+  // is about the previous text and must not block Save.
+  const inspectedCurrent = !!reference && reference === inspectableReference(form.reference);
+  const inspectionReason = inspectedCurrent && inspection.isError ? reasonOf(inspection.error) : undefined;
+  const referenceRefused =
+    inspectionReason !== undefined && BLOCKING_REASONS.has(inspectionReason) && inspection.isError
+      ? inspection.error.message
+      : undefined;
+  // The server's verdict on the reference as last submitted; typing a new one clears it.
+  const [refused, setRefused] = useState<{ reference: string; message: string } | null>(null);
+  const serverRefused = refused && refused.reference === form.reference.trim() ? refused.message : undefined;
+
+  const errors: Errors = submitted ? validate(form) : {};
+  const referenceError = errors.reference ?? referenceRefused ?? serverRefused;
+  if (referenceError) errors.reference = referenceError;
   const memoryMb = toMb(form.memory, form.memoryUnit);
+
+  function toggleCapability(capability: Capability, on: boolean) {
+    setForm((current) => {
+      const capabilities = CAPABILITIES.map((c) => c.value).filter((c) =>
+        c === capability ? on : current.capabilities.includes(c),
+      );
+      return { ...current, capabilities };
+    });
+  }
 
   function changeUnit(unit: MemoryUnit) {
     // Converting keeps the amount the same; a bare unit flip would silently change 16 GB to 16 MB.
@@ -178,9 +349,19 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
           memory_mb: memoryMb,
           vgpus: Number(form.vgpus) || 0,
           auto: form.auto,
+          capabilities: form.capabilities,
         },
       },
-      { onSuccess: onClose },
+      {
+        onSuccess: onClose,
+        onError: (error) => {
+          const message = error instanceof BackendError ? error.details.reference : undefined;
+          if (typeof message === 'string') {
+            setRefused({ reference: form.reference.trim(), message });
+            document.getElementById(FIELD_IDS.reference)?.focus();
+          }
+        },
+      },
     );
   }
 
@@ -198,7 +379,7 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
 
           <div className="oai:min-h-0 oai:flex-1 oai:overflow-y-auto oai:px-6 oai:py-5">
             <FieldGroup className="oai:gap-6">
-              {save.isError ? (
+              {save.isError && !serverRefused ? (
                 <Alert variant="destructive">
                   <AlertCircleIcon aria-hidden />
                   <AlertTitle>Could not save the model</AlertTitle>
@@ -244,7 +425,17 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
                     CSI driver.
                   </FieldDescription>
                   <FieldError>{errors.reference}</FieldError>
+                  {reference ? (
+                    <InspectionSummary inspection={inspection} refused={!!referenceRefused} />
+                  ) : null}
                 </Field>
+                <ServesField
+                  value={form.capabilities}
+                  engineImage={form.engineImage}
+                  locked={deployed}
+                  error={errors.capabilities}
+                  onToggle={toggleCapability}
+                />
               </FieldSet>
 
               <FieldSeparator />
@@ -304,10 +495,25 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
                       aria-invalid={!!errors.vgpus}
                       aria-describedby="model-gpus-hint"
                     />
-                    <FieldDescription id="model-gpus-hint">0 runs on CPU only.</FieldDescription>
+                    <FieldDescription id="model-gpus-hint">
+                      The default vLLM image needs 1. 0 runs on CPU only.
+                    </FieldDescription>
                     <FieldError>{errors.vgpus}</FieldError>
                   </Field>
                 </div>
+                {recommended ? (
+                  <RecommendationLine
+                    recommended={recommended}
+                    form={form}
+                    onApply={() => {
+                      touched.current.add('memory').add('vgpus').add('engineArgs');
+                      setForm((current) => applyRecommendation(current, recommended));
+                    }}
+                  />
+                ) : null}
+                {memoryMb > 0 && !errors.memory ? (
+                  <NodeFitSummary memoryMb={memoryMb} vgpus={Number(form.vgpus) || 0} />
+                ) : null}
                 <Field
                   orientation="horizontal"
                   className="oai:items-start oai:rounded-lg oai:border oai:p-4"
@@ -375,11 +581,13 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
                         className="oai:font-mono oai:text-[13px]"
                         value={form.engineArgs}
                         onChange={(e) => set('engineArgs', e.target.value)}
-                        placeholder={'--max-model-len\n8192'}
+                        placeholder={'--reasoning-parser=qwen3\n--enable-auto-tool-choice\n--tool-call-parser=hermes'}
                         aria-describedby="model-args-hint"
                       />
                       <FieldDescription id="model-args-hint">
-                        One argument per line, appended to the engine command.
+                        One argument per line, appended to the engine command. With vLLM the addon adds
+                        --max-model-len=auto, and --gpu-memory-utilization on GPUs without their own
+                        memory, unless you set them here.
                       </FieldDescription>
                     </Field>
                     <Field>
@@ -415,7 +623,7 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
             <Button type="button" variant="outline" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" disabled={save.isPending}>
+            <Button type="submit" disabled={save.isPending || !!referenceRefused}>
               {save.isPending ? (
                 <>
                   <LoaderCircleIcon aria-hidden className="oai:animate-spin" />
@@ -431,5 +639,215 @@ export function ModelDialog({ model, onClose }: { model?: Model; onClose: () => 
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Which API families the model serves, as checkbox cards. */
+function ServesField({
+  value,
+  engineImage,
+  locked,
+  error,
+  onToggle,
+}: {
+  value: Capability[];
+  engineImage: string;
+  locked: boolean;
+  error: string | undefined;
+  onToggle: (capability: Capability, on: boolean) => void;
+}) {
+  const decisions = value.includes('decisions');
+  // An empty image is the backend's default, which is new enough.
+  const oldImage = decisions && imageOlderThan(engineImage, ...DECISIONS_SINCE);
+  return (
+    <FieldSet className="oai:gap-0" data-invalid={!!error} aria-describedby="model-serves-hint">
+      <FieldLegend variant="label">Serves</FieldLegend>
+      <div className="oai:grid oai:gap-2 oai:sm:grid-cols-2">
+        {CAPABILITIES.map((option) => {
+          const id = `model-serves-${option.value}`;
+          return (
+            <label
+              key={option.value}
+              htmlFor={id}
+              className="oai:flex oai:cursor-pointer oai:items-start oai:gap-3 oai:rounded-lg oai:border oai:p-3 oai:transition-colors oai:hover:bg-muted/40 oai:has-[[data-state=checked]]:border-primary/50 oai:has-[[data-state=checked]]:bg-primary/5 oai:has-[:disabled]:cursor-not-allowed oai:has-[:disabled]:opacity-70"
+            >
+              <Checkbox
+                id={id}
+                className="oai:mt-0.5"
+                checked={value.includes(option.value)}
+                disabled={locked}
+                onCheckedChange={(checked) => onToggle(option.value, checked === true)}
+                aria-labelledby={`${id}-label`}
+                aria-describedby={`${id}-hint`}
+                aria-invalid={!!error}
+              />
+              <span className="oai:grid oai:gap-0.5">
+                <span id={`${id}-label`} className="oai:text-sm oai:font-medium">
+                  {option.label}
+                </span>
+                <span id={`${id}-hint`} className="oai:text-xs oai:text-muted-foreground">
+                  {option.description}
+                </span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <FieldDescription id="model-serves-hint" className="oai:mt-2">
+        {locked
+          ? 'Locked while the model has deployments. Remove them on the Placement page to change it.'
+          : decisions
+            ? 'vLLM is started with --logprobs-mode=raw_logprobs, which decisions need.'
+            : 'A general model like Qwen3 serves both from one engine; a dedicated decision checkpoint only serves decisions.'}
+      </FieldDescription>
+      <FieldError className="oai:mt-2">{error}</FieldError>
+      {oldImage ? (
+        <Alert variant="warning" className="oai:mt-3">
+          <AlertTriangleIcon aria-hidden />
+          <AlertTitle>This engine image is too old for decisions</AlertTitle>
+          <AlertDescription>
+            vLLM serves /v1/systemone from v0.32 and /v1/decisions from v0.33. Use a newer image, or
+            leave the image empty for the default.
+          </AlertDescription>
+        </Alert>
+      ) : null}
+    </FieldSet>
+  );
+}
+
+/** What the artifact says about the model, under the reference field. */
+function InspectionSummary({
+  inspection,
+  refused,
+}: {
+  inspection: ReturnType<typeof useModelInspection>;
+  /** The reference field already shows this error in red. */
+  refused: boolean;
+}) {
+  if (inspection.isPending) {
+    return (
+      <FieldDescription className="oai:flex oai:items-center oai:gap-2">
+        <LoaderCircleIcon aria-hidden className="oai:size-3.5 oai:animate-spin" />
+        Reading the model from its registry...
+      </FieldDescription>
+    );
+  }
+  if (inspection.isError) {
+    if (refused) return null;
+    const reason = reasonOf(inspection.error);
+    // Private or unreachable registries are common and fine: the node may have the credentials
+    // this server lacks, so the reference is kept as typed.
+    if (reason === 'private' || reason === 'unreachable') {
+      return (
+        <p role="status" className="oai:text-sm oai:text-warning">
+          Could not verify this reference: {inspection.error.message}. It will be saved as is.
+        </p>
+      );
+    }
+    return (
+      <FieldDescription role="status">
+        Could not read the model: {inspection.error.message}
+      </FieldDescription>
+    );
+  }
+  const { model, recommended } = inspection.data;
+  const facts = [model.family, model.param_size, model.precision].filter(Boolean).join(' · ');
+  return (
+    <div
+      role="status"
+      aria-label="Model details"
+      className="oai:flex oai:flex-wrap oai:items-center oai:gap-1.5"
+    >
+      {facts ? <Badge variant="secondary">{facts}</Badge> : null}
+      {model.weights_bytes > 0 ? (
+        <Badge variant="outline">{formatGb(model.weights_bytes)} weights</Badge>
+      ) : null}
+      {model.max_context ? (
+        <Badge variant="outline">{formatTokens(model.max_context)} context</Badge>
+      ) : null}
+      {model.reasoning ? <Badge variant="outline">Thinking</Badge> : null}
+      {model.tool_calls ? <Badge variant="outline">Tool calls</Badge> : null}
+      {recommended.engine_args.length === 0 && (model.reasoning || model.tool_calls) ? (
+        <span className="oai:text-xs oai:text-muted-foreground">
+          No known vLLM parser for this format; add one under Engine if you need it.
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+/** The recommendation, with a button to use it once the form differs from it. */
+function RecommendationLine({
+  recommended,
+  form,
+  onApply,
+}: {
+  recommended: ModelRecommendation;
+  form: FormState;
+  onApply: () => void;
+}) {
+  const args = splitLines(form.engineArgs);
+  const applied =
+    toMb(form.memory, form.memoryUnit) === recommended.memory_mb &&
+    Number(form.vgpus) === recommended.vgpus &&
+    mergeArgs(args, recommended.engine_args).length === args.length;
+  const gpus = plural(recommended.vgpus, 'GPU');
+  return (
+    <div className="oai:flex oai:flex-wrap oai:items-center oai:justify-between oai:gap-2 oai:rounded-lg oai:bg-muted/50 oai:px-3 oai:py-2 oai:text-sm">
+      <span className="oai:text-muted-foreground">
+        Recommended: <span className="oai:text-foreground">{formatMb(recommended.memory_mb)}</span>{' '}
+        and <span className="oai:text-foreground">{gpus}</span>, enough for the weights and a{' '}
+        {formatTokens(recommended.context_length)} token context. More memory gives a longer one.
+      </span>
+      {applied ? null : (
+        <Button type="button" variant="outline" size="sm" onClick={onApply}>
+          Use recommended
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** Which nodes could run the model with the resources as entered. */
+function NodeFitSummary({ memoryMb, vgpus }: { memoryMb: number; vgpus: number }) {
+  const nodes = useNodes();
+  if (!nodes.data) return null;
+  const fits = fitNodes(nodes.data.nodes, memoryMb, vgpus);
+  // Without a node that has the CSI driver nothing can be placed anyway; the Placement page
+  // explains that.
+  if (fits.length === 0) return null;
+
+  const good = fits.filter((f) => f.fits);
+  if (good.length === 0) {
+    return (
+      <Alert variant="warning">
+        <AlertTriangleIcon aria-hidden />
+        <AlertTitle>No node can run this model</AlertTitle>
+        <AlertDescription>
+          <ul className="oai:flex oai:flex-col oai:gap-0.5">
+            {fits.map((f) => (
+              <li key={`${f.node.cluster}/${f.node.name}`}>
+                {f.node.name} {f.reason}.
+              </li>
+            ))}
+          </ul>
+          {vgpus > 0 ? 'Use less memory, or a smaller or more strongly quantized model.' : null}
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  const names = good.map((f) => f.node.name);
+  const shown = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
+  const busy = good.filter((f) => f.busy);
+  return (
+    <p className="oai:flex oai:items-start oai:gap-2 oai:text-sm oai:text-muted-foreground">
+      <CheckIcon aria-hidden className="oai:mt-0.5 oai:size-4 oai:shrink-0 oai:text-success" />
+      <span>
+        Fits on {shown}.
+        {busy.length > 0
+          ? ` ${busy.map((f) => f.node.name).join(', ')} ${busy.length === 1 ? 'has' : 'have'} less free memory than that right now.`
+          : null}
+      </span>
+    </p>
   );
 }

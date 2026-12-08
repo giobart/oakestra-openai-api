@@ -59,12 +59,18 @@ func (m *Manager) tick(ctx context.Context) {
 			delete(m.probeFailures, id)
 		}
 	}
+	m.pruneDrains(ctx)
 	m.publish(ctx, false)
 }
 
 // step advances a deployment that is not serving; serving ones are
 // handled by tick, which probes them together.
 func (m *Manager) step(ctx context.Context, r row) {
+	// Scheduling has its phase from Oakestra; the other states have one
+	// phase each, set here for rows from before phases existed.
+	if r.State != StateScheduling {
+		m.setPhase(ctx, &r, phaseFor(r.State, ""))
+	}
 	switch r.State {
 	case StatePending:
 		m.stepPending(ctx, r)
@@ -198,6 +204,7 @@ func (m *Manager) stepScheduling(ctx context.Context, r row) {
 		m.transition(ctx, r, StateFailed, reason)
 		return
 	}
+	m.setPhase(ctx, &r, phaseFor(r.State, currentStatus(svc)))
 	if waited := m.now().Sub(r.stateSince); waited > m.cfg.ScheduleTimeout {
 		m.transition(ctx, r, StateFailed, fmt.Sprintf("Oakestra did not report the engine running within %s (status %q)",
 			m.cfg.ScheduleTimeout, currentStatus(svc)))
@@ -277,7 +284,6 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 		m.log.Error("deploy: delete deployment row", "deployment", r.ID, "err", err)
 		return
 	}
-	delete(m.probeFailures, r.ID)
 	m.log.Info("deploy: deployment removed", "deployment", r.ID, "model", r.ModelName)
 }
 
@@ -329,11 +335,17 @@ func (m *Manager) placementNode(ctx context.Context, r row) (Node, error) {
 	if err != nil {
 		return Node{}, err
 	}
-	n, ok := nl.find(r.Cluster, r.Node)
-	if !ok && slices.Contains(nl.failedClusters, r.Cluster) {
-		return Node{}, fmt.Errorf("the nodes of cluster %q cannot be listed right now", r.Cluster)
-	}
-	return n, nil
+	n, _, err := nl.find(r.Cluster, r.Node)
+	return n, err
+}
+
+// engineCommand is the SLA cmd: the model's argv plus the flags the server
+// adds to a vLLM argv that lacks them.
+func (m *Manager) engineCommand(r row, mod Model, node Node) []string {
+	argv := EngineArgv(mod, m.cfg.ModelMountPath, r.engineKey)
+	argv = CapUnifiedMemory(argv, mod, node)
+	argv = FitContextLength(argv)
+	return EnableDecisions(argv, mod)
 }
 
 func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec {
@@ -341,7 +353,7 @@ func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec 
 		Name:          r.serviceName,
 		Namespace:     m.cfg.AppNS,
 		Image:         mod.EngineImage,
-		Command:       CapUnifiedMemory(EngineArgv(mod, m.cfg.ModelMountPath, r.engineKey), mod, node),
+		Command:       m.engineCommand(r, mod, node),
 		HostPort:      r.hostPort,
 		ContainerPort: mod.ContainerPort,
 		MemoryMB:      mod.MemoryMB,
@@ -417,9 +429,10 @@ func (m *Manager) setServiceID(ctx context.Context, id, serviceID string) error 
 // the step wins.
 func (m *Manager) transition(ctx context.Context, r row, to State, errText string) {
 	now := store.Millis(m.now())
+	args := append([]any{to, errText, now, now}, phaseArgs(phaseFor(to, ""), now)...)
 	res, err := m.db.ExecContext(ctx,
-		`UPDATE deployments SET state = ?, error = ?, state_since = ?, updated_at = ? WHERE id = ? AND state = ?`,
-		to, errText, now, now, r.ID, r.State)
+		`UPDATE deployments SET state = ?, error = ?, state_since = ?, updated_at = ?, `+phaseSet+` WHERE id = ? AND state = ?`,
+		append(args, r.ID, r.State)...)
 	if err != nil {
 		m.log.Error("deploy: update deployment state", "deployment", r.ID, "to", to, "err", err)
 		return
@@ -433,6 +446,21 @@ func (m *Manager) transition(ctx context.Context, r row, to State, errText strin
 	}
 	m.log.Log(ctx, level, "deploy: deployment state changed", "deployment", r.ID, "model", r.ModelName,
 		"from", r.State, "to", to, "error", errText)
+}
+
+// setPhase records phase p for r, guarded by state like note.
+func (m *Manager) setPhase(ctx context.Context, r *row, p Phase) {
+	if r.Phase == p {
+		return
+	}
+	now := store.Millis(m.now())
+	args := append(phaseArgs(p, now), now, r.ID, r.State)
+	if _, err := m.db.ExecContext(ctx,
+		`UPDATE deployments SET `+phaseSet+`, updated_at = ? WHERE id = ? AND state = ?`, args...); err != nil {
+		m.log.Error("deploy: record deployment phase", "deployment", r.ID, "err", err)
+		return
+	}
+	r.Phase = p
 }
 
 // note records the outcome of a step that did not change the state: the

@@ -80,7 +80,7 @@ func newGateway(t *testing.T, o Options) *Gateway {
 }
 
 func endpointFor(id, model string, e *engine) Endpoint {
-	return Endpoint{DeploymentID: id, ModelID: "m_" + model, ModelName: model, Auto: true, Node: "node-" + id,
+	return Endpoint{DeploymentID: id, ModelName: model, Auto: true, Node: "node-" + id,
 		Cluster: "c1", BaseURL: e.URL, EngineKey: "engine-" + id}
 }
 
@@ -646,7 +646,7 @@ func TestFailedEndpointIsTriedLast(t *testing.T) {
 	waitInflightZero(t, g)
 }
 
-func TestServeChatSkipsKeyAndScrubsHeaders(t *testing.T) {
+func TestServePlaygroundSkipsKeyAndScrubsHeaders(t *testing.T) {
 	a := newEngine(t, nil)
 	g := newGateway(t, Options{})
 	g.SetEndpoints([]Endpoint{endpointFor("d1", "llama", a)})
@@ -656,7 +656,7 @@ func TestServeChatSkipsKeyAndScrubsHeaders(t *testing.T) {
 	r.Header.Set("Cookie", "session=secret")
 	r.Header.Set("X-OOA-Tier", "gold")
 	rec := httptest.NewRecorder()
-	g.ServeChat(rec, r)
+	g.ServePlayground(APIChat)(rec, r)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"hi"`) {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}

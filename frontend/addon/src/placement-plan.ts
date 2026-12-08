@@ -1,5 +1,5 @@
 import { formatMb } from './lib';
-import type { Deployment, Model, Node } from './types';
+import type { Deployment, Drain, Model, Node } from './types';
 
 /** A model the user put on a node but has not applied yet. */
 interface Assignment {
@@ -55,7 +55,6 @@ interface Capacity {
   /** The most memory the plan could free up: what is free now plus what planned removals release. */
   memoryMax: number;
   gpusFree: number;
-  gpusTotal: number;
 }
 
 /**
@@ -78,7 +77,7 @@ export function capacity(node: Node, slots: readonly Slot[]): Capacity {
       if (slot.kind === 'added') memoryFree -= memory;
     }
   }
-  return { memoryFree, memoryMax, gpusFree: Math.max(gpusFree, 0), gpusTotal: node.vgpus };
+  return { memoryFree, memoryMax, gpusFree: Math.max(gpusFree, 0) };
 }
 
 /** Why a node cannot take any model, or null when it can. */
@@ -88,10 +87,32 @@ export function nodeBlocker(node: Node): string | null {
   return null;
 }
 
-/** Why this model cannot go on this node under the current plan, or null when it can. */
-export function dropBlocker(node: Node, model: Model, slots: readonly Slot[]): string | null {
+/** The drains still in force on a node. */
+export function drainsOn(node: Node, drains: readonly Drain[], now = Date.now()): Drain[] {
+  return drains.filter((d) => sameNode(d, node) && d.until > now);
+}
+
+/** "14:05", the local time a drain ends. */
+export const formatClock = (ms: number): string =>
+  new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+/**
+ * Why this model cannot go on this node under the current plan, or null when it can. `drains` are
+ * the node's own; the reference is what ties a drain to a model, since the model may have been
+ * deleted and re-created since the earlier copy was removed.
+ */
+export function dropBlocker(
+  node: Node,
+  model: Model,
+  slots: readonly Slot[],
+  drains: readonly Drain[] = [],
+): string | null {
   const blocked = nodeBlocker(node);
   if (blocked) return blocked;
+  const draining = drains.find((d) => d.reference === model.reference);
+  if (draining) {
+    return `Still stopping ${draining.model_name} here until ${formatClock(draining.until)}.`;
+  }
   if (slots.some((slot) => slot.kind !== 'removing' && slot.model?.id === model.id)) {
     return `${model.name} is already on this node.`;
   }
@@ -103,6 +124,22 @@ export function dropBlocker(node: Node, model: Model, slots: readonly Slot[]): s
     return `Needs ${formatMb(model.memory_mb)}, ${formatMb(left.memoryFree)} free.`;
   }
   return null;
+}
+
+/**
+ * `live` while a model on the node is ready, since only ready deployments get traffic (a staged
+ * removal still counts until applied). `planned` while one is starting or staged.
+ */
+export type Route = 'live' | 'planned';
+
+const STARTING = new Set(['pending', 'scheduling', 'starting']);
+
+export function routeOf(slots: readonly Slot[]): Route | null {
+  if (slots.some((slot) => slot.kind !== 'added' && slot.deployment.state === 'ready')) return 'live';
+  const coming = slots.some(
+    (slot) => slot.kind === 'added' || (slot.kind === 'deployed' && STARTING.has(slot.deployment.state)),
+  );
+  return coming ? 'planned' : null;
 }
 
 /** Puts a model on a node. Dropping back a model that was planned for removal just keeps it. */
@@ -152,4 +189,11 @@ export function prune(
   return removed.length === plan.removed.length && added.length === plan.added.length
     ? plan
     : { added, removed };
+}
+
+/** Deployments in this plan's removals whose node may keep downloading after the removal. */
+export function lingeringRemovals(plan: Plan, deployments: readonly Deployment[]): Deployment[] {
+  return deployments.filter(
+    (d) => plan.removed.includes(d.id) && (d.phase === 'downloading' || d.phase === 'sending'),
+  );
 }

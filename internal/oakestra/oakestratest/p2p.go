@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 )
 
@@ -110,9 +111,9 @@ func (n *P2PNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimSuffix(r.URL.Path, "/")
 	switch {
 	case r.Method == http.MethodGet && path == "/api/clusters":
-		writeJSON(w, http.StatusOK, []any{n.clusterLocked()})
+		httpx.WriteJSON(w, http.StatusOK, []any{n.clusterLocked()})
 	case r.Method == http.MethodGet && path == "/api/applications":
-		writeJSON(w, http.StatusOK, n.applicationsLocked())
+		httpx.WriteJSON(w, http.StatusOK, n.applicationsLocked())
 	case r.Method == http.MethodPost && path == "/api/service":
 		n.createLocked(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/services/"):
@@ -123,7 +124,7 @@ func (n *P2PNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				out = append(out, n.viewLocked(id, s))
 			}
 		}
-		writeJSON(w, http.StatusOK, out)
+		httpx.WriteJSON(w, http.StatusOK, out)
 	case strings.HasPrefix(path, "/api/service/"):
 		n.serviceLocked(w, r, strings.TrimPrefix(path, "/api/service/"))
 	default:
@@ -140,14 +141,14 @@ func (n *P2PNode) serviceLocked(w http.ResponseWriter, r *http.Request, rest str
 	}
 	switch {
 	case r.Method == http.MethodGet && sub == "":
-		writeJSON(w, http.StatusOK, n.viewLocked(id, s))
+		httpx.WriteJSON(w, http.StatusOK, n.viewLocked(id, s))
 	case r.Method == http.MethodDelete && sub == "":
 		delete(n.services, id)
 		n.order = slices.DeleteFunc(n.order, func(o string) bool { return o == id })
-		writeJSON(w, http.StatusOK, map[string]string{"message": "service deleted"})
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "service deleted"})
 	case r.Method == http.MethodDelete && strings.HasPrefix(sub, "instance/"):
 		s.node, s.status = "", oakestra.StatusPending
-		writeJSON(w, http.StatusOK, map[string]string{"status": "undeployed"})
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "undeployed"})
 	default:
 		http.Error(w, "405 method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -192,7 +193,7 @@ func (n *P2PNode) createLocked(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, view)
 	}
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 // placeLocked puts s on its pinned node, or parks it with the reason.

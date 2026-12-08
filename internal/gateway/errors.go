@@ -10,6 +10,7 @@ import (
 const (
 	codeInvalidAPIKey    = "invalid_api_key"
 	codeModelNotFound    = "model_not_found"
+	codeModelNotSupport  = "model_not_supported"
 	codeNoDeployment     = "no_deployment_available"
 	codeUpstreamUnreach  = "upstream_unreachable"
 	codeRequestTooLarge  = "request_too_large"

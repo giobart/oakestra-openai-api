@@ -37,7 +37,8 @@ func TestHappyPath(t *testing.T) {
 	if svcs[0].ID != r.serviceID || sla.MicroserviceName != r.serviceName {
 		t.Errorf("service %s %s, row %s %s", svcs[0].ID, sla.MicroserviceName, r.serviceID, r.serviceName)
 	}
-	wantCmd := []string{"vllm", "serve", "/model", "--served-model-name", "qwen", "--port", "8000", "--api-key", r.engineKey}
+	wantCmd := []string{"vllm", "serve", "/model", "--served-model-name", "qwen", "--port", "8000", "--api-key", r.engineKey,
+		"--max-model-len=auto"}
 	if !slices.Equal(sla.Cmd, wantCmd) {
 		t.Errorf("cmd = %q, want %q", sla.Cmd, wantCmd)
 	}
@@ -496,9 +497,9 @@ func TestOnChange(t *testing.T) {
 		t.Fatalf("after ready: %d calls, endpoints %+v", n, eps)
 	}
 	r := h.row(d.ID)
-	want := Endpoint{DeploymentID: d.ID, ModelID: mod.ID, ModelName: "qwen", Auto: true, Labels: map[string]string{},
+	want := Endpoint{DeploymentID: d.ID, ModelName: "qwen", Auto: true, Labels: map[string]string{},
 		Cluster: "c1", Node: "n1", BaseURL: "http://127.0.0.1:18000", EngineKey: r.engineKey}
-	if got := eps[0]; got.DeploymentID != want.DeploymentID || got.ModelID != want.ModelID || got.ModelName != want.ModelName ||
+	if got := eps[0]; got.DeploymentID != want.DeploymentID || got.ModelName != want.ModelName ||
 		got.Auto != want.Auto || len(got.Labels) != 0 || got.Cluster != want.Cluster || got.Node != want.Node ||
 		got.BaseURL != want.BaseURL || got.EngineKey != want.EngineKey {
 		t.Errorf("endpoint = %+v\nwant       %+v", got, want)
@@ -591,5 +592,27 @@ func TestGPUMemoryCapFollowsNode(t *testing.T) {
 	got = cmds[h.row(dedicated.ID).serviceName]
 	if got == nil || hasFlag(got, gpuMemoryFlag) {
 		t.Errorf("dedicated-VRAM node: cmd = %q, want vLLM's default share", got)
+	}
+}
+
+// A decision model's engine gets the logprobs it needs, and its endpoint
+// carries the capabilities the gateway routes by.
+func TestDecisionModelSLAAndEndpoint(t *testing.T) {
+	h := newHarness(t, nil)
+	mod, err := h.m.CreateModel(t.Context(), ModelInput{Name: "judge", Reference: "registry.example/judge:1",
+		MemoryMB: 1024, Capabilities: []string{"decisions", "chat"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := h.deploy(mod, "c1", "n1")
+	h.toReady(d.ID)
+
+	svcs := h.fake.Services()
+	if len(svcs) != 1 || !slices.Contains(svcs[0].SLA.Cmd, "--logprobs-mode=raw_logprobs") {
+		t.Fatalf("services = %+v", svcs)
+	}
+	eps, err := h.m.endpoints(t.Context())
+	if err != nil || len(eps) != 1 || !slices.Equal(eps[0].Capabilities, []string{"chat", "decisions"}) {
+		t.Fatalf("endpoints = %+v, %v", eps, err)
 	}
 }

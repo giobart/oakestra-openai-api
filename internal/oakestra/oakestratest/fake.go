@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 )
 
@@ -36,6 +37,13 @@ type Options struct {
 	// OnUndeploy runs for every instance that goes away: undeployed,
 	// deleted with its service, or lost with its node.
 	OnUndeploy func(d Deployment)
+	// StageDelay is how long a new instance stays NODE_SCHEDULED and then
+	// INSTANTIATION before OnDeploy runs and it turns RUNNING, the way a
+	// node reports pulling the image and mounting the model. With a delay
+	// the deploy request answers at once and the instance walks on in the
+	// background, like the real system manager. Zero (the default) places
+	// it within the deploy request, so tests see RUNNING right after it.
+	StageDelay time.Duration
 	// Logger defaults to a discarding logger.
 	Logger *slog.Logger
 }
@@ -186,7 +194,7 @@ func New(opts Options) *Fake {
 // ServeHTTP implements http.Handler.
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fl := f.matchFailure(r); fl != nil {
-		writeJSON(w, fl.Status, map[string]string{"message": fl.Message})
+		httpx.WriteJSON(w, fl.Status, map[string]string{"message": fl.Message})
 		return
 	}
 	f.mux.ServeHTTP(w, r)
@@ -456,6 +464,23 @@ func (f *Fake) Service(id string) (ServiceView, bool) {
 	return cloneView(s.view), true
 }
 
+// SetInstanceStatus sets the status and detail of the service's latest
+// instance, and of the service, so tests can hold an instance in any step.
+// It runs no callbacks.
+func (f *Fake) SetInstanceStatus(serviceID, status, detail string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.services[serviceID]
+	if !ok || len(s.view.InstanceList) == 0 {
+		return fmt.Errorf("oakestratest: service %q has no instance", serviceID)
+	}
+	inst := &s.view.InstanceList[len(s.view.InstanceList)-1]
+	inst.Status, inst.StatusDetail = status, detail
+	inst.LastModified = oakestra.Timestamp{Time: f.opts.Now().UTC()}
+	s.view.Status, s.view.StatusDetail = status, detail
+	return nil
+}
+
 // Fail adds a failure rule. Rules are checked in the order added.
 func (f *Fake) Fail(fl Failure) {
 	f.mu.Lock()
@@ -694,9 +719,8 @@ var errNoToken = errors.New("missing authentication token")
 
 // authLocked returns the user of a valid bearer token of the given kind.
 func (f *Fake) authLocked(r *http.Request, refresh bool) (string, error) {
-	h := r.Header.Get("Authorization")
-	tok, ok := strings.CutPrefix(h, "Bearer ")
-	if !ok || tok == "" {
+	tok, ok := httpx.BearerToken(r)
+	if !ok {
 		return "", errNoToken
 	}
 	t, ok := f.tokens[tok]
@@ -707,12 +731,4 @@ func (f *Fake) authLocked(r *http.Request, refresh bool) (string, error) {
 		return "", errors.New("token has expired")
 	}
 	return t.user, nil
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if v != nil {
-		_ = json.NewEncoder(w).Encode(v)
-	}
 }

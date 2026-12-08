@@ -65,9 +65,6 @@ type ServiceSpec struct {
 	// together, and never reads SLA "args"; so there is no separate args
 	// field. Empty keeps the image's own entrypoint and command.
 	Command []string
-	// Env is rendered sorted as KEY=VALUE entries, so the SLA is
-	// deterministic.
-	Env map[string]string
 	// HostPort publishes ContainerPort on the node as "host:container".
 	// Zero publishes nothing.
 	HostPort, ContainerPort int
@@ -115,11 +112,6 @@ func BuildMicroservice(spec ServiceSpec) (Microservice, error) {
 	if spec.HostPort != 0 && (!validPort(spec.HostPort) || !validPort(spec.ContainerPort)) {
 		bad("ports %d:%d out of range", spec.HostPort, spec.ContainerPort)
 	}
-	for k := range spec.Env {
-		if k == "" || strings.ContainsAny(k, "= \t\n") {
-			bad("environment key %q is invalid", k)
-		}
-	}
 	mounts := make(map[string]bool, len(spec.Volumes))
 	for _, v := range spec.Volumes {
 		if v.VolumeID == "" || v.CSIDriver == "" {
@@ -145,7 +137,6 @@ func BuildMicroservice(spec ServiceSpec) (Microservice, error) {
 		Memory:                spec.MemoryMB,
 		VGPUs:                 spec.VGPUs,
 		Cmd:                   slices.Clone(spec.Command),
-		Environment:           EnvList(spec.Env),
 		Constraints:           []Constraint{{Type: ConstraintDirect, Cluster: spec.Cluster, Node: spec.Node}},
 	}
 	if spec.HostPort != 0 {
@@ -183,19 +174,6 @@ func QualifyImage(ref string) string {
 		return "docker.io/library/" + ref
 	}
 	return "docker.io/" + ref
-}
-
-// EnvList renders env as sorted KEY=VALUE entries, the SLA "environment"
-// format. It returns nil for an empty map so the field is omitted.
-func EnvList(env map[string]string) []string {
-	if len(env) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(env))
-	for _, k := range slices.Sorted(maps.Keys(env)) {
-		out = append(out, k+"="+env[k])
-	}
-	return out
 }
 
 // NewApplication returns an application with no services; they are added

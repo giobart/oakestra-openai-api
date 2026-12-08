@@ -1,12 +1,14 @@
 // Package api serves the admin REST API under /admin/v1, which the addon UI
 // reaches through its nginx. Every route needs an authenticated dashboard
 // user and every mutation needs an admin, with two exceptions for users who
-// have access (auth.Access): the playground, which hands chat completions to
-// the gateway without an API key under the user's name and quota, and the
-// user's own API keys. Non-admins see and revoke only their own keys and see
+// have access (auth.Access): the playground, which hands chat completions and
+// systemone decisions to the gateway without an API key under the user's
+// name and quota, and the user's own API keys. Non-admins see and revoke only their own keys and see
 // only their own usage. GET /usage buckets the gateway's usage records for
 // the Usage page and names the API keys in them. /access is where admins set
-// the access policy, the default quota and per-user grants.
+// the access policy, the default quota and per-user grants. POST
+// /models/inspect changes nothing but is admin only all the same: it makes
+// the server fetch from a registry the caller names.
 package api
 
 import (
@@ -17,10 +19,12 @@ import (
 	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/auth"
+	"github.com/robertjndw/oakestra-openai-api/internal/catalog"
 	"github.com/robertjndw/oakestra-openai-api/internal/config"
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
@@ -47,10 +51,11 @@ type Options struct {
 	Access *auth.Access
 	// Gateway gets the new strategy when the settings change.
 	Gateway StrategySetter
-	// Chat serves the playground's chat completions. Only users with access
-	// reach it, and the request context names them (gateway.WithUser).
-	// Required.
-	Chat http.HandlerFunc
+	// Playground returns the handler for one gateway API (gateway.APIChat,
+	// gateway.APISystemOne) served to the playground, as
+	// gateway.ServePlayground does. Only users with access reach it, and the
+	// request context names them (gateway.WithUser). Required.
+	Playground func(api string) http.HandlerFunc
 	// Usage serves the Usage page and the quota figures. Required.
 	Usage UsageReader
 	// SchedulerDeps is handed to every strategy built from the settings.
@@ -58,6 +63,12 @@ type Options struct {
 	// Scheduler is the setting currently in effect, as returned by
 	// LoadScheduler at startup.
 	Scheduler SchedulerSetting
+	// Inspector reads ModelPack artifacts for the model dialog's
+	// recommendations. Optional: without it the inspect route answers 503.
+	Inspector ModelInspector
+	// Catalog lists ready-made models for the Models page. Optional:
+	// without it the catalog is empty.
+	Catalog ModelCatalog
 
 	AuthMode     config.AdminAuthMode
 	Introspector *auth.Introspector
@@ -65,6 +76,16 @@ type Options struct {
 	PublicURL string
 	Version   string
 	Logger    *slog.Logger
+}
+
+// ModelInspector reads what a ModelPack artifact says about its model.
+type ModelInspector interface {
+	Inspect(ctx context.Context, reference string) (modelpack.Info, error)
+}
+
+// ModelCatalog lists the models the Models page offers to add.
+type ModelCatalog interface {
+	List(ctx context.Context) ([]catalog.Entry, error)
 }
 
 // API is the admin API.
@@ -100,6 +121,12 @@ func (a *API) Handler() http.Handler {
 
 	mux.HandleFunc("GET "+Prefix+"/models", a.listModels)
 	write("POST "+Prefix+"/models", a.createModel)
+	// Admin only although it changes nothing: it makes the server fetch
+	// from a registry the caller names.
+	write("POST "+Prefix+"/models/inspect", a.inspectModel)
+	// Admin only: only admins add models, and a cold catalog makes the
+	// server call GitHub and every listed model's registry.
+	write("GET "+Prefix+"/catalog", a.listCatalog)
 	mux.HandleFunc("GET "+Prefix+"/models/{id}", a.getModel)
 	write("PATCH "+Prefix+"/models/{id}", a.updateModel)
 	write("DELETE "+Prefix+"/models/{id}", a.deleteModel)
@@ -129,9 +156,14 @@ func (a *API) Handler() http.Handler {
 	write("PUT "+Prefix+"/access/users/{username}", a.putAccessUser)
 	write("DELETE "+Prefix+"/access/users/{username}", a.deleteAccessUser)
 
-	// It runs inference without an API key, so it needs access like a key
+	// They run inference without an API key, so they need access like a key
 	// does, and the user's quota applies.
-	mux.Handle("POST "+Prefix+"/playground/chat/completions", a.opts.Access.RequireAccess(http.HandlerFunc(a.playground)))
+	for path, api := range map[string]string{
+		"/playground/chat/completions": gateway.APIChat,
+		"/playground/systemone":        gateway.APISystemOne,
+	} {
+		mux.Handle("POST "+Prefix+path, a.opts.Access.RequireAccess(a.playground(a.opts.Playground(api))))
+	}
 
 	// The catch-all also takes requests whose path exists with another
 	// method; a JSON 404 is more useful to the UI than net/http's plain 405.
@@ -141,9 +173,11 @@ func (a *API) Handler() http.Handler {
 	return auth.Require(a.opts.AuthMode, a.opts.Introspector)(mux)
 }
 
-func (a *API) playground(w http.ResponseWriter, r *http.Request) {
-	u, _ := auth.UserFrom(r.Context())
-	a.opts.Chat(w, r.WithContext(gateway.WithUser(r.Context(), u.Name, u.Admin)))
+func (a *API) playground(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := auth.UserFrom(r.Context())
+		next(w, r.WithContext(gateway.WithUser(r.Context(), u.Name, u.Admin)))
+	})
 }
 
 type oakestraStatus struct {
@@ -245,6 +279,48 @@ func (a *API) updateModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, m)
+}
+
+// inspectTimeout bounds the registry round trips behind one inspection;
+// the dialog waits for it while the user fills in the form.
+const inspectTimeout = 30 * time.Second
+
+func (a *API) inspectModel(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Reference string `json:"reference"`
+	}
+	if err := httpx.ReadJSON(r, &in); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	if a.opts.Inspector == nil {
+		httpx.WriteError(w, r, httpx.Unavailable("model inspection is not configured"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), inspectTimeout)
+	defer cancel()
+	info, err := a.opts.Inspector.Inspect(ctx, in.Reference)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"model":       info,
+		"recommended": deploy.Recommend(info),
+	})
+}
+
+func (a *API) listCatalog(w http.ResponseWriter, r *http.Request) {
+	entries := []catalog.Entry{}
+	if a.opts.Catalog != nil {
+		list, err := a.opts.Catalog.List(r.Context())
+		if err != nil {
+			httpx.WriteError(w, r, err)
+			return
+		}
+		entries = list
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"models": entries})
 }
 
 func (a *API) deleteModel(w http.ResponseWriter, r *http.Request) {

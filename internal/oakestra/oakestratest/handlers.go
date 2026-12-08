@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 	"time"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 )
 
@@ -28,7 +28,6 @@ func (f *Fake) routes() {
 	m.HandleFunc("GET /api/service/{id}", f.authed(f.getService))
 	m.HandleFunc("DELETE /api/service/{id}", f.authed(f.deleteService))
 	m.HandleFunc("POST /api/service/{id}/instance", f.authed(f.deployInstance))
-	m.HandleFunc("DELETE /api/service/{id}/instance/{n}", f.authed(f.undeployInstance))
 	m.HandleFunc("GET /api/services/{appid}", f.authed(f.listAppServices))
 	// Resource abstractors: the first cluster at the root, every cluster
 	// under its own prefix.
@@ -50,7 +49,7 @@ func (f *Fake) authed(h userHandler) http.HandlerFunc {
 		user, err := f.authLocked(r, false)
 		f.mu.Unlock()
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"msg": err.Error()})
+			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"msg": err.Error()})
 			return
 		}
 		h(w, r, user)
@@ -58,7 +57,7 @@ func (f *Fake) authed(h userHandler) http.HandlerFunc {
 }
 
 func message(w http.ResponseWriter, status int, format string, args ...any) {
-	writeJSON(w, status, map[string]string{"message": fmt.Sprintf(format, args...)})
+	httpx.WriteJSON(w, status, map[string]string{"message": fmt.Sprintf(format, args...)})
 }
 
 func (f *Fake) login(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +78,7 @@ func (f *Fake) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.logins++
-	writeJSON(w, http.StatusOK, oakestra.LoginResponse{
+	httpx.WriteJSON(w, http.StatusOK, oakestra.LoginResponse{
 		Token:        f.newTokenLocked(req.Username, false),
 		RefreshToken: f.newTokenLocked(req.Username, true),
 	})
@@ -90,11 +89,11 @@ func (f *Fake) refresh(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	user, err := f.authLocked(r, true)
 	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"msg": err.Error()})
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"msg": err.Error()})
 		return
 	}
 	f.refreshes++
-	writeJSON(w, http.StatusOK, oakestra.LoginResponse{Token: f.newTokenLocked(user, false)})
+	httpx.WriteJSON(w, http.StatusOK, oakestra.LoginResponse{Token: f.newTokenLocked(user, false)})
 }
 
 func (f *Fake) getUser(w http.ResponseWriter, r *http.Request, user string) {
@@ -102,7 +101,7 @@ func (f *Fake) getUser(w http.ResponseWriter, r *http.Request, user string) {
 		message(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"_id": userID(user), "name": user})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"_id": userID(user), "name": user})
 }
 
 // userID derives a stable document id from the user name; the fake has no
@@ -112,7 +111,7 @@ func userID(user string) string {
 }
 
 func (f *Fake) listClusters(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, f.Clusters())
+	httpx.WriteJSON(w, http.StatusOK, f.Clusters())
 }
 
 func validSLA(sla *oakestra.SLA, needAppID bool) error {
@@ -191,7 +190,7 @@ func (f *Fake) createApplication(w http.ResponseWriter, r *http.Request, user st
 	}
 	out := f.userAppsLocked(user)
 	f.mu.Unlock()
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) appByNameLocked(user, name, ns string) *app {
@@ -222,7 +221,7 @@ func (f *Fake) getApplication(w http.ResponseWriter, r *http.Request, user strin
 		message(w, http.StatusNotFound, "Application not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, cloneApp(a.info))
+	httpx.WriteJSON(w, http.StatusOK, cloneApp(a.info))
 }
 
 func (f *Fake) deleteApplication(w http.ResponseWriter, r *http.Request, user string) {
@@ -252,7 +251,7 @@ func (f *Fake) listUserApplications(w http.ResponseWriter, r *http.Request, user
 	f.mu.Lock()
 	out := f.userAppsLocked(user)
 	f.mu.Unlock()
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) createService(w http.ResponseWriter, r *http.Request, user string) {
@@ -280,7 +279,7 @@ func (f *Fake) createService(w http.ResponseWriter, r *http.Request, user string
 		res.DeployedServices = append(res.DeployedServices, oakestra.ServiceResult{ServiceName: ms.MicroserviceName, Status: http.StatusOK})
 	}
 	f.mu.Unlock()
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 // createServiceLocked mirrors generate_db_structure + insert_job.
@@ -341,7 +340,7 @@ func (f *Fake) getService(w http.ResponseWriter, r *http.Request, user string) {
 		message(w, http.StatusNotFound, "not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, cloneView(s.view).Service)
+	httpx.WriteJSON(w, http.StatusOK, cloneView(s.view).Service)
 }
 
 func (f *Fake) listAppServices(w http.ResponseWriter, r *http.Request, user string) {
@@ -358,7 +357,7 @@ func (f *Fake) listAppServices(w http.ResponseWriter, r *http.Request, user stri
 			out = append(out, cloneView(s.view).Service)
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) deleteService(w http.ResponseWriter, r *http.Request, user string) {
@@ -404,8 +403,9 @@ func (f *Fake) undeployed(ds []Deployment) {
 }
 
 // deployInstance places one instance. The real system manager schedules in
-// a background thread and answers {"message":"ok"} regardless; the fake
-// places synchronously so tests see the result right after the call.
+// a background thread and answers {"message":"ok"} regardless; without a
+// StageDelay the fake places synchronously so tests see the result right
+// after the call.
 func (f *Fake) deployInstance(w http.ResponseWriter, r *http.Request, user string) {
 	f.mu.Lock()
 	s := f.ownedServiceLocked(user, r.PathValue("id"))
@@ -424,11 +424,15 @@ func (f *Fake) deployInstance(w http.ResponseWriter, r *http.Request, user strin
 	}
 	c := f.clusterByIDLocked(n.clusterID)
 	hostPort, _ := firstPortMapping(s.view.Port)
+	status = oakestra.StatusCreating
+	if f.opts.StageDelay > 0 {
+		status = oakestra.StatusNodeScheduled
+	}
 	inst := oakestra.Instance{
 		InstanceNumber:  s.view.NextInstanceNumber,
 		ClusterID:       c.info.ID,
 		ClusterLocation: c.info.Location,
-		Status:          oakestra.StatusCreating,
+		Status:          status,
 		PublicIP:        n.res.IP,
 		HostIP:          n.res.IP,
 		WorkerID:        n.res.ID,
@@ -437,35 +441,90 @@ func (f *Fake) deployInstance(w http.ResponseWriter, r *http.Request, user strin
 	}
 	s.view.NextInstanceNumber++
 	s.view.InstanceList = append(s.view.InstanceList, inst)
-	s.view.Status = oakestra.StatusCreating
+	s.view.Status = status
 	d := f.deploymentLocked(s, inst, n)
 	f.mu.Unlock()
 
+	if f.opts.StageDelay > 0 {
+		// The walk outlives the request, as the real node's work does.
+		go f.walkInstance(context.WithoutCancel(r.Context()), d)
+		message(w, http.StatusOK, "ok")
+		return
+	}
+	f.startInstance(context.WithoutCancel(r.Context()), d)
+	message(w, http.StatusOK, "ok")
+}
+
+// walkInstance moves an instance through the node's steps, StageDelay each,
+// and starts it. It stops as soon as the instance is gone or no longer in
+// the step it left it in, e.g. because a test or node removal changed it.
+func (f *Fake) walkInstance(ctx context.Context, d Deployment) {
+	time.Sleep(f.opts.StageDelay)
+	if !f.advanceInstance(d, oakestra.StatusNodeScheduled, oakestra.StatusInstantiation) {
+		return
+	}
+	time.Sleep(f.opts.StageDelay)
+	f.startInstance(ctx, d)
+}
+
+// advanceInstance sets d's instance from status from to status to and
+// reports whether it was in from.
+func (f *Fake) advanceInstance(d Deployment, from, to string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	inst := f.instanceLocked(d)
+	if inst == nil || inst.Status != from {
+		return false
+	}
+	inst.Status = to
+	inst.LastModified = oakestra.Timestamp{Time: f.opts.Now().UTC()}
+	f.services[d.ServiceID].view.Status = to
+	return true
+}
+
+// startInstance runs OnDeploy and marks the instance RUNNING or FAILED.
+func (f *Fake) startInstance(ctx context.Context, d Deployment) {
 	var deployErr error
 	if f.opts.OnDeploy != nil {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		deployErr = f.opts.OnDeploy(ctx, d)
 		cancel()
 	}
 
 	f.mu.Lock()
-	if s, ok := f.services[d.ServiceID]; ok {
-		for i := range s.view.InstanceList {
-			inst := &s.view.InstanceList[i]
-			if inst.InstanceNumber != d.InstanceNumber {
-				continue
-			}
-			inst.Status, inst.StatusDetail = oakestra.StatusRunning, ""
-			if deployErr != nil {
-				inst.Status, inst.StatusDetail = oakestra.StatusFailed, deployErr.Error()
-			}
-			inst.LastModified = oakestra.Timestamp{Time: f.opts.Now().UTC()}
-			s.view.Status = inst.Status
-			s.view.StatusDetail = inst.StatusDetail
+	inst := f.instanceLocked(d)
+	if inst == nil || inst.Status == oakestra.StatusFailed {
+		f.mu.Unlock()
+		// Undeployed or lost with its node while OnDeploy ran, so
+		// OnUndeploy came too early to stop what OnDeploy started.
+		if deployErr == nil {
+			f.undeployed([]Deployment{d})
+		}
+		return
+	}
+	inst.Status, inst.StatusDetail = oakestra.StatusRunning, ""
+	if deployErr != nil {
+		inst.Status, inst.StatusDetail = oakestra.StatusFailed, deployErr.Error()
+	}
+	inst.LastModified = oakestra.Timestamp{Time: f.opts.Now().UTC()}
+	s := f.services[d.ServiceID]
+	s.view.Status = inst.Status
+	s.view.StatusDetail = inst.StatusDetail
+	f.mu.Unlock()
+}
+
+// instanceLocked returns d's instance, or nil once its service is gone.
+func (f *Fake) instanceLocked(d Deployment) *oakestra.Instance {
+	s, ok := f.services[d.ServiceID]
+	if !ok {
+		return nil
+	}
+	for i := range s.view.InstanceList {
+		if s.view.InstanceList[i].InstanceNumber == d.InstanceNumber {
+			return &s.view.InstanceList[i]
 		}
 	}
-	f.mu.Unlock()
-	message(w, http.StatusOK, "ok")
+	return nil
 }
 
 // scheduleLocked honours a direct constraint by candidate names, like the
@@ -531,31 +590,6 @@ func driverNames(n *node) []string {
 	return names
 }
 
-func (f *Fake) undeployInstance(w http.ResponseWriter, r *http.Request, user string) {
-	num, err := strconv.Atoi(r.PathValue("n"))
-	if err != nil {
-		message(w, http.StatusBadRequest, "instance number %q is not an integer", r.PathValue("n"))
-		return
-	}
-	f.mu.Lock()
-	s := f.ownedServiceLocked(user, r.PathValue("id"))
-	var gone []Deployment
-	if s != nil {
-		s.view.InstanceList = slices.DeleteFunc(s.view.InstanceList, func(inst oakestra.Instance) bool {
-			if inst.InstanceNumber != num {
-				return false
-			}
-			if inst.Status != oakestra.StatusFailed {
-				gone = append(gone, f.deploymentLocked(s, inst, f.nodes[inst.WorkerID]))
-			}
-			return true
-		})
-	}
-	f.mu.Unlock()
-	f.undeployed(gone)
-	message(w, http.StatusOK, "ok")
-}
-
 // abstractorCluster resolves the cluster an abstractor request is for: the
 // {cluster} path value, or the first cluster for root paths.
 func (f *Fake) abstractorClusterLocked(r *http.Request) *cluster {
@@ -585,7 +619,7 @@ func (f *Fake) listResources(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, f.nodeViewLocked(n))
 	}
-	writeJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 func (f *Fake) getResource(w http.ResponseWriter, r *http.Request) {
@@ -597,5 +631,5 @@ func (f *Fake) getResource(w http.ResponseWriter, r *http.Request) {
 		message(w, http.StatusNotFound, "Not Found")
 		return
 	}
-	writeJSON(w, http.StatusOK, f.nodeViewLocked(n))
+	httpx.WriteJSON(w, http.StatusOK, f.nodeViewLocked(n))
 }

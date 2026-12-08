@@ -16,6 +16,8 @@ var usageKey = []byte(`"usage"`)
 // decodes the value after the last "usage" key that holds one, so it also
 // works on the tail of a large embeddings body, where engines put it.
 // Responses that only report total_tokens count them as prompt tokens.
+// vLLM's decision endpoints report input_tokens and output_tokens instead of
+// the OpenAI names; the OpenAI names win when both are present.
 func extractUsage(doc []byte) (tokenUsage, bool) {
 	for end := len(doc); end > 0; {
 		i := bytes.LastIndex(doc[:end], usageKey)
@@ -31,10 +33,18 @@ func extractUsage(doc []byte) (tokenUsage, bool) {
 			PromptTokens     *int64 `json:"prompt_tokens"`
 			CompletionTokens *int64 `json:"completion_tokens"`
 			TotalTokens      *int64 `json:"total_tokens"`
+			InputTokens      *int64 `json:"input_tokens"`
+			OutputTokens     *int64 `json:"output_tokens"`
 		}
 		// Decode reads exactly one value and ignores whatever follows.
 		if err := json.NewDecoder(bytes.NewReader(rest[1:])).Decode(&u); err != nil {
 			continue
+		}
+		if u.PromptTokens == nil {
+			u.PromptTokens = u.InputTokens
+		}
+		if u.CompletionTokens == nil {
+			u.CompletionTokens = u.OutputTokens
 		}
 		if u.PromptTokens == nil && u.CompletionTokens == nil && u.TotalTokens == nil {
 			// "usage": null, as in every chunk but the last with include_usage.

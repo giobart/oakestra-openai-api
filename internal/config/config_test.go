@@ -43,7 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"AppName", c.AppName, "openaiapi"},
 		{"AppNS", c.AppNS, "ooa"},
 		{"EnginePortRange", c.EnginePortRange, PortRange{Lo: 18000, Hi: 18999}},
-		{"DefaultEngineImage", c.DefaultEngineImage, "docker.io/vllm/vllm-openai:v0.29.0"},
+		{"DefaultEngineImage", c.DefaultEngineImage, "docker.io/vllm/vllm-openai:v0.34.0"},
 		{"ModelCSIDriver", c.ModelCSIDriver, "model.csi.modelpack.org"},
 		{"ModelCSIRefKey", c.ModelCSIRefKey, "model.csi.modelpack.org/reference"},
 		{"ModelMountPath", c.ModelMountPath, "/model"},
@@ -87,7 +87,7 @@ func TestLoadParsesEverything(t *testing.T) {
 	if c.MaxBodyBytes != 1<<20 {
 		t.Errorf("MaxBodyBytes = %d", c.MaxBodyBytes)
 	}
-	if c.EnginePortRange.Size() != 10 || !c.EnginePortRange.Contains(20009) || c.EnginePortRange.Contains(20010) {
+	if c.EnginePortRange != (PortRange{Lo: 20000, Hi: 20009}) {
 		t.Errorf("EnginePortRange = %v", c.EnginePortRange)
 	}
 	if got := c.AbstractorURL("c2", "id2", "1.2.3.4"); got != "https://ra.example/base" {

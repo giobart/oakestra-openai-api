@@ -154,14 +154,11 @@ func TestServiceLifecycle(t *testing.T) {
 		t.Fatalf("ListServices = %+v, %v", listed, err)
 	}
 
-	if err := e.client.UndeployInstance(ctx, sid, inst.InstanceNumber); err != nil {
-		t.Fatalf("UndeployInstance: %v", err)
+	if err := e.client.DeleteService(ctx, sid); err != nil {
+		t.Fatalf("DeleteService: %v", err)
 	}
 	if len(undeployed) != 1 {
 		t.Fatalf("OnUndeploy calls = %d", len(undeployed))
-	}
-	if err := e.client.DeleteService(ctx, sid); err != nil {
-		t.Fatalf("DeleteService: %v", err)
 	}
 	if err := e.client.DeleteService(ctx, sid); err != nil {
 		t.Fatalf("DeleteService(missing) = %v, want nil", err)

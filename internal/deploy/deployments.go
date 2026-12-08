@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"strconv"
 	"time"
 
@@ -31,6 +30,55 @@ const (
 	StateDeleting   State = "deleting"
 )
 
+// Phase says what a deployment is waiting for, in more detail than its
+// state: Oakestra reports a few steps within scheduling, and the download
+// among them can take long enough that people want to see it. Only the UI
+// reads it; the lifecycle runs on State.
+type Phase string
+
+// Deployment phases. Serving and failed deployments have none.
+const (
+	PhaseNone        Phase = ""
+	PhaseCreating    Phase = "creating"
+	PhasePlacing     Phase = "placing"
+	PhaseSending     Phase = "sending"
+	PhaseDownloading Phase = "downloading"
+	PhaseLoading     Phase = "loading"
+	PhaseStopping    Phase = "stopping"
+)
+
+// phaseFor maps a state, and for scheduling the status Oakestra reports for
+// the instance, to the phase shown. INSTANTIATION covers pulling the image,
+// the CSI driver fetching the weights and creating the container; Oakestra
+// does not tell them apart, and the weights take by far the longest.
+func phaseFor(s State, oakStatus string) Phase {
+	switch s {
+	case StatePending:
+		return PhaseCreating
+	case StateScheduling:
+		switch oakStatus {
+		case oakestra.StatusNodeScheduled:
+			return PhaseSending
+		case oakestra.StatusInstantiation, oakestra.StatusCreating, oakestra.StatusCreated:
+			return PhaseDownloading
+		}
+		return PhasePlacing
+	case StateStarting:
+		return PhaseLoading
+	case StateDeleting:
+		return PhaseStopping
+	case StateReady, StateUnhealthy, StateFailed:
+	}
+	return PhaseNone
+}
+
+// phaseSet is the SET clause for a new phase. phase_since only moves when
+// the phase changes, so the UI can show how long a phase has lasted across
+// ticks, and is 0 without a phase. Bind it with phaseArgs.
+const phaseSet = `phase = ?, phase_since = CASE WHEN ? = '' THEN 0 WHEN phase = ? THEN phase_since ELSE ? END`
+
+func phaseArgs(p Phase, now int64) []any { return []any{p, p, p, now} }
+
 // serviceHashLen leaves room for a readable model-name prefix in the
 // 32-character microservice name.
 const serviceHashLen = 10
@@ -45,6 +93,10 @@ type Deployment struct {
 	Cluster   string `json:"cluster"`
 	Node      string `json:"node"`
 	State     State  `json:"state"`
+	// Phase details State; PhaseSince is when it began, in unix ms, and 0
+	// without a phase.
+	Phase      Phase `json:"phase"`
+	PhaseSince int64 `json:"phase_since"`
 	// Error is the reason for failed, or the last transient problem of any
 	// other state; empty when the last step went fine.
 	Error     string `json:"error"`
@@ -55,14 +107,15 @@ type Deployment struct {
 // row is a deployment with the columns the loop needs.
 type row struct {
 	Deployment
-	nodeIP      string
-	hostPort    int
-	serviceName string
-	serviceID   string
-	engineKey   string
-	stateSince  time.Time
-	auto        bool
-	labels      map[string]string
+	nodeIP       string
+	hostPort     int
+	serviceName  string
+	serviceID    string
+	engineKey    string
+	stateSince   time.Time
+	auto         bool
+	labels       map[string]string
+	capabilities []string
 }
 
 func (r row) baseURL() string {
@@ -71,19 +124,19 @@ func (r row) baseURL() string {
 
 const rowSelect = `SELECT d.id, d.model_id, m.name, d.cluster_name, d.node_name, d.state, d.error,
 	d.created_at, d.updated_at, d.node_ip, d.host_port, d.service_name, d.service_id, d.engine_key,
-	d.state_since, m.auto, m.labels
+	d.state_since, m.auto, m.labels, m.capabilities, d.phase, d.phase_since
 	FROM deployments d JOIN models m ON m.id = d.model_id`
 
 func scanRow(s scanner) (row, error) {
 	var (
-		r      row
-		since  int64
-		auto   int
-		labels string
+		r            row
+		since        int64
+		auto         int
+		labels, caps string
 	)
 	err := s.Scan(&r.ID, &r.ModelID, &r.ModelName, &r.Cluster, &r.Node, &r.State, &r.Error,
 		&r.CreatedAt, &r.UpdatedAt, &r.nodeIP, &r.hostPort, &r.serviceName, &r.serviceID, &r.engineKey,
-		&since, &auto, &labels)
+		&since, &auto, &labels, &caps, &r.Phase, &r.PhaseSince)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return row{}, err
@@ -97,6 +150,9 @@ func scanRow(s scanner) (row, error) {
 	}
 	if r.labels == nil {
 		r.labels = map[string]string{}
+	}
+	if err := json.Unmarshal([]byte(caps), &r.capabilities); err != nil {
+		return row{}, fmt.Errorf("deploy: deployment %s capabilities: %w", r.ID, err)
 	}
 	return r, nil
 }
@@ -165,10 +221,10 @@ func (m *Manager) CreateDeployment(ctx context.Context, modelID, cluster, node s
 	if err != nil {
 		return Deployment{}, err
 	}
-	n, ok := nl.find(cluster, node)
+	n, ok, err := nl.find(cluster, node)
 	switch {
-	case !ok && slices.Contains(nl.failedClusters, cluster):
-		return Deployment{}, httpx.Unavailable("the nodes of cluster %q cannot be listed right now; try again later", cluster)
+	case err != nil:
+		return Deployment{}, httpx.Unavailable("%v; try again later", err)
 	case !ok:
 		return Deployment{}, httpx.Unprocessable("node %q not found in cluster %q", node, cluster)
 	case !n.Active:
@@ -184,14 +240,16 @@ func (m *Manager) CreateDeployment(ctx context.Context, modelID, cluster, node s
 	id := store.NewID(store.PrefixDeployment)
 	r := row{
 		Deployment: Deployment{
-			ID:        id,
-			ModelID:   mod.ID,
-			ModelName: mod.Name,
-			Cluster:   cluster,
-			Node:      node,
-			State:     StatePending,
-			CreatedAt: store.Millis(now),
-			UpdatedAt: store.Millis(now),
+			ID:         id,
+			ModelID:    mod.ID,
+			ModelName:  mod.Name,
+			Cluster:    cluster,
+			Node:       node,
+			State:      StatePending,
+			Phase:      PhaseCreating,
+			PhaseSince: store.Millis(now),
+			CreatedAt:  store.Millis(now),
+			UpdatedAt:  store.Millis(now),
 		},
 		nodeIP:      n.IP,
 		serviceName: oakestra.HashedName(mod.Name, id, serviceHashLen),
@@ -209,6 +267,9 @@ func (m *Manager) CreateDeployment(ctx context.Context, modelID, cluster, node s
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("deploy: check duplicate: %w", err)
 		}
+		if err := m.checkDrain(ctx, tx, cluster, node, mod, now); err != nil {
+			return err
+		}
 		port, err := m.freePort(ctx, tx, n.IP)
 		if err != nil {
 			return err
@@ -216,10 +277,10 @@ func (m *Manager) CreateDeployment(ctx context.Context, modelID, cluster, node s
 		r.hostPort = port
 		_, err = tx.ExecContext(ctx,
 			`INSERT INTO deployments (id, model_id, cluster_name, node_name, node_ip, host_port,
-			   service_name, engine_key, state, state_since, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			   service_name, engine_key, state, state_since, phase, phase_since, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, r.ModelID, r.Cluster, r.Node, r.nodeIP, r.hostPort,
-			r.serviceName, r.engineKey, r.State, store.Millis(r.stateSince), r.CreatedAt, r.UpdatedAt)
+			r.serviceName, r.engineKey, r.State, store.Millis(r.stateSince), r.Phase, r.PhaseSince, r.CreatedAt, r.UpdatedAt)
 		if isUniqueViolation(err) {
 			// The checks above run under the write lock, so this is only
 			// a backstop.
@@ -272,21 +333,65 @@ func (m *Manager) freePort(ctx context.Context, tx *sql.Tx, ip string) (int, err
 // DeleteDeployment marks a deployment for removal. The loop deletes the
 // Oakestra service and then the row. Deleting a deployment that is already
 // being deleted is a no-op.
+//
+// A deployment the node may be working on (phase sending or downloading)
+// leaves a drain on its node for the model reference; see Drain.
 func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
-	now := store.Millis(m.now())
-	res, err := m.db.ExecContext(ctx,
-		`UPDATE deployments SET state = ?, error = '', state_since = ?, updated_at = ? WHERE id = ? AND state != ?`,
-		StateDeleting, now, now, id, StateDeleting)
-	if err != nil {
-		return fmt.Errorf("deploy: delete deployment: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := m.getRow(ctx, id); err != nil {
-			return err
+	now := m.now()
+	var (
+		marked bool
+		drain  *Drain
+	)
+	err := m.db.Tx(ctx, func(tx *sql.Tx) error {
+		var (
+			state State
+			phase Phase
+			d     Drain
+		)
+		err := tx.QueryRowContext(ctx,
+			`SELECT d.state, d.phase, d.cluster_name, d.node_name, m.reference, m.name
+			 FROM deployments d JOIN models m ON m.id = d.model_id WHERE d.id = ?`, id).
+			Scan(&state, &phase, &d.Cluster, &d.Node, &d.Reference, &d.ModelName)
+		if errors.Is(err, sql.ErrNoRows) {
+			return httpx.NotFound("deployment %q not found", id)
 		}
+		if err != nil {
+			return fmt.Errorf("deploy: delete deployment: %w", err)
+		}
+		if state == StateDeleting {
+			return nil
+		}
+		if phase == PhaseSending || phase == PhaseDownloading {
+			// The node engine cannot cancel a CSI mount in progress: the
+			// undeploy waits behind it and the weights keep coming until the
+			// mount ends. ScheduleTimeout is already how long a download may
+			// take, so past it the node is assumed done.
+			d.Until = store.Millis(now.Add(m.cfg.ScheduleTimeout))
+			if err := putDrain(ctx, tx, d, id); err != nil {
+				return err
+			}
+			drain = &d
+		}
+		ms := store.Millis(now)
+		args := append([]any{StateDeleting, ms, ms}, phaseArgs(PhaseStopping, ms)...)
+		_, err = tx.ExecContext(ctx,
+			`UPDATE deployments SET state = ?, error = '', state_since = ?, updated_at = ?, `+phaseSet+` WHERE id = ?`,
+			append(args, id)...)
+		if err != nil {
+			return fmt.Errorf("deploy: delete deployment: %w", err)
+		}
+		marked = true
 		return nil
+	})
+	if err != nil || !marked {
+		return err
 	}
 	m.log.Info("deploy: deployment marked for deletion", "deployment", id)
+	if drain != nil {
+		m.log.Warn("deploy: deployment removed while its node may still be downloading the model; placing it there again is refused until the drain ends",
+			"deployment", id, "cluster", drain.Cluster, "node", drain.Node, "reference", drain.Reference,
+			"until", store.FromMillis(drain.Until).UTC())
+	}
 	m.publish(ctx, false)
 	m.Kick()
 	return nil
@@ -310,8 +415,9 @@ func (m *Manager) RetryDeployment(ctx context.Context, id string) (Deployment, e
 	}
 	now := store.Millis(m.now())
 	res, err := m.db.ExecContext(ctx,
-		`UPDATE deployments SET state = ?, service_id = '', error = '', state_since = ?, updated_at = ?
-		 WHERE id = ? AND state = ?`, StatePending, now, now, id, StateFailed)
+		`UPDATE deployments SET state = ?, service_id = '', error = '', state_since = ?, updated_at = ?, `+phaseSet+`
+		 WHERE id = ? AND state = ?`,
+		append(append([]any{StatePending, now, now}, phaseArgs(PhaseCreating, now)...), id, StateFailed)...)
 	if err != nil {
 		return Deployment{}, fmt.Errorf("deploy: retry deployment: %w", err)
 	}

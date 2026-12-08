@@ -72,6 +72,9 @@ export interface Overview {
   scheduler: string;
 }
 
+/** What a model serves: the OpenAI chat routes, vLLM's decision routes, or both. */
+export type Capability = 'chat' | 'decisions';
+
 export interface Model {
   id: string;
   name: string;
@@ -83,9 +86,65 @@ export interface Model {
   memory_mb: number;
   vgpus: number;
   auto: boolean;
+  /** Never empty; locked while the model has deployments, like the engine settings. */
+  capabilities: Capability[];
   labels: Record<string, string>;
   created_at: number;
   updated_at: number;
+}
+
+export type UseCase = 'chat' | 'reasoning' | 'tool_calls' | 'decisions';
+
+/** A supported model from GET /catalog, ready to prefill the model dialog. */
+export interface CatalogModel {
+  name: string;
+  title: string;
+  summary: string;
+  reference: string;
+  use_cases: UseCase[];
+  /** What the model serves once added; decision models are ['decisions']. */
+  capabilities: Capability[];
+  params: string;
+  precision: string;
+  download_bytes: number;
+  /** 0 when unknown. */
+  max_context: number;
+  memory_mb: number;
+  vgpus: number;
+  engine_args: string[];
+  license: string;
+  source_url: string;
+}
+
+/** What a ModelPack artifact says about its model (POST /models/inspect). */
+export interface ModelInfo {
+  /** Last path element of the reference. */
+  repository: string;
+  name?: string;
+  family?: string;
+  param_size?: string;
+  precision?: string;
+  model_type?: string;
+  weights_bytes: number;
+  /** The model's own context length in tokens. */
+  max_context?: number;
+  kv_bytes_per_token?: number;
+  reasoning: boolean;
+  /** Tool call format of the chat template, if it has tool calls. */
+  tool_calls?: 'json' | 'xml';
+}
+
+export interface ModelRecommendation {
+  memory_mb: number;
+  vgpus: number;
+  /** The context memory_mb was sized for; more memory gives the engine a longer one. */
+  context_length: number;
+  engine_args: string[];
+}
+
+export interface ModelInspection {
+  model: ModelInfo;
+  recommended: ModelRecommendation;
 }
 
 export interface ModelInput {
@@ -99,6 +158,8 @@ export interface ModelInput {
   memory_mb?: number;
   vgpus?: number;
   auto?: boolean;
+  /** Empty or missing means chat only. */
+  capabilities?: Capability[];
   labels?: Record<string, string>;
 }
 
@@ -111,15 +172,31 @@ export interface Node {
   vcpus: number;
   /** Available, not total. */
   memory_mb: number;
+  /** Estimated from available memory and the used share; reads slightly low. */
+  memory_total_mb: number;
   vgpus: number;
   vram_mb: number;
   csi_drivers: string[];
   modelpack_csi: boolean;
 }
 
+/**
+ * A model of this reference was removed from the node while it was downloading. Oakestra cannot
+ * stop that download, so the backend refuses to place the reference there again until `until`.
+ */
+export interface Drain {
+  cluster: string;
+  node: string;
+  reference: string;
+  model_name: string;
+  /** Unix milliseconds. */
+  until: number;
+}
+
 export interface NodesResponse {
   nodes: Node[];
   warnings: string[];
+  drains: Drain[];
 }
 
 export type DeploymentState =
@@ -131,6 +208,16 @@ export type DeploymentState =
   | 'failed'
   | 'deleting';
 
+/** What a transient deployment is doing right now; empty once it is settled. */
+export type DeploymentPhase =
+  | ''
+  | 'creating'
+  | 'placing'
+  | 'sending'
+  | 'downloading'
+  | 'loading'
+  | 'stopping';
+
 export interface Deployment {
   id: string;
   model_id: string;
@@ -138,6 +225,9 @@ export interface Deployment {
   cluster: string;
   node: string;
   state: DeploymentState;
+  phase: DeploymentPhase;
+  /** Unix milliseconds the phase began; 0 when there is none. */
+  phase_since: number;
   error: string;
   created_at: number;
   updated_at: number;
@@ -165,7 +255,7 @@ export interface Settings {
 }
 
 export interface ErrorBody {
-  error?: { code?: string; message?: string };
+  error?: { code?: string; message?: string; details?: Record<string, unknown> };
 }
 
 export interface ChatMessage {
@@ -181,6 +271,8 @@ export interface ChatRequest {
   temperature?: number;
   max_tokens?: number;
   stream_options?: { include_usage: boolean };
+  /** Passed to the model's chat template; `enable_thinking: false` turns thinking off. */
+  chat_template_kwargs?: { enable_thinking: boolean };
 }
 
 export interface ChatUsage {
@@ -189,8 +281,73 @@ export interface ChatUsage {
   total_tokens: number;
 }
 
+/**
+ * vLLM's question kinds: `choice` picks one of the named options, `noul` is a yes/no question,
+ * and `score` places the state on an ordered list of levels.
+ */
+export type DecisionQuestionType = 'choice' | 'noul' | 'score';
+
+/** A question has exactly these fields; vLLM answers 400 to any other. */
+export type DecisionQuestion =
+  | {
+      type: 'choice';
+      instructions: string;
+      /** Option name (the label the model answers with) to an optional description. */
+      criteria: Record<string, string | null>;
+    }
+  | {
+      type: 'noul';
+      instructions: string;
+      /** When the answer is yes (`true`) and when it is no (`false`); null leaves both open. */
+      criteria: { true?: string; false?: string } | null;
+    }
+  | {
+      type: 'score';
+      instructions: string;
+      /** Level names, lowest first; answers refer to them by 0-based index. */
+      criteria: string[];
+    };
+
+/** POST /v1/systemone. */
+export interface DecisionRequest {
+  model: string;
+  /** Plain text, or a JSON value the model reads as structured state. */
+  state: string | object;
+  instructions?: string;
+  /** Keyed by an id the caller picks; the answers come back under the same ids. */
+  questions: Record<string, DecisionQuestion>;
+}
+
+/**
+ * One answer of /v1/systemone. `choice` is the chosen option, `noul` the probability of yes and
+ * `score` the expected 0-based level. Read defensively (see pages/playground/decision), so an
+ * engine that sends something else does not break the page.
+ */
+export interface DecisionAnswer {
+  type?: DecisionQuestionType;
+  choice?: unknown;
+  noul?: unknown;
+  score?: unknown;
+  probabilities?: unknown;
+  confidence?: unknown;
+  /** Score questions: level index (as a string) to level name. */
+  legend?: unknown;
+}
+
+export interface DecisionResponse {
+  id?: string;
+  object?: string;
+  created?: number;
+  model?: string;
+  answers?: unknown;
+  usage?: { input_tokens?: number; output_tokens?: number };
+  /** `label_mass` and `argmax_is_label`. */
+  diagnostics?: unknown;
+}
+
 export type UsageRange = '24h' | '7d' | '30d';
-export type UsageGroupBy = 'source' | 'api_key' | 'model' | 'node' | 'user';
+/** type groups by what the request needed: chat or decisions. */
+export type UsageGroupBy = 'source' | 'api_key' | 'model' | 'node' | 'user' | 'type';
 
 export interface UsageTotals {
   requests: number;

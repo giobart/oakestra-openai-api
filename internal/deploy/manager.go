@@ -35,6 +35,9 @@ type Options struct {
 	Now func() time.Time
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
+	// References checks a model's OCI reference when a model is created or
+	// its reference changes. Nil skips the check.
+	References ReferenceChecker
 }
 
 // Manager owns models, deployments and the deployment loop. Its methods are
@@ -46,6 +49,7 @@ type Manager struct {
 	probe *http.Client
 	now   func() time.Time
 	log   *slog.Logger
+	refs  ReferenceChecker
 	kick  chan struct{}
 
 	nodesMu sync.Mutex
@@ -81,6 +85,7 @@ func New(opts Options) (*Manager, error) {
 		probe:         opts.ProbeClient,
 		now:           opts.Now,
 		log:           opts.Logger,
+		refs:          opts.References,
 		kick:          make(chan struct{}, 1),
 		probeFailures: make(map[string]int),
 	}
@@ -138,10 +143,11 @@ func (m *Manager) ReportFailure(deploymentID string) {
 // Endpoint is one routable (ready) deployment as the gateway needs it.
 type Endpoint struct {
 	DeploymentID string
-	ModelID      string
 	ModelName    string
 	Auto         bool
 	Labels       map[string]string
+	// Capabilities are the model's, sorted.
+	Capabilities []string
 	Cluster      string
 	Node         string
 	// BaseURL is http://<node ip>:<host port>, without trailing slash.
@@ -190,10 +196,10 @@ func (m *Manager) endpoints(ctx context.Context) ([]Endpoint, error) {
 	for _, r := range rows {
 		out = append(out, Endpoint{
 			DeploymentID: r.ID,
-			ModelID:      r.ModelID,
 			ModelName:    r.ModelName,
 			Auto:         r.auto,
 			Labels:       r.labels,
+			Capabilities: r.capabilities,
 			Cluster:      r.Cluster,
 			Node:         r.Node,
 			BaseURL:      r.baseURL(),

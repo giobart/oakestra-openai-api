@@ -80,9 +80,11 @@ export function Canvas({
     const height = el.clientHeight - 3 * margin;
     if (width <= 0 || height <= 0) return;
     const scale = clamp(Math.min(width / contentWidth, height / contentHeight, 1));
+    // Center in the whole frame if that clears the overlay, else in the space beside it.
+    const centered = (el.clientWidth - contentWidth * scale) / 2;
     setView({
       scale,
-      x: insetLeft + margin + (width - contentWidth * scale) / 2,
+      x: centered >= insetLeft ? centered : insetLeft + margin + (width - contentWidth * scale) / 2,
       y: margin + Math.max((height - contentHeight * scale) / 2, 0),
     });
   }, [contentWidth, contentHeight, insetLeft]);

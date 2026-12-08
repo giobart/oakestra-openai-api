@@ -4,6 +4,7 @@ import {
   Button,
   cn,
   EmptyState,
+  formatPercent,
   PageHeader,
   QueryErrorAlert,
   SectionCard,
@@ -42,6 +43,7 @@ const GROUPS: readonly { value: UsageGroupBy; label: string }[] = [
   { value: 'model', label: 'Model' },
   { value: 'node', label: 'Node' },
   { value: 'user', label: 'User' },
+  { value: 'type', label: 'Type' },
 ];
 const METRICS: readonly { value: UsageMetric; label: string }[] = [
   { value: 'tokens', label: 'Tokens' },
@@ -76,8 +78,8 @@ export function UsagePage() {
         title="Usage"
         description={
           admin
-            ? 'Requests and tokens served by the endpoint, per key, model, node or user.'
-            : 'Your requests and tokens, per key or model.'
+            ? 'Requests and tokens served by the endpoint, per key, model, node, user or type.'
+            : 'Your requests and tokens, per key, model or type.'
         }
         actions={
           <div className="oai:flex oai:flex-wrap oai:items-center oai:gap-2">
@@ -207,7 +209,7 @@ function UsageBody({
         />
         <StatCard
           label="Error rate"
-          value={`${errorRate.toFixed(errorRate > 0 && errorRate < 10 ? 1 : 0)}%`}
+          value={formatPercent(errorRate, errorRate > 0 && errorRate < 10 ? 1 : 0)}
           hint={`${formatCount(total.errors)} failed`}
           tone={errorRate >= 5 ? 'destructive' : errorRate > 0 ? 'warning' : 'default'}
         />
@@ -325,7 +327,7 @@ function GroupTable({ report, colors }: { report: UsageReport; colors: SeriesCol
         cell: (info) => {
           const pct = grand > 0 ? (info.getValue<number>() / grand) * 100 : 0;
           return (
-            <div className="oai:flex oai:items-center oai:gap-2" title={`${pct.toFixed(1)}% of tokens`}>
+            <div className="oai:flex oai:items-center oai:gap-2" title={`${formatPercent(pct)} of tokens`}>
               <div className="oai:h-1.5 oai:w-24 oai:overflow-hidden oai:rounded-full oai:bg-muted">
                 <div
                   className={cn('oai:h-full oai:rounded-full', seriesBg)}
@@ -333,7 +335,7 @@ function GroupTable({ report, colors }: { report: UsageReport; colors: SeriesCol
                 />
               </div>
               <span className="oai:w-9 oai:text-right oai:text-xs oai:text-muted-foreground oai:tabular-nums">
-                {pct.toFixed(0)}%
+                {formatPercent(pct, 0)}
               </span>
             </div>
           );

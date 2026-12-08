@@ -7,8 +7,8 @@
 #   deploy/smoke.sh
 #
 # Logs in at the dashboard's mock system manager, places a model through the admin API, chats
-# with it through /v1 using a fresh API key, checks the UI proxy chain through the dashboard and
-# cleans up. Leftovers of an interrupted run (names starting with "smoke-") are removed first.
+# with it through /v1 (chat and a decision request) using a fresh API key, checks the UI proxy
+# chain through the dashboard and cleans up. Leftovers of an interrupted run (names starting with "smoke-") are removed first.
 #
 # Needs bash, curl and jq. Ports follow compose.yaml and the dashboard's compose.dev.yml.
 set -euo pipefail
@@ -108,7 +108,7 @@ plain=$(jq -r '[.nodes[] | select(.modelpack_csi | not)][0].name' <<<"$body")
 step "nodes: 3 ($plain lacks the driver), deploying on $cluster/$good"
 
 name="smoke-$(date +%s)"
-acall POST /models "$(jq -nc --arg n "$name" '{name: $n, reference: "registry.example/models/smoke:1", memory_mb: 1024}')"
+acall POST /models "$(jq -nc --arg n "$name" '{name: $n, reference: "registry.example/models/smoke:1", memory_mb: 1024, capabilities: ["chat", "decisions"]}')"
 expect 201 "POST /models"
 model=$(jq -r '.id' <<<"$body")
 step "model $name created ($model)"
@@ -153,6 +153,15 @@ reply=$(jq -r '.choices[0].message.content // empty' <<<"$body")
 [ -n "$reply" ] || fail "chat answer has no content: $body"
 [ "$(jq -r '.model' <<<"$body")" = "$name" ] || fail "chat answered for another model: $body"
 step "chat with $name: \"$reply\""
+
+call POST "$public/v1/systemone" \
+  "$(jq -nc --arg m "$name" '{model: $m, state: "smoke ticket", questions: {pick: {type: "choice", instructions: "which?", criteria: {a: null, b: "the second"}}}}')" "${key[@]}"
+expect 200 "systemone with $name"
+jq -e '.answers.pick | .type == "choice" and (.choice | IN("a", "b"))' <<<"$body" >/dev/null ||
+  fail "systemone answer has no decision: $body"
+jq -e --arg id "$name" 'any(.data[]; .id == $id and (.capabilities | index("decisions")))' <<<"$(curl -sS "$public/v1/models" "${key[@]}")" >/dev/null ||
+  fail "/v1/models does not show the decisions capability of $name"
+step "systemone with $name: $(jq -c '.answers.pick.probabilities' <<<"$body")"
 
 call POST "$public/v1/chat/completions" \
   '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hello smoke"}]}' "${key[@]}" -N

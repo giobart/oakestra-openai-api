@@ -16,16 +16,35 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
 )
 
+// API names the proxied routes. They are what Usage.Endpoint records and
+// scheduler.Request.API carries.
+const (
+	APIChat        = "chat.completions"
+	APICompletions = "completions"
+	APIEmbeddings  = "embeddings"
+	APISystemOne   = "systemone"
+	APIDecisions   = "decisions"
+)
+
+// route is where an API is served and what a model needs to answer it.
+type route struct {
+	path, capability string
+}
+
+var routes = map[string]route{
+	APIChat:        {"/v1/chat/completions", CapabilityChat},
+	APICompletions: {"/v1/completions", CapabilityChat},
+	APIEmbeddings:  {"/v1/embeddings", CapabilityChat},
+	APISystemOne:   {"/v1/systemone", CapabilityDecisions},
+	APIDecisions:   {"/v1/decisions", CapabilityDecisions},
+}
+
 // Handler serves the /v1 routes behind the API key check. Health endpoints
 // are mounted by the caller.
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
-	for api, path := range map[string]string{
-		"chat.completions": "/v1/chat/completions",
-		"completions":      "/v1/completions",
-		"embeddings":       "/v1/embeddings",
-	} {
-		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) { g.serveProxy(w, r, api) })
+	for api, rt := range routes {
+		mux.HandleFunc("POST "+rt.path, func(w http.ResponseWriter, r *http.Request) { g.serveProxy(w, r, api) })
 	}
 	mux.HandleFunc("GET /v1/models", g.listModels)
 	mux.HandleFunc("GET /v1/models/{id...}", g.getModel)
@@ -35,24 +54,31 @@ func (g *Gateway) Handler() http.Handler {
 	return g.requireKey(mux)
 }
 
-// ServeChat handles a chat completion like POST /v1/chat/completions, minus
-// the API key check. The admin playground uses it after authenticating the
-// dashboard user itself and naming them with WithUser, so the usage is
-// recorded under them and their quota applies.
-func (g *Gateway) ServeChat(w http.ResponseWriter, r *http.Request) {
-	cl, _ := r.Context().Value(playgroundUserKey{}).(Caller)
-	cl.KeyID = ""
-	r = r.Clone(context.WithValue(r.Context(), callerKey{}, caller{source: SourcePlayground, Caller: cl}))
-	r.URL.Path, r.URL.RawPath, r.URL.RawQuery = "/v1/chat/completions", "", ""
-	// Start from empty headers so the dashboard token and cookies never reach
-	// an engine.
-	r.Header = http.Header{}
-	g.serveProxy(w, r, "chat.completions")
+// ServePlayground returns a handler for api (APIChat, APISystemOne, ...)
+// that works like its /v1 route minus the API key check. The admin
+// playground uses it after authenticating the dashboard user itself and
+// naming them with WithUser, so the usage is recorded under them and their
+// quota applies. It panics on an unknown api, which is a wiring mistake.
+func (g *Gateway) ServePlayground(api string) http.HandlerFunc {
+	rt, ok := routes[api]
+	if !ok {
+		panic("gateway: no route for api " + api)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		cl, _ := r.Context().Value(playgroundUserKey{}).(Caller)
+		cl.KeyID = ""
+		r = r.Clone(context.WithValue(r.Context(), callerKey{}, caller{source: SourcePlayground, Caller: cl}))
+		r.URL.Path, r.URL.RawPath, r.URL.RawQuery = rt.path, "", ""
+		// Start from empty headers so the dashboard token and cookies never
+		// reach an engine.
+		r.Header = http.Header{}
+		g.serveProxy(w, r, api)
+	}
 }
 
 type playgroundUserKey struct{}
 
-// WithUser returns ctx naming the playground user for ServeChat.
+// WithUser returns ctx naming the playground user for ServePlayground.
 func WithUser(ctx context.Context, username string, admin bool) context.Context {
 	return context.WithValue(ctx, playgroundUserKey{}, Caller{Username: username, Admin: admin})
 }
@@ -151,11 +177,21 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 		g.opts.Usage.RecordUsage(u)
 	}
 
+	rt := routes[api]
 	st := g.state.Load()
 	auto := model == AutoModel
 	eps := st.byModel[model]
 	if auto {
-		eps = st.auto
+		eps = st.auto[rt.capability]
+	} else if len(eps) > 0 {
+		// Capabilities are per model, so this keeps all of eps or none. An
+		// engine would answer 404 or 501; naming the route is clearer.
+		if eps = serving(eps, rt.capability); len(eps) == 0 {
+			record(http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, typeInvalidRequest, codeModelNotSupport, "model",
+				fmt.Sprintf("the model %q does not serve %s", model, rt.path))
+			return
+		}
 	}
 	if len(eps) == 0 {
 		if auto || (g.opts.KnownModel != nil && g.opts.KnownModel(model)) {
@@ -173,60 +209,81 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 	_ = json.Unmarshal(fields["stream"], &stream)
 	// Streams only report usage when asked to. The gateway asks on the
 	// client's behalf and keeps the extra chunk from a client that did not.
-	wantUsage := stream && (api == "chat.completions" || api == "completions")
-	ranked := demoteFailed(g.rank(ctx, api, fields, r.Header, eps, auto))
-	attempts := min(g.opts.MaxAttempts, len(ranked))
+	wantUsage := stream && (api == APIChat || api == APICompletions)
 	bodies, err := newBodyCache(body, model, fields, wantUsage)
 	if err != nil {
 		g.encodeFailed(w, r, err)
 		return
 	}
-	for _, e := range ranked[:attempts] {
-		out, err := bodies.forModel(e.ModelName)
-		if err != nil {
-			g.encodeFailed(w, r, err)
-			return
-		}
-		resp, done, err := g.send(ctx, e, r, out)
-		if err != nil {
-			if ctx.Err() != nil {
-				record(httpx.StatusClientClosedRequest)
-				httpx.WriteError(w, r, ctx.Err())
-				return
-			}
-			g.log.WarnContext(ctx, "engine unreachable", "deployment", e.DeploymentID, "node", e.Node, "err", err)
-			g.failed(e)
-			continue
-		}
-		var res relayResult
-		func() {
-			defer done()
-			res = g.relay(w, resp, e, bodies.injected())
-		}()
-		u.ServedModel, u.DeploymentID, u.Cluster, u.Node = e.ModelName, e.DeploymentID, e.Cluster, e.Node
-		u.PromptTokens, u.CompletionTokens = res.usage.Prompt, res.usage.Completion
-		if !res.first.IsZero() {
-			u.TTFT = res.first.Sub(start)
-		}
-		status := resp.StatusCode
-		switch {
-		case res.clientGone:
-			status = httpx.StatusClientClosedRequest
-		case res.aborted:
-			status = http.StatusBadGateway
-		}
-		record(status)
-		if res.aborted {
-			// Headers are out already. Aborting the connection is the only
-			// way to tell the client the stream is incomplete rather than
-			// finished.
-			panic(http.ErrAbortHandler)
-		}
+	ranked := g.rank(ctx, api, fields, r.Header, eps, auto)
+	e, resp, done, err := g.tryEngines(ctx, ranked, r, bodies)
+	switch {
+	case errors.Is(err, errUnreachable):
+		record(http.StatusBadGateway)
+		writeError(w, http.StatusBadGateway, typeServer, codeUpstreamUnreach, "",
+			fmt.Sprintf("no engine for model %q could be reached", model))
+		return
+	case err != nil && ctx.Err() != nil:
+		record(httpx.StatusClientClosedRequest)
+		httpx.WriteError(w, r, ctx.Err())
+		return
+	case err != nil:
+		g.encodeFailed(w, r, err)
 		return
 	}
-	record(http.StatusBadGateway)
-	writeError(w, http.StatusBadGateway, typeServer, codeUpstreamUnreach, "",
-		fmt.Sprintf("no engine for model %q could be reached", model))
+	var res relayResult
+	func() {
+		defer done()
+		res = g.relay(w, resp, e, bodies.injected())
+	}()
+	u.ServedModel, u.DeploymentID, u.Cluster, u.Node = e.ModelName, e.DeploymentID, e.Cluster, e.Node
+	u.PromptTokens, u.CompletionTokens = res.usage.Prompt, res.usage.Completion
+	if !res.first.IsZero() {
+		u.TTFT = res.first.Sub(start)
+	}
+	status := resp.StatusCode
+	switch {
+	case res.clientGone:
+		status = httpx.StatusClientClosedRequest
+	case res.aborted:
+		status = http.StatusBadGateway
+	}
+	record(status)
+	if res.aborted {
+		// Headers are out already. Aborting the connection is the only
+		// way to tell the client the stream is incomplete rather than
+		// finished.
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// errUnreachable means every engine tried failed before answering.
+var errUnreachable = errors.New("no engine could be reached")
+
+// tryEngines sends the request to the ranked engines in turn, recently failed
+// ones last and at most MaxAttempts of them, and returns the first that
+// answers. An error wrapping errUnreachable means none answered; any other
+// error comes from the context or the body cache.
+func (g *Gateway) tryEngines(ctx context.Context, ranked []*ep, in *http.Request, bodies *bodyCache) (*ep, *http.Response, func(), error) {
+	ranked = demoteFailed(ranked)
+	var lastErr error
+	for _, e := range ranked[:min(g.opts.MaxAttempts, len(ranked))] {
+		body, err := bodies.forModel(e.ModelName)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		resp, done, err := g.send(ctx, e, in, body)
+		if err == nil {
+			return e, resp, done, nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil, nil, ctx.Err()
+		}
+		g.log.WarnContext(ctx, "engine unreachable", "deployment", e.DeploymentID, "node", e.Node, "err", err)
+		g.failed(e)
+		lastErr = err
+	}
+	return nil, nil, nil, fmt.Errorf("%w: %w", errUnreachable, lastErr)
 }
 
 // encodeFailed answers a request whose engine body could not be built. The
