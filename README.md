@@ -362,8 +362,11 @@ This path has run only against a fake node in tests, not on a real p2p network.
 - The modelpack CSI path has not been tried on a real Oakestra node yet. It rests on reading the
   Oakestra sources: the SLA volume `config` map reaches the driver as VolumeContext. Everything else
   has run only against the fake Oakestra.
-- The node engine gives a CSI publish 2 minutes. Pulling a large model for the first time can exceed
-  that and fail the deployment. Pre-pull the model on the node, then press Retry.
+- The node engine gives a CSI publish one hour (older node engines: 2 minutes). The modelpack
+  driver downloads the model while publishing and discards what it has when it is cut off, so a
+  model that needs longer than that can not be deployed.
+- `OOA_SCHEDULE_TIMEOUT` (15 minutes) has to cover the model download as well. Raise it for large
+  models or slow links; a deployment that failed on it starts the download again on Retry.
 - The model volume is mounted read-write.
 - The SLA has no field for shared memory size, so engines that need a large `/dev/shm` cannot set it.
 - The dashboard UI part needs the addons-v2 work in Oakestra and the dashboard (addon `ui` block
