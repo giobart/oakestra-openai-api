@@ -218,6 +218,17 @@ export type DeploymentPhase =
   | 'loading'
   | 'stopping';
 
+/** Node-side model download progress; the backend leaves it out when it cannot tell. */
+export interface PullProgress {
+  state: 'pulling' | 'done';
+  downloaded_bytes: number;
+  /** 0 until the size is known. */
+  total_bytes: number;
+  layers_done: number;
+  /** 0 until the layer count is known. */
+  layers_total: number;
+}
+
 export interface Deployment {
   id: string;
   model_id: string;
@@ -231,6 +242,11 @@ export interface Deployment {
   error: string;
   /** Context length the engine reports in /v1/models; 0 while unknown. */
   max_model_len: number;
+  /**
+   * While scheduling, the download that is running. On a failed deployment, a download the node
+   * keeps doing after the engine's mount time limit hit.
+   */
+  pull?: PullProgress;
   created_at: number;
   updated_at: number;
 }

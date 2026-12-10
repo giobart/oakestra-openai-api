@@ -105,6 +105,9 @@ type Deployment struct {
 	MaxModelLen int   `json:"max_model_len"`
 	CreatedAt   int64 `json:"created_at"`
 	UpdatedAt   int64 `json:"updated_at"`
+	// Pull is the model download as the node's CSI driver reports it, while
+	// one is known: downloading, or failed with the node still downloading.
+	Pull *Pull `json:"pull,omitempty"`
 }
 
 // row is a deployment with the columns the loop needs.
@@ -215,7 +218,7 @@ func (m *Manager) ListDeployments(ctx context.Context) ([]Deployment, error) {
 	}
 	out := make([]Deployment, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, r.Deployment)
+		out = append(out, m.withPull(r.Deployment))
 	}
 	return out, nil
 }
@@ -223,7 +226,10 @@ func (m *Manager) ListDeployments(ctx context.Context) ([]Deployment, error) {
 // GetDeployment returns one deployment, or a 404.
 func (m *Manager) GetDeployment(ctx context.Context, id string) (Deployment, error) {
 	r, err := m.getRow(ctx, id)
-	return r.Deployment, err
+	if err != nil {
+		return Deployment{}, err
+	}
+	return m.withPull(r.Deployment), nil
 }
 
 // CreateDeployment pins model modelID to node in cluster (both by the names
@@ -356,8 +362,9 @@ func (m *Manager) freePort(ctx context.Context, tx *sql.Tx, ip string) (int, err
 // Oakestra service and then the row. Deleting a deployment that is already
 // being deleted is a no-op.
 //
-// A deployment the node may be working on (phase sending or downloading)
-// leaves a drain on its node for the model reference; see Drain.
+// A deployment the node may be working on (phase sending or downloading,
+// or failed while the node keeps downloading in the background) leaves a
+// drain on its node for the model reference; see Drain.
 func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 	now := m.now()
 	var (
@@ -366,14 +373,15 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 	)
 	err := m.db.Tx(ctx, func(tx *sql.Tx) error {
 		var (
-			state State
-			phase Phase
-			d     Drain
+			state   State
+			phase   Phase
+			errText string
+			d       Drain
 		)
 		err := tx.QueryRowContext(ctx,
-			`SELECT d.state, d.phase, d.cluster_name, d.node_name, m.reference, m.name
+			`SELECT d.state, d.phase, d.error, d.cluster_name, d.node_name, m.reference, m.name
 			 FROM deployments d JOIN models m ON m.id = d.model_id WHERE d.id = ?`, id).
-			Scan(&state, &phase, &d.Cluster, &d.Node, &d.Reference, &d.ModelName)
+			Scan(&state, &phase, &errText, &d.Cluster, &d.Node, &d.Reference, &d.ModelName)
 		if errors.Is(err, sql.ErrNoRows) {
 			return httpx.NotFound("deployment %q not found", id)
 		}
@@ -383,7 +391,12 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 		if state == StateDeleting {
 			return nil
 		}
-		if phase == PhaseSending || phase == PhaseDownloading {
+		// A failed row whose node keeps downloading in the background counts
+		// too: the node engine never unpublishes a volume whose publish
+		// failed, so removing the service does not stop that download
+		// either, unless the loop already saw it end.
+		if phase == PhaseSending || phase == PhaseDownloading ||
+			(state == StateFailed && backgroundPull(errText) && !m.pullEnded(id)) {
 			// The node engine cannot cancel a CSI mount in progress: the
 			// undeploy waits behind it and the weights keep coming until the
 			// mount ends. ScheduleTimeout is already how long a download may
@@ -408,6 +421,7 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 	if err != nil || !marked {
 		return err
 	}
+	m.forgetPull(id)
 	m.log.Info("deploy: deployment marked for deletion", "deployment", id)
 	if drain != nil {
 		m.log.Warn("deploy: deployment removed while its node may still be downloading the model; placing it there again is refused until the drain ends",
@@ -449,6 +463,7 @@ func (m *Manager) RetryDeployment(ctx context.Context, id string) (Deployment, e
 		return Deployment{}, httpx.InvalidState(
 			"deployment %q changed state while retrying", id)
 	}
+	m.forgetPull(id)
 	m.log.Info("deploy: deployment retried", "deployment", id)
 	m.Kick()
 	return m.GetDeployment(ctx, id)

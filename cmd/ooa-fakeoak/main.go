@@ -48,6 +48,8 @@ type flags struct {
 	engineBind   string
 	publicURL    string
 	stageDelay   time.Duration
+	csiListen    string
+	csiToken     string
 }
 
 // parseFlags reads args with defaults taken from the environment through
@@ -75,6 +77,9 @@ func parseFlags(args []string, lookup func(string) (string, bool)) (flags, error
 	fs.StringVar(&f.publicURL, "public-url", "", "base URL the server reaches this fake at, for the printed settings")
 	fs.DurationVar(&f.stageDelay, "stage-delay", 3*time.Second,
 		"how long a new instance stays NODE_SCHEDULED and then INSTANTIATION before it runs; 0 starts it at once")
+	fs.StringVar(&f.csiListen, "csi-status-listen", "",
+		"serve a fake model CSI driver status endpoint (gRPC ListVolumes) here, e.g. :9100; empty turns it off")
+	fs.StringVar(&f.csiToken, "csi-status-token", "", "token the fake CSI status endpoint requires, like the driver's external_csi_authorization")
 
 	var envErrs []error
 	fs.VisitAll(func(fl *flag.Flag) {
@@ -109,6 +114,8 @@ func parseFlags(args []string, lookup func(string) (string, bool)) (flags, error
 		return flags{}, errors.New("-node-ip is empty")
 	case f.stageDelay < 0:
 		return flags{}, errors.New("-stage-delay must not be negative")
+	case f.csiToken != "" && f.csiListen == "":
+		return flags{}, errors.New("-csi-status-token needs -csi-status-listen")
 	}
 	// A typo here would silently give every node the driver, which defeats
 	// the point of the flag.
@@ -131,7 +138,7 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	h, closeEngines, err := newHandler(f, logger)
+	fake, closeEngines, err := newFake(f, logger)
 	if err != nil {
 		return err
 	}
@@ -139,14 +146,44 @@ func run(args []string) error {
 
 	logger.Info("starting ooa-fakeoak", "listen", f.listen, "clusters", f.clusters, "nodes", f.nodes,
 		"node_ip", f.nodeIP, "no_modelpack", f.noModelpack, "spawn_engines", f.spawnEngines, "engine_bind", f.engineBind,
-		"stage_delay", f.stageDelay)
+		"stage_delay", f.stageDelay, "csi_status_listen", f.csiListen)
 	logSettings(logger, f)
-	return httpx.Serve(ctx, f.listen, h)
+	if f.csiListen == "" {
+		return httpx.Serve(ctx, f.listen, handler(fake, f, logger))
+	}
+	lis, err := net.Listen("tcp", f.csiListen)
+	if err != nil {
+		return fmt.Errorf("-csi-status-listen: %w", err)
+	}
+	// Either listener stopping stops the other.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make(chan error, 2)
+	go func() { errs <- httpx.Serve(ctx, f.listen, handler(fake, f, logger)) }()
+	go func() {
+		errs <- serveCSIStatus(ctx, lis, &csiStatus{fake: fake, stage: f.stageDelay, token: f.csiToken, now: time.Now}, logger)
+	}()
+	var all []error
+	for range 2 {
+		all = append(all, <-errs)
+		cancel()
+	}
+	return errors.Join(all...)
 }
 
 // newHandler builds the seeded fake with its admin API. The returned func
 // stops every spawned engine.
 func newHandler(f flags, logger *slog.Logger) (http.Handler, func(), error) {
+	fake, closeEngines, err := newFake(f, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	return handler(fake, f, logger), closeEngines, nil
+}
+
+// newFake builds the seeded fake. The returned func stops every spawned
+// engine.
+func newFake(f flags, logger *slog.Logger) (*oakestratest.Fake, func(), error) {
 	opts := oakestratest.Options{Logger: logger, StageDelay: f.stageDelay}
 	if f.user != "" {
 		opts.Users = map[string]string{f.user: f.password}
@@ -163,12 +200,16 @@ func newHandler(f flags, logger *slog.Logger) (http.Handler, func(), error) {
 		closeEngines()
 		return nil, nil, err
 	}
+	return fake, closeEngines, nil
+}
 
+// handler serves fake with the admin API.
+func handler(fake *oakestratest.Fake, f flags, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /healthz", httpx.Healthz("ooa-fakeoak"))
 	(&admin{fake: fake, defaults: f}).routes(mux)
 	mux.Handle("/", fake)
-	return httpx.Chain(mux, httpx.RequestIDs, httpx.Logging(logger), httpx.Recover), closeEngines, nil
+	return httpx.Chain(mux, httpx.RequestIDs, httpx.Logging(logger), httpx.Recover)
 }
 
 func clusterName(i int) string { return fmt.Sprintf("cluster%d", i+1) }

@@ -42,6 +42,13 @@
 //   - A volume's "config" map reaches the CSI driver as VolumeContext, and
 //     the scheduler only places a service on a node that advertises every
 //     csi_driver its volumes name.
+//   - The node engine gives each CSI stage and publish call one hour
+//     (node_engine/csi/csi_manager.go; two minutes before publishTimeout
+//     was introduced), does not retry, and reports the
+//     error as the instance's status_detail with a failed status, as
+//     "volume <id> (<driver>): NodePublishVolume: <grpc error>". It never
+//     unpublishes a volume whose publish failed. What that means for the
+//     ModelPack driver's async mount is in package modelcsi.
 //
 // A p2p network has no system manager. There P2PClient (p2pclient.go)
 // implements Client against the node the addon runs on, over the Unix

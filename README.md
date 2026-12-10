@@ -222,15 +222,29 @@ deleted once its deployments are removed.
 | `pending` | `creating` | Row created. The addon creates (or adopts) the Oakestra service and deploys an instance. |
 | `scheduling` | `placing` | Oakestra is choosing the cluster and node (`REQUESTED`, `CLUSTER_SCHEDULED`). |
 | | `sending` | The instance was handed to the node (`NODE_SCHEDULED`). |
-| | `downloading` | The node pulls the engine image, downloads the model and creates the container (`INSTANTIATION`). Oakestra reports no progress for this, and it is usually the longest step. The whole `scheduling` state times out after `OOA_SCHEDULE_TIMEOUT`. |
+| | `downloading` | The node pulls the engine image, downloads the model and creates the container (`INSTANTIATION`). It is usually the longest step. Oakestra reports no progress for it; with `OOA_MODEL_CSI_STATUS_PORT` set the addon asks the CSI driver on the node and shows how much of the model has arrived (see below). The whole `scheduling` state times out after `OOA_SCHEDULE_TIMEOUT`. |
 | `starting` | `loading` | The container runs and the engine loads the model; waiting for `/health` and `/v1/models`. Times out after `OOA_STARTUP_TIMEOUT`. |
 | `ready` | | Serving. Probed every tick; three failures in a row make it `unhealthy`. |
 | `unhealthy` | | Not routed. Becomes `ready` again on the first successful probe. |
 | `failed` | | Stays until you act. The error is shown. |
 | `deleting` | `stopping` | The Oakestra service is being deleted, then the row. |
 
-The UI shows the phase and how long it has lasted. The admin API returns it as `phase` and
+The UI shows the phase and how long it has lasted, or the download percentage once it is known. The admin API returns it as `phase` and
 `phase_since` (unix ms) on each deployment.
+
+While a model downloads, and the driver's status endpoint is configured, the admin API also returns
+`pull`: `{"state": "pulling" | "done", "downloaded_bytes", "total_bytes", "layers_done",
+"layers_total"}`. `total_bytes` is 0 until the driver knows the size. `pull` is left out when
+nothing is known: polling is off, the node's driver did not answer, or it does not list the volume.
+It is read from the nodes on every tick, kept in memory only, and never appears on `/v1`.
+
+The node engine gives a model mount one hour (older node engines: 2 minutes). A model that takes
+longer fails the deployment, but with `OOA_MODEL_CSI_ASYNC_MOUNT` (the default) the driver keeps downloading in the background. The
+error then says so, and the addon keeps showing the download's progress on the failed deployment
+until it ends. Nothing is retried on its own: press Retry, during the download or after it, and the
+new attempt picks up the same download (the deployment id is the volume id, and Retry keeps it), so
+nothing is fetched twice. A deployment that failed on `OOA_SCHEDULE_TIMEOUT` while downloading
+keeps showing the progress the same way, because the node engine cannot cancel a mount in progress.
 
 Retry is only offered for failed deployments. It clears the error and starts again from `pending`.
 Remove deletes the Oakestra service and then the deployment, in any state. Nothing is ever removed
@@ -242,7 +256,9 @@ Oakestra node engine cannot cancel a model mount in progress, so the node keeps 
 the mount finishes or fails. To avoid a second copy downloading alongside it, placing the same
 model reference on that node again is refused (HTTP 409) for `OOA_SCHEDULE_TIMEOUT` after the
 removal. Other nodes and other models are not affected, and deleting and re-creating the model does
-not lift the block. The placement page shows these nodes with the time the block ends.
+not lift the block. The placement page shows these nodes with the time the block ends. The same
+applies when you remove a failed deployment whose node is still downloading in the background,
+unless the addon already saw that download end.
 
 ## Configuration
 
@@ -272,6 +288,9 @@ either. Durations use Go syntax (`5s`, `15m`).
 | `OOA_CATALOG_REF` | `main` | Branch, tag or commit of that repository. |
 | `OOA_MODEL_CSI_DRIVER` | `model.csi.modelpack.org` | CSI driver name. Must equal the name the driver reports on the nodes. |
 | `OOA_MODEL_CSI_REF_KEY` | `model.csi.modelpack.org/reference` | Volume attribute that carries the OCI reference. |
+| `OOA_MODEL_CSI_ASYNC_MOUNT` | `true` | Adds `<driver>/async-mount: "true"` to the model volume, so the driver keeps downloading when the node engine gives up on a mount, and Retry resumes the download. |
+| `OOA_MODEL_CSI_STATUS_PORT` | `0` | Port of the driver's `external_csi_endpoint` on every node, polled at each node's IP for download progress. `0` turns polling off. |
+| `OOA_MODEL_CSI_STATUS_TOKEN` | empty | The driver's `external_csi_authorization`, sent with every progress request. Travels in plaintext. |
 | `OOA_MODEL_MOUNT_PATH` | `/model` | Where the model appears inside the engine. Absolute path. |
 | `OOA_POLL_INTERVAL` | `5s` | Period of the deployment loop (minimum 100ms). |
 | `OOA_SCHEDULE_TIMEOUT` | `15m` | Wait for Oakestra to report RUNNING, including the model pull. |
@@ -283,8 +302,8 @@ either. Durations use Go syntax (`5s`, `15m`).
 | `OOA_AUTH_URL` | `http://system_manager:10000/api` | API base used to validate dashboard tokens (`GET <url>/user/<sub>`). Not used in a p2p network. |
 | `OOA_ADMIN_AUTH` | `introspect`, or `headers` in a p2p network | `introspect` validates the dashboard token with the system manager. `headers` takes the user from `X-Oakestra-User` and `X-Oakestra-Roles`, which a p2p node sets; it is refused outside a p2p network. `none` treats every admin request as Admin. Tests only. |
 
-The server logs a warning at start for `OOA_ADMIN_AUTH=none`, for Admin/Admin as service account
-and for `OOA_DEBUG_HEADERS=true`. `deploy/env.example` lists the same variables.
+The server logs a warning at start for `OOA_ADMIN_AUTH=none`, for Admin/Admin as service account,
+for `OOA_DEBUG_HEADERS=true` and for a status token without a status port. `deploy/env.example` lists the same variables.
 
 The demo's fake Oakestra has its own flags; see `cmd/ooa-fakeoak/doc.go`.
 
@@ -317,7 +336,16 @@ The demo's fake Oakestra has its own flags; see `cmd/ooa-fakeoak/doc.go`.
    - Register it with the node engine using exactly the name the driver reports, because the node
      engine mounts volumes by that name:
      `NodeEngine config csi add model.csi.modelpack.org unix://<driver socket>`.
-   - Give the driver credentials for the registry that holds your models.
+   - Give the driver credentials for the registry that holds your models. Registry mirrors are
+     driver configuration too (`pull_config.mirrors`, or `pull_config.registry_config_path` for a
+     containerd-style hosts directory); the addon sends nothing for them.
+   - Optional, for download progress in the UI: enable the driver's second gRPC listener with
+     `external_csi_endpoint: tcp://0.0.0.0:<port>` in its `config.yaml`, and set
+     `OOA_MODEL_CSI_STATUS_PORT` to that port. The addon must reach that port on each node's IP.
+     `external_csi_authorization: <token>` makes the driver require a token; give the same value to
+     `OOA_MODEL_CSI_STATUS_TOKEN`. The listener is plaintext, so the token travels in the clear like
+     the engine keys do: firewall the port from everyone but the addon. A node without the listener
+     shows no progress.
    - GPU nodes need the NVIDIA container toolkit.
    - Engines are published on host ports `18000-18999` (`OOA_ENGINE_PORT_RANGE`). Make them reachable
      from the root host and firewalled from everyone else.
@@ -362,11 +390,16 @@ This path has run only against a fake node in tests, not on a real p2p network.
 - The modelpack CSI path has not been tried on a real Oakestra node yet. It rests on reading the
   Oakestra sources: the SLA volume `config` map reaches the driver as VolumeContext. Everything else
   has run only against the fake Oakestra.
-- The node engine gives a CSI publish one hour (older node engines: 2 minutes). The modelpack
-  driver downloads the model while publishing and discards what it has when it is cut off, so a
-  model that needs longer than that can not be deployed.
+- The node engine gives a CSI publish one hour (older node engines: 2 minutes) and does not retry.
+  With async mount (the default) a deployment whose model takes longer still fails at that limit,
+  but the driver keeps downloading, and one Retry during or after the download picks it up. Without
+  async mount the driver discards what it has when it is cut off, so such a model can not be
+  deployed.
+- Removing a deployment that failed this way does not cancel the background download: the node
+  engine never unpublishes a volume whose publish failed, so the driver finishes it regardless.
 - `OOA_SCHEDULE_TIMEOUT` (15 minutes) has to cover the model download as well. Raise it for large
-  models or slow links; a deployment that failed on it starts the download again on Retry.
+  models or slow links. Without async mount a deployment that failed on it starts the download
+  again on Retry.
 - The model volume is mounted read-write.
 - The SLA has no field for shared memory size, so engines that need a large `/dev/shm` cannot set it.
 - The dashboard UI part needs the addons-v2 work in Oakestra and the dashboard (addon `ui` block

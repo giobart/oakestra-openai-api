@@ -20,6 +20,7 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/deploy"
 	"github.com/robertjndw/oakestra-openai-api/internal/gateway"
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
+	"github.com/robertjndw/oakestra-openai-api/internal/modelcsi"
 	"github.com/robertjndw/oakestra-openai-api/internal/modelpack"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
@@ -49,6 +50,18 @@ func oakestraClient(cfg config.Config, logger *slog.Logger) (oakestra.Client, er
 	return oakestra.New(opts)
 }
 
+// pullStatus returns the client for the CSI drivers' progress endpoint, or
+// nil when OOA_MODEL_CSI_STATUS_PORT leaves polling off.
+func pullStatus(cfg config.Config, logger *slog.Logger) (*modelcsi.Client, error) {
+	if cfg.ModelCSIStatusPort == 0 {
+		logger.Info("model pull progress: off (OOA_MODEL_CSI_STATUS_PORT is 0)")
+		return nil, nil
+	}
+	logger.Info("model pull progress: polling the CSI driver on each node", "port", cfg.ModelCSIStatusPort,
+		"token", cfg.ModelCSIStatusToken != "")
+	return modelcsi.New(modelcsi.Options{Driver: cfg.ModelCSIDriver, Port: cfg.ModelCSIStatusPort, Token: cfg.ModelCSIStatusToken})
+}
+
 func run() error {
 	cfg, err := config.Load()
 	if err != nil {
@@ -76,7 +89,19 @@ func run() error {
 		return err
 	}
 	registry := modelpack.NewClient(nil)
-	mgr, err := deploy.New(deploy.Options{Config: cfg, DB: db, Oakestra: oak, Logger: logger, References: registry})
+	pulls, err := pullStatus(cfg, logger)
+	if err != nil {
+		return err
+	}
+	if pulls != nil {
+		defer func() { _ = pulls.Close() }()
+	}
+	opts := deploy.Options{Config: cfg, DB: db, Oakestra: oak, Logger: logger, References: registry}
+	// A nil *modelcsi.Client stored in the interface would not be nil.
+	if pulls != nil {
+		opts.Pulls = pulls
+	}
+	mgr, err := deploy.New(opts)
 	if err != nil {
 		return err
 	}

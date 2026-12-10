@@ -40,8 +40,12 @@ func TestDeploymentInAP2PNetwork(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	engines := newEngines(t)
 	clock := time.UnixMilli(1_800_000_000_000)
+	// Pull progress is read from the driver at the node's own address,
+	// which the p2p node reports like an abstractor does.
+	cfg.ModelCSIStatusPort = 9100
+	pulls := newFakePulls()
 	m, err := New(Options{Config: cfg, DB: db, Oakestra: oak, ProbeClient: engines.client(),
-		Now: func() time.Time { return clock }, Logger: slog.New(slog.DiscardHandler)})
+		Now: func() time.Time { return clock }, Logger: slog.New(slog.DiscardHandler), Pulls: pulls})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +85,15 @@ func TestDeploymentInAP2PNetwork(t *testing.T) {
 		t.Errorf("constraints = %+v", sla.Constraints)
 	}
 
+	node.SetStatus(ids[0], oakestra.StatusInstantiation, "")
+	pulls.set("192.168.1.10", d.ID, pulling(5, 10))
+	m.tick(ctx)
+	if got, _ := m.GetDeployment(ctx, d.ID); got.Phase != PhaseDownloading || got.Pull == nil || got.Pull.DownloadedBytes != 5 {
+		t.Fatalf("downloading: phase %q, pull %+v", got.Phase, got.Pull)
+	}
+
 	// Running in Oakestra moves it on; a second tick creates nothing more.
+	node.SetStatus(ids[0], oakestra.StatusRunning, "")
 	m.tick(ctx)
 	if r, _ = m.getRow(ctx, d.ID); r.State != StateStarting {
 		t.Fatalf("state %s, error %q; want starting", r.State, r.Error)

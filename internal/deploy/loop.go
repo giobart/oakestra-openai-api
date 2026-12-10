@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/modelcsi"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
 )
@@ -60,6 +61,7 @@ func (m *Manager) tick(ctx context.Context) {
 			delete(m.probeFailures, id)
 		}
 	}
+	m.pollPulls(ctx)
 	m.pruneDrains(ctx)
 	m.publish(ctx, false)
 }
@@ -201,14 +203,19 @@ func (m *Manager) stepScheduling(ctx context.Context, r row) {
 		m.transition(ctx, r, StateStarting, "")
 		return
 	}
-	if reason := failureReason(svc); reason != "" {
+	if reason := m.oakFailure(svc); reason != "" {
 		m.transition(ctx, r, StateFailed, reason)
 		return
 	}
-	m.setPhase(ctx, &r, phaseFor(r.State, currentStatus(svc)))
+	phase := phaseFor(r.State, currentStatus(svc))
+	m.setPhase(ctx, &r, phase)
 	if waited := m.now().Sub(r.stateSince); waited > m.cfg.ScheduleTimeout {
-		m.transition(ctx, r, StateFailed, fmt.Sprintf("Oakestra did not report the engine running within %s (status %q)",
-			m.cfg.ScheduleTimeout, currentStatus(svc)))
+		reason := fmt.Sprintf("Oakestra did not report the engine running within %s (status %q).",
+			m.cfg.ScheduleTimeout, currentStatus(svc))
+		if phase == PhaseDownloading {
+			reason += scheduleTimeoutNote
+		}
+		m.transition(ctx, r, StateFailed, reason)
 		return
 	}
 	m.note(ctx, r, "")
@@ -223,7 +230,7 @@ func (m *Manager) stepStarting(ctx context.Context, r row) {
 		m.transition(ctx, r, StateFailed, fmt.Sprintf("service %s no longer exists in Oakestra", r.serviceID))
 		return
 	case err == nil:
-		if reason := failureReason(svc); reason != "" {
+		if reason := m.oakFailure(svc); reason != "" {
 			m.transition(ctx, r, StateFailed, reason)
 			return
 		}
@@ -354,6 +361,12 @@ func (m *Manager) engineCommand(r row, mod Model, node Node) []string {
 }
 
 func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec {
+	volConfig := map[string]string{m.cfg.ModelCSIRefKey: mod.Reference}
+	if m.cfg.ModelCSIAsyncMount {
+		// The deployment id is the volume id, and Retry keeps it, so a
+		// retried publish joins the download the failed one left running.
+		volConfig[modelcsi.AsyncMountKey(m.cfg.ModelCSIDriver)] = "true"
+	}
 	return oakestra.ServiceSpec{
 		Name:          r.serviceName,
 		Namespace:     m.cfg.AppNS,
@@ -371,7 +384,7 @@ func (m *Manager) serviceSpec(r row, mod Model, node Node) oakestra.ServiceSpec 
 			VolumeID:  r.ID,
 			CSIDriver: m.cfg.ModelCSIDriver,
 			MountPath: m.cfg.ModelMountPath,
-			Config:    map[string]string{m.cfg.ModelCSIRefKey: mod.Reference},
+			Config:    volConfig,
 		}},
 	}
 }

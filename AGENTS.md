@@ -42,6 +42,7 @@ internal/store        SQLite, migrations, settings (keys listed in settings.go)
 internal/httpx        JSON helpers, error envelope, middleware, Serve
 internal/oakestra     Oakestra clients (system manager, p2p node socket), SLA builder, oakestratest fakes
 internal/modelpack    reads ModelPack artifacts from their OCI registry; registry facts in doc.go
+internal/modelcsi     ModelPack CSI driver: async-mount and status keys, pull progress over gRPC; facts in doc.go
 internal/catalog      ready-made models, read live from the oakestra-modelpack-models repo; facts in doc.go
 internal/deploy       owns tables models, deployments and node_drains; lifecycle loop, port allocation
 internal/scheduler    Strategy, registry, least-inflight; stdlib only
@@ -52,12 +53,14 @@ frontend/addon        UI addon
 ```
 
 Import direction: `cmd -> api -> {deploy, gateway, auth, scheduler, catalog} -> {oakestra, modelpack,
-store, httpx, config}`. Rules that follow from it:
+modelcsi, store, httpx, config}`. Rules that follow from it:
 
 - Only `internal/oakestra` builds requests to Oakestra.
 - `gateway` never imports `deploy`; `cmd` wires `deploy.Manager.OnChange` to
   `gateway.SetEndpoints` and `gateway.OnUpstreamFailure` to the loop's kick.
 - `scheduler` imports only the standard library.
+- Only `internal/modelcsi` talks to the CSI driver's status endpoint; `deploy` uses it through the
+  `deploy.PullStatus` interface, which `cmd` wires. `modelcsi` imports no other internal package.
 - A table is written only by its owner package; the `settings` table goes through `store`.
 
 ## Conventions
@@ -83,7 +86,9 @@ resource abstractor and not the system manager, deleting a missing service answe
 constraints match cluster and node names, SLA `cmd` replaces ENTRYPOINT and CMD, SLA `code` goes
 to containerd unnormalized so images must carry their registry (`QualifyImage`), a volume's
 `config` reaches the CSI driver as VolumeContext, and the scheduler only places a service on a node
-that advertises every CSI driver its volumes name.
+that advertises every CSI driver its volumes name. The node engine gives a CSI publish one hour
+(older ones 2 minutes) and never unpublishes a failed one; with `<driver>/async-mount` the driver keeps pulling, which
+`internal/modelcsi/doc.go` spells out.
 
 In a p2p network (`ORCHESTRATION_PLANE=p2p`) the addon uses `oakestra.P2PClient` over the node's
 Unix socket instead; its wire facts are in the same `doc.go`. The rest of the code only sees
@@ -99,4 +104,6 @@ Unix socket instead; its wire facts are in the same `doc.go`. The rest of the co
 - Nothing from `/admin` is served on the public listener, and the two listeners must differ.
 - `/v1` responses carry no node or deployment details unless `OOA_DEBUG_HEADERS` is set.
 - Engine host ports are unique per node IP (`UNIQUE(node_ip, host_port)` is the allocator).
-- A failed deployment is never retried automatically; Retry is the user's decision.
+- A failed deployment is never retried automatically; Retry is the user's decision. That holds when
+  the node keeps downloading in the background too.
+- Model pull progress lives in memory only and never appears on `/v1`.

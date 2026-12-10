@@ -1,4 +1,4 @@
-import type { CatalogModel, Deployment, Key, Me, Model, Node, UsageReport } from '../src/types';
+import type { CatalogModel, Deployment, Key, Me, Model, Node, PullProgress, UsageReport } from '../src/types';
 
 export interface RecordedCall {
   method: string;
@@ -106,6 +106,15 @@ export const deployment: Deployment = {
   created_at: 1,
   updated_at: 1,
 };
+
+export const pull = (overrides: Partial<PullProgress> = {}): PullProgress => ({
+  state: 'pulling',
+  downloaded_bytes: 4.2 * 1024 ** 3,
+  total_bytes: 10 * 1024 ** 3,
+  layers_done: 3,
+  layers_total: 7,
+  ...overrides,
+});
 
 export const key: Key = { id: 'k1', name: 'editor', prefix: 'sk-abc', owner: '', created_at: 1, last_used_at: null };
 

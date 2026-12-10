@@ -46,6 +46,9 @@ func TestLoadDefaults(t *testing.T) {
 		{"DefaultEngineImage", c.DefaultEngineImage, "docker.io/vllm/vllm-openai:v0.34.0"},
 		{"ModelCSIDriver", c.ModelCSIDriver, "model.csi.modelpack.org"},
 		{"ModelCSIRefKey", c.ModelCSIRefKey, "model.csi.modelpack.org/reference"},
+		{"ModelCSIAsyncMount", c.ModelCSIAsyncMount, true},
+		{"ModelCSIStatusPort", c.ModelCSIStatusPort, 0},
+		{"ModelCSIStatusToken", c.ModelCSIStatusToken, ""},
 		{"ModelMountPath", c.ModelMountPath, "/model"},
 		{"PollInterval", c.PollInterval, 5 * time.Second},
 		{"ScheduleTimeout", c.ScheduleTimeout, 15 * time.Minute},
@@ -77,12 +80,17 @@ func TestLoadParsesEverything(t *testing.T) {
 		"OOA_MAX_BODY_BYTES", "1048576",
 		"OOA_DEBUG_HEADERS", "true",
 		"OOA_ADMIN_AUTH", "none",
+		"OOA_MODEL_CSI_ASYNC_MOUNT", "false",
+		"OOA_MODEL_CSI_STATUS_TOKEN", "tok",
 	))
 	if err != nil {
 		t.Fatalf("LoadFrom: %v", err)
 	}
 	if c.LogLevel != slog.LevelDebug || c.PollInterval != time.Second || !c.DebugHeaders {
 		t.Errorf("config = %+v", c)
+	}
+	if c.ModelCSIAsyncMount || c.ModelCSIStatusToken != "tok" {
+		t.Errorf("async mount %v, status token %q", c.ModelCSIAsyncMount, c.ModelCSIStatusToken)
 	}
 	if c.MaxBodyBytes != 1<<20 {
 		t.Errorf("MaxBodyBytes = %d", c.MaxBodyBytes)
@@ -103,7 +111,7 @@ func TestLoadParsesEverything(t *testing.T) {
 		t.Errorf("ipv6 = %q", got)
 	}
 	joined := strings.Join(c.Warnings(), "\n")
-	for _, want := range []string{"OOA_ADMIN_AUTH=none", "OOA_DEBUG_HEADERS"} {
+	for _, want := range []string{"OOA_ADMIN_AUTH=none", "OOA_DEBUG_HEADERS", "OOA_MODEL_CSI_STATUS_TOKEN"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("warnings %q lack %q", joined, want)
 		}
@@ -145,6 +153,10 @@ func TestValidateErrors(t *testing.T) {
 		{"ports not a range", with(base(), "OOA_ENGINE_PORT_RANGE", "18000"), "port range"},
 		{"bad duration", with(base(), "OOA_SCHEDULE_TIMEOUT", "soon"), "OOA_SCHEDULE_TIMEOUT"},
 		{"bad size", with(base(), "OOA_MAX_BODY_BYTES", "big"), "OOA_MAX_BODY_BYTES"},
+		{"status port too high", with(base(), "OOA_MODEL_CSI_STATUS_PORT", "70000"), "OOA_MODEL_CSI_STATUS_PORT"},
+		{"status port negative", with(base(), "OOA_MODEL_CSI_STATUS_PORT", "-1"), "OOA_MODEL_CSI_STATUS_PORT"},
+		{"status port not a number", with(base(), "OOA_MODEL_CSI_STATUS_PORT", "grpc"), "OOA_MODEL_CSI_STATUS_PORT"},
+		{"bad async mount", with(base(), "OOA_MODEL_CSI_ASYNC_MOUNT", "maybe"), "OOA_MODEL_CSI_ASYNC_MOUNT"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -15,11 +15,20 @@ import {
   memberMe,
   model,
   node,
+  pull,
   usageReport,
   userMe,
 } from '../../test/backend';
 import { readChatStream, splitThinking } from '../chat-stream';
-import { DeploymentStateBadge, formatElapsed, PHASE_LABELS } from '../lib';
+import {
+  DeploymentStateBadge,
+  formatElapsed,
+  formatPull,
+  isBackgroundPulling,
+  PHASE_LABELS,
+  pullHint,
+  pullPercent,
+} from '../lib';
 import {
   assign,
   capacity,
@@ -809,6 +818,70 @@ describe('PlacementPage', () => {
     expect(first.getByRole('button', { name: `Take ${model.name} off this node` })).toBeTruthy();
     await userEvent.setup().hover(badge);
     expect((await screen.findByRole('tooltip')).textContent).toContain('Downloading image and model');
+  });
+
+  it('shows the download percentage in the badge and the bytes and layers on hover', async () => {
+    const { addonFetch } = createBackend(routes([{ ...downloading, pull: pull() }]));
+    render(<PlacementPage />, addonFetch);
+    const first = within(await screen.findByTestId('node-worker-1'));
+    const badge = await first.findByRole('button', { name: /^Downloading · 42%$/ });
+    await userEvent.setup().hover(badge);
+    expect((await screen.findByRole('tooltip')).textContent).toContain(
+      'Downloading image and model: 4.2 GB of 10 GB, 3 of 7 layers',
+    );
+  });
+
+  it('shows only layer counts while the total size is unknown', async () => {
+    const unknown = pull({ downloaded_bytes: 0, total_bytes: 0 });
+    const { addonFetch } = createBackend(routes([{ ...downloading, pull: unknown }]));
+    render(<PlacementPage />, addonFetch);
+    const first = within(await screen.findByTestId('node-worker-1'));
+    const badge = await first.findByRole('button', { name: /^Downloading · 12 min$/ });
+    await userEvent.setup().hover(badge);
+    expect((await screen.findByRole('tooltip')).textContent).toContain('Downloading image and model: 3 of 7 layers');
+  });
+
+  it('keeps the plain failed badge when the node is still downloading in the background', async () => {
+    const failed: Deployment = { ...deployment, pull: pull() };
+    const { addonFetch } = createBackend(routes([failed]));
+    render(<PlacementPage />, addonFetch);
+    const first = within(await screen.findByTestId('node-worker-1'));
+    const badge = await first.findByRole('button', { name: /^failed · 42%$/ });
+    expect(first.getByRole('button', { name: `Retry ${model.name}` })).toBeTruthy();
+    await userEvent.setup().hover(badge);
+    expect((await screen.findByRole('tooltip')).textContent).toContain(
+      'image pull failed. Still downloading on the node: 42% (4.2 GB of 10 GB, 3 of 7 layers)',
+    );
+  });
+
+  it('tells the user to retry once a failed deployment finished downloading', async () => {
+    const done: Deployment = { ...deployment, pull: pull({ state: 'done', downloaded_bytes: 10 * 1024 ** 3, layers_done: 7 }) };
+    const { addonFetch } = createBackend(routes([done]));
+    render(<PlacementPage />, addonFetch);
+    const first = within(await screen.findByTestId('node-worker-1'));
+    const badge = await first.findByRole('button', { name: /^failed$/ });
+    await userEvent.setup().hover(badge);
+    expect((await screen.findByRole('tooltip')).textContent).toContain('Model downloaded, press Retry to start it');
+  });
+
+  it('computes download progress defensively', () => {
+    expect(pullPercent(pull())).toBe(42);
+    expect(pullPercent(pull({ total_bytes: 0 }))).toBeNull();
+    expect(pullPercent(pull({ downloaded_bytes: 99.9, total_bytes: 100 }))).toBe(99);
+    expect(pullPercent(pull({ downloaded_bytes: 500, total_bytes: 100 }))).toBe(100);
+    expect(pullPercent(pull({ downloaded_bytes: -5, total_bytes: 100 }))).toBe(0);
+    expect(formatPull(pull({ total_bytes: 0, layers_total: 0 }))).toBe('');
+    expect(pullHint({ ...deployment, pull: pull({ total_bytes: 0, layers_total: 0 }) })).toBe(
+      'Still downloading on the node',
+    );
+    expect(isBackgroundPulling({ ...deployment, pull: pull() })).toBe(true);
+    expect(isBackgroundPulling({ ...deployment, pull: pull({ state: 'done' }) })).toBe(false);
+    expect(isBackgroundPulling({ ...deployment, state: 'ready', pull: pull() })).toBe(false);
+  });
+
+  it('adds the percentage to the badge only when one is given', () => {
+    renderBare(<DeploymentStateBadge state="failed" percent={7} />);
+    expect(screen.getByText('failed · 7%')).toBeTruthy();
   });
 
   it('shows a transient problem behind the phase badge', async () => {

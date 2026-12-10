@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -43,7 +44,7 @@ func TestHappyPath(t *testing.T) {
 		t.Errorf("cmd = %q, want %q", sla.Cmd, wantCmd)
 	}
 	wantVol := oakestra.Volume{VolumeID: d.ID, CSIDriver: oakestra.ModelpackCSIDriver, MountPath: "/model",
-		Config: map[string]string{oakestra.ModelpackReferenceKey: mod.Reference}}
+		Config: map[string]string{oakestra.ModelpackReferenceKey: mod.Reference, oakestra.ModelpackCSIDriver + "/async-mount": "true"}}
 	if len(sla.Volumes) != 1 || !volumeEqual(sla.Volumes[0], wantVol) {
 		t.Errorf("volumes = %+v, want %+v", sla.Volumes, wantVol)
 	}
@@ -81,7 +82,7 @@ func TestHappyPath(t *testing.T) {
 
 func volumeEqual(a, b oakestra.Volume) bool {
 	return a.VolumeID == b.VolumeID && a.CSIDriver == b.CSIDriver && a.MountPath == b.MountPath &&
-		len(a.Config) == len(b.Config) && a.Config[oakestra.ModelpackReferenceKey] == b.Config[oakestra.ModelpackReferenceKey]
+		maps.Equal(a.Config, b.Config)
 }
 
 func TestCreateDeploymentValidation(t *testing.T) {

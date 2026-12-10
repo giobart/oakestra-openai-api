@@ -33,8 +33,15 @@ services:
       OOA_FAKEOAK_USER: ooa
       OOA_FAKEOAK_PASSWORD: ooa-demo
       OOA_FAKEOAK_PUBLIC_URL: http://ooa-fakeoak:10000
+      # A fake of the model CSI driver's status endpoint. Every node reports this container as
+      # its IP, so the one listener answers for all of them, and the backend shows download
+      # progress while an instance is in INSTANTIATION.
+      OOA_FAKEOAK_CSI_STATUS_LISTEN: ":9100"
+      # Long enough for the progress to move over a few polls; the default is 3s.
+      OOA_FAKEOAK_STAGE_DELAY: 10s
     ports:
-      # Engine ports (18000-18999) stay unpublished: only the gateway talks to them.
+      # Engine ports (18000-18999) and the CSI status port stay unpublished: only the backend
+      # talks to them.
       # Loopback only: the fake has an unauthenticated control API under /__fake.
       - "127.0.0.1:${OOA_FAKEOAK_PORT:-10020}:10000"
     restart: unless-stopped
@@ -65,6 +72,8 @@ services:
       OOA_PUBLIC_URL: http://localhost:${OOA_PORT:-8095}
       # Faster than the default so the demo reacts quickly.
       OOA_POLL_INTERVAL: 2s
+      # The fake's CSI status endpoint (see ooa-fakeoak above).
+      OOA_MODEL_CSI_STATUS_PORT: "9100"
     volumes:
       - ooa_data:/data
     ports:
