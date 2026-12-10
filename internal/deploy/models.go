@@ -29,14 +29,18 @@ var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 // Capabilities name the API families a model serves. The gateway routes a
 // request only to models with the capability of its route.
 const (
-	// CapabilityChat covers chat and text completions and embeddings.
+	// CapabilityChat covers chat and text completions.
 	CapabilityChat = "chat"
+	// CapabilityEmbeddings covers /v1/embeddings. Engines run either a
+	// generation or a pooling model, so it is kept apart from chat: "auto"
+	// must not hand an embeddings request to a chat model or the reverse.
+	CapabilityEmbeddings = "embeddings"
 	// CapabilityDecisions covers vLLM's /v1/systemone and /v1/decisions.
 	// The engine needs logprobs for them (EnableDecisions).
 	CapabilityDecisions = "decisions"
 )
 
-var knownCapabilities = []string{CapabilityChat, CapabilityDecisions}
+var knownCapabilities = []string{CapabilityChat, CapabilityDecisions, CapabilityEmbeddings}
 
 // Model is something that can be deployed. Name is the public id clients
 // send as "model".
@@ -373,7 +377,10 @@ func validateModel(mod Model) error {
 	if len(mod.Capabilities) == 0 || slices.ContainsFunc(mod.Capabilities, func(c string) bool {
 		return !slices.Contains(knownCapabilities, c)
 	}) {
-		problems["capabilities"] = `must be a non-empty list of "chat" and "decisions"`
+		problems["capabilities"] = `must be a non-empty list of "chat", "decisions" and "embeddings"`
+	} else if slices.Contains(mod.Capabilities, CapabilityDecisions) && slices.Contains(mod.Capabilities, CapabilityEmbeddings) {
+		// Decisions are generated text, which a pooling model cannot produce.
+		problems["capabilities"] = `"decisions" and "embeddings" cannot be combined`
 	}
 	if len(problems) == 0 {
 		return nil

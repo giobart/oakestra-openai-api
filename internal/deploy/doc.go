@@ -50,12 +50,31 @@
 // (FitContextLength), on any node: vLLM's default is the model's full
 // context, and a KV cache for that may not fit next to the weights.
 //
-// A model has capabilities: "chat" (the default) and "decisions" (vLLM's
-// /v1/systemone and /v1/decisions). They travel with each Endpoint so the
-// gateway routes by them. A vLLM argv of a model with "decisions" and no
-// --logprobs-mode gets --logprobs-mode=raw_logprobs (EnableDecisions),
-// because vLLM answers the decision endpoints with 501 without it. That makes
-// capabilities part of the engine, so they are locked while deployed.
+// A model has capabilities: "chat" (the default; chat and text completions),
+// "embeddings" (/v1/embeddings) and "decisions" (vLLM's /v1/systemone and
+// /v1/decisions). Decisions cannot be combined with embeddings, since
+// decisions need generation. No migration sorts existing models into
+// embeddings: the gateway lets an explicit chat model through to
+// /v1/embeddings instead, and the user adds the capability later.
+// Capabilities travel with each Endpoint so the gateway routes by them. A
+// vLLM argv of a model with "decisions" and no --logprobs-mode gets
+// --logprobs-mode=raw_logprobs (EnableDecisions), because vLLM answers the
+// decision endpoints with 501 without it. That makes capabilities part of
+// the engine, so they are locked while deployed.
+//
+// Endpoints also carry what the gateway reports in /v1/models. Features
+// (Features: "tools" for --enable-auto-tool-choice, "reasoning" for
+// --reasoning-parser) follow from the model's argv alone, and the engine
+// fields are locked while deployed, so they are computed when a row is
+// read. The context length is the engine's: vLLM settles
+// --max-model-len=auto at startup, so it can differ per node. Each
+// successful probe reads max_model_len from the engine's /v1/models (the
+// entry with the served name, or the only one) and stores it in
+// deployments.max_model_len when it changed. A valid answer without it
+// stores 0; an unreadable one keeps the last value, so a cut-off read
+// cannot widen the window the gateway reports. Neither fails the probe.
+// llama.cpp reports only its training context, which is not read. Retry
+// resets the column to 0 for the next engine.
 //
 // Recommend sizes a new model from what its ModelPack artifact says
 // (memory, GPUs, vLLM parsers); the API serves it to the model dialog and

@@ -214,6 +214,10 @@ func toGateway(eps []deploy.Endpoint) []gateway.Endpoint {
 			Node:         e.Node,
 			BaseURL:      e.BaseURL,
 			EngineKey:    e.EngineKey,
+
+			MaxModelLen:    e.MaxModelLen,
+			ModelCreatedAt: e.ModelCreatedAt,
+			Features:       e.Features,
 		}
 	}
 	return out

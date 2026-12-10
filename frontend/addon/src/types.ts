@@ -72,8 +72,8 @@ export interface Overview {
   scheduler: string;
 }
 
-/** What a model serves: the OpenAI chat routes, vLLM's decision routes, or both. */
-export type Capability = 'chat' | 'decisions';
+/** What a model serves: the OpenAI chat routes, embeddings, or vLLM's decision routes. */
+export type Capability = 'chat' | 'decisions' | 'embeddings';
 
 export interface Model {
   id: string;
@@ -229,6 +229,8 @@ export interface Deployment {
   /** Unix milliseconds the phase began; 0 when there is none. */
   phase_since: number;
   error: string;
+  /** Context length the engine reports in /v1/models; 0 while unknown. */
+  max_model_len: number;
   created_at: number;
   updated_at: number;
 }
@@ -346,7 +348,7 @@ export interface DecisionResponse {
 }
 
 export type UsageRange = '24h' | '7d' | '30d';
-/** type groups by what the request needed: chat or decisions. */
+/** type groups by what the request needed: chat, embeddings or decisions. */
 export type UsageGroupBy = 'source' | 'api_key' | 'model' | 'node' | 'user' | 'type';
 
 export interface UsageTotals {

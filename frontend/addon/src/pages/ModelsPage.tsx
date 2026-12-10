@@ -51,7 +51,11 @@ function Resources({ model }: { model: Model }) {
   );
 }
 
-const CAPABILITY_LABELS = { chat: 'Chat', decisions: 'Decisions' } as const;
+const CAPABILITY_LABELS = {
+  chat: 'Chat',
+  decisions: 'Decisions',
+  embeddings: 'Embeddings',
+} as const;
 
 function Capabilities({ model }: { model: Model }) {
   return (

@@ -8,12 +8,25 @@
 // The routes are the OpenAI ones (/v1/chat/completions, /v1/completions,
 // /v1/embeddings) and vLLM's decision endpoints (/v1/systemone,
 // /v1/decisions), which go through the same plain relay. Each route needs a
-// capability: "chat" for the OpenAI ones, "decisions" for the others. An
-// endpoint without capabilities counts as chat only. "auto" picks only among
-// endpoints with the route's capability (503 no_deployment_available when
-// there is none), and an explicit model without it gets 400
-// model_not_supported before any engine is tried. /v1/models lists each
+// capability: "chat" for chat and text completions, "embeddings" for
+// /v1/embeddings, "decisions" for the others. An endpoint without
+// capabilities counts as chat only. "auto" picks only among endpoints with
+// the route's capability (503 no_deployment_available when there is none),
+// and an explicit model without it gets 400 model_not_supported before any
+// engine is tried. Models saved before "embeddings" existed served
+// embeddings under "chat", so an explicit model with "chat" still reaches
+// /v1/embeddings and the engine decides; "auto" never does that.
+// /v1/models lists each
 // model's capabilities, and "auto" with the union of what it can route.
+//
+// /v1/models also reports each model's context length and features,
+// aggregated over its ready endpoints since a request may reach any of them:
+// max_model_len is the smallest positive Endpoint.MaxModelLen (omitted when
+// none reports one), and features ("tools", "reasoning") are those every
+// endpoint has. "auto" reports the smallest window among the auto
+// endpoints that serve chat and no features. created is the model's
+// creation time, and the gateway's start for "auto". Nothing in the answer
+// tells endpoints apart.
 //
 // ServePlayground returns one of these routes without the key check, for the
 // admin playground; the caller names the dashboard user with WithUser.

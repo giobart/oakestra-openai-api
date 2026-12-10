@@ -102,10 +102,10 @@ Base URL: `http://<host>:8095/v1` (or your `OOA_PUBLIC_URL`). Every `/v1` call n
 |---|---|
 | `POST /v1/chat/completions` | streaming (SSE) supported |
 | `POST /v1/completions` | streaming supported |
-| `POST /v1/embeddings` | needs an engine that serves embeddings |
+| `POST /v1/embeddings` | model must serve embeddings (an explicitly named chat model is still passed to the engine) |
 | `POST /v1/systemone` | structured decisions, needs vLLM 0.32 or newer; plain JSON, no streaming; model must serve decisions |
 | `POST /v1/decisions` | structured decisions on a plain input, needs vLLM 0.33 or newer; same rules |
-| `GET /v1/models` | models with at least one ready deployment, plus `auto` when some eligible model is ready; each carries a `capabilities` list (`chat`, `decisions`) |
+| `GET /v1/models` | models with at least one ready deployment, plus `auto` when some eligible model is ready; each carries a `capabilities` list (`chat`, `embeddings`, `decisions`), a `features` list (`tools`, `reasoning`) and, when the engines report one, `max_model_len` |
 | `GET /v1/models/{id}` | one of the above, else 404 `model_not_found` |
 | `GET /healthz`, `GET /readyz` | no key needed |
 
@@ -204,7 +204,7 @@ for that model, and "Add your own" opens it empty.
 | Extra engine arguments | One per line, appended to the engine command. |
 | Command override | Optional argv, one element per line, for engines other than vLLM. |
 | Memory, GPUs | Resources requested in the SLA. Memory is entered in GB or MB. A new model asks for 1 GPU, which the default vLLM image needs. |
-| Serves | What the model answers: Chat (chat, completions, embeddings) and/or Decisions (`/v1/systemone`, `/v1/decisions`). Defaults to Chat. Locked while the model has deployments. |
+| Serves | What the model answers: Chat (chat, completions), Embeddings (`/v1/embeddings`) and/or Decisions (`/v1/systemone`, `/v1/decisions`). Defaults to Chat. Locked while the model has deployments. |
 | Eligible for auto | Whether `auto` may route to this model. |
 
 The dialog reads the model's size, context length and chat template from its registry and suggests

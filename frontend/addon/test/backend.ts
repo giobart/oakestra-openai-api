@@ -102,6 +102,7 @@ export const deployment: Deployment = {
   phase: '',
   phase_since: 0,
   error: 'image pull failed',
+  max_model_len: 0,
   created_at: 1,
   updated_at: 1,
 };

@@ -205,3 +205,67 @@ func TestServePlaygroundSystemOne(t *testing.T) {
 	}()
 	g.ServePlayground("nope")
 }
+
+func TestEmbeddingsCapabilityRouting(t *testing.T) {
+	chat, embed, legacy := newEngine(t, nil), newEngine(t, nil), newEngine(t, nil)
+	g := newGateway(t, Options{})
+	g.SetEndpoints([]Endpoint{
+		decisionEndpoint("d1", "llama", chat, CapabilityChat),
+		decisionEndpoint("d2", "bge", embed, CapabilityEmbeddings),
+		decisionEndpoint("d3", "old", legacy, CapabilityChat),
+	})
+
+	for range 4 {
+		if rec := do(t, g, "POST", "/v1/embeddings", `{"model":"auto","input":"x"}`); rec.Code != 200 {
+			t.Fatalf("auto embeddings: %d %s", rec.Code, rec.Body)
+		}
+	}
+	if embed.hits.Load() != 4 || chat.hits.Load() != 0 || legacy.hits.Load() != 0 {
+		t.Fatalf("auto embeddings hits embed=%d chat=%d legacy=%d", embed.hits.Load(), chat.hits.Load(), legacy.hits.Load())
+	}
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions"} {
+		for range 6 {
+			if rec := do(t, g, "POST", path, `{"model":"auto","messages":[],"prompt":"x"}`); rec.Code != 200 {
+				t.Fatalf("auto %s: %d %s", path, rec.Code, rec.Body)
+			}
+		}
+	}
+	if embed.hits.Load() != 4 {
+		t.Fatal("auto chat reached an embeddings-only model")
+	}
+
+	rec := do(t, g, "POST", "/v1/chat/completions", `{"model":"bge","messages":[]}`)
+	if e := errBody(t, rec); rec.Code != http.StatusBadRequest || e["code"] != "model_not_supported" {
+		t.Fatalf("embeddings model on chat: %d %s", rec.Code, rec.Body)
+	}
+	// A model stored before the capability existed keeps working by name.
+	before := legacy.hits.Load()
+	if rec := do(t, g, "POST", "/v1/embeddings", `{"model":"old","input":"x"}`); rec.Code != 200 {
+		t.Fatalf("explicit chat model on embeddings: %d %s", rec.Code, rec.Body)
+	}
+	if legacy.hits.Load() != before+1 {
+		t.Fatalf("legacy hits = %d, want %d", legacy.hits.Load(), before+1)
+	}
+
+	var list struct{ Data []modelObject }
+	if err := json.Unmarshal(do(t, g, "GET", "/v1/models", "").Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]string{}
+	for _, m := range list.Data {
+		got[m.ID] = m.Capabilities
+	}
+	for id, caps := range map[string][]string{
+		"bge": {"embeddings"}, "llama": {"chat"}, "auto": {"chat", "embeddings"},
+	} {
+		if !slices.Equal(got[id], caps) {
+			t.Errorf("%s capabilities = %q, want %q", id, got[id], caps)
+		}
+	}
+
+	g.SetEndpoints([]Endpoint{decisionEndpoint("d1", "llama", chat, CapabilityChat)})
+	rec = do(t, g, "POST", "/v1/embeddings", `{"model":"auto","input":"x"}`)
+	if e := errBody(t, rec); rec.Code != http.StatusServiceUnavailable || e["code"] != "no_deployment_available" {
+		t.Fatalf("auto embeddings without an embeddings model: %d %s", rec.Code, rec.Body)
+	}
+}

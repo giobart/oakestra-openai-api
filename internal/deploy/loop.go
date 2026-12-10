@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -227,8 +228,10 @@ func (m *Manager) stepStarting(ctx context.Context, r row) {
 			return
 		}
 	}
-	perr := m.probeEngine(ctx, r)
+	p := m.probeEngine(ctx, r)
+	perr := p.err
 	if perr == nil {
+		m.setMaxModelLen(ctx, &r, p.maxModelLen)
 		m.transition(ctx, r, StateReady, "")
 		return
 	}
@@ -242,9 +245,11 @@ func (m *Manager) stepStarting(ctx context.Context, r row) {
 // stepServing applies the probe result of a ready or unhealthy engine.
 // Neither state deletes or redeploys anything; unhealthy only takes the
 // engine out of routing.
-func (m *Manager) stepServing(ctx context.Context, r row, err error) {
+func (m *Manager) stepServing(ctx context.Context, r row, p probeResult) {
+	err := p.err
 	if err == nil {
 		delete(m.probeFailures, r.ID)
+		m.setMaxModelLen(ctx, &r, p.maxModelLen)
 		if r.State == StateUnhealthy {
 			m.transition(ctx, r, StateReady, "")
 		} else {
@@ -463,6 +468,22 @@ func (m *Manager) setPhase(ctx context.Context, r *row, p Phase) {
 	r.Phase = p
 }
 
+// setMaxModelLen records the context length a probe saw, guarded by state
+// like note. It writes only when the value changed, so a steady engine
+// costs no write per tick; the tick's publish then carries a new value to
+// the gateway.
+func (m *Manager) setMaxModelLen(ctx context.Context, r *row, n int) {
+	if n == unknownLen || r.MaxModelLen == n {
+		return
+	}
+	if _, err := m.db.ExecContext(ctx, `UPDATE deployments SET max_model_len = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		n, store.Millis(m.now()), r.ID, r.State); err != nil {
+		m.log.Error("deploy: record context length", "deployment", r.ID, "err", err)
+		return
+	}
+	r.MaxModelLen = n
+}
+
 // note records the outcome of a step that did not change the state: the
 // error text of a transient problem, or "" once things go fine again.
 func (m *Manager) note(ctx context.Context, r row, errText string) {
@@ -485,53 +506,112 @@ func (m *Manager) note(ctx context.Context, r row, errText string) {
 // let a few black-holed engines stall the whole tick.
 const probeConcurrency = 8
 
+// probeResult is what one probe found: err is nil for a healthy engine,
+// whose maxModelLen is 0 when its /v1/models did not report one and
+// unknownLen when the answer could not be read at all.
+type probeResult struct {
+	err         error
+	maxModelLen int
+}
+
 // probeAll probes rs concurrently; the result for rs[i] is at index i.
-func (m *Manager) probeAll(ctx context.Context, rs []row) []error {
-	errs := make([]error, len(rs))
+func (m *Manager) probeAll(ctx context.Context, rs []row) []probeResult {
+	res := make([]probeResult, len(rs))
 	sem := make(chan struct{}, probeConcurrency)
 	var wg sync.WaitGroup
 	for i, r := range rs {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			errs[i] = m.probeEngine(ctx, r)
+			res[i] = m.probeEngine(ctx, r)
 		})
 	}
 	wg.Wait()
-	return errs
+	return res
 }
 
 // probeEngine checks /health and /v1/models with the engine key. vLLM
 // answers /health before the model is registered, and /v1/models also
-// proves the key is accepted.
-func (m *Manager) probeEngine(ctx context.Context, r row) error {
+// proves the key is accepted. The context length is read from the
+// /v1/models answer on the way.
+func (m *Manager) probeEngine(ctx context.Context, r row) probeResult {
 	base := r.baseURL()
-	for _, path := range []string{"/health", "/v1/models"} {
-		if err := m.probeGet(ctx, base+path, r.engineKey); err != nil {
-			return err
-		}
+	if _, err := m.probeGet(ctx, base+"/health", r.engineKey); err != nil {
+		return probeResult{err: err}
 	}
-	return nil
+	body, err := m.probeGet(ctx, base+"/v1/models", r.engineKey)
+	if err != nil {
+		return probeResult{err: err}
+	}
+	return probeResult{maxModelLen: parseMaxModelLen(body, r.ModelName)}
 }
 
-func (m *Manager) probeGet(ctx context.Context, url, key string) error {
+// probeBodyLimit caps what a probe reads. A /v1/models answer that does not
+// fit is still healthy; its context length counts as unknown.
+const probeBodyLimit = 64 << 10
+
+func (m *Manager) probeGet(ctx context.Context, url, key string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
-		return fmt.Errorf("probe %s: %w", url, err)
+		return nil, fmt.Errorf("probe %s: %w", url, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := m.probe.Do(req)
 	if err != nil {
-		return fmt.Errorf("probe %s: %w", url, err)
+		return nil, fmt.Errorf("probe %s: %w", url, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, probeBodyLimit))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("probe %s: status %d", url, resp.StatusCode)
+		return nil, fmt.Errorf("probe %s: status %d", url, resp.StatusCode)
 	}
-	return nil
+	// A failed read only loses the context length; the status decides.
+	// The nil body makes parseMaxModelLen answer unknownLen.
+	if readErr != nil {
+		return nil, nil
+	}
+	return body, nil
+}
+
+// unknownLen marks a /v1/models answer that could not be read or decoded
+// (cut off, over probeBodyLimit, not JSON). The stored value is kept then:
+// writing 0 would drop this replica from the gateway's minimum, and a
+// larger replica's window would be advertised until the next good probe.
+const unknownLen = -1
+
+// parseMaxModelLen returns the max_model_len vLLM reports for the model
+// served as name in a /v1/models answer, or of the only model listed when
+// none has that name. A well-formed answer without a usable value gives 0:
+// llama.cpp reports only the training context (meta.n_ctx_train), which
+// can exceed the context it was started with, so it is deliberately not
+// read. An unreadable answer gives unknownLen.
+func parseMaxModelLen(body []byte, name string) int {
+	type entry struct {
+		ID          string          `json:"id"`
+		MaxModelLen json.RawMessage `json:"max_model_len"`
+	}
+	var list struct {
+		Data []entry `json:"data"`
+	}
+	if json.Unmarshal(body, &list) != nil {
+		return unknownLen
+	}
+	i := slices.IndexFunc(list.Data, func(e entry) bool { return e.ID == name })
+	if i < 0 {
+		if len(list.Data) != 1 {
+			return 0
+		}
+		i = 0
+	}
+	// Decoded on its own, so an odd value (a float, a string) costs only
+	// the context length and not the probe.
+	var n int
+	if json.Unmarshal(list.Data[i].MaxModelLen, &n) != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 // failureReason returns why Oakestra gave up on the engine, or "".

@@ -99,9 +99,12 @@ type Deployment struct {
 	PhaseSince int64 `json:"phase_since"`
 	// Error is the reason for failed, or the last transient problem of any
 	// other state; empty when the last step went fine.
-	Error     string `json:"error"`
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	Error string `json:"error"`
+	// MaxModelLen is the context length the engine reports in /v1/models,
+	// 0 while unknown or for an engine that does not report it.
+	MaxModelLen int   `json:"max_model_len"`
+	CreatedAt   int64 `json:"created_at"`
+	UpdatedAt   int64 `json:"updated_at"`
 }
 
 // row is a deployment with the columns the loop needs.
@@ -116,6 +119,9 @@ type row struct {
 	auto         bool
 	labels       map[string]string
 	capabilities []string
+	// modelCreatedAt is the model's created_at (unix ms).
+	modelCreatedAt int64
+	features       []string
 }
 
 func (r row) baseURL() string {
@@ -124,7 +130,8 @@ func (r row) baseURL() string {
 
 const rowSelect = `SELECT d.id, d.model_id, m.name, d.cluster_name, d.node_name, d.state, d.error,
 	d.created_at, d.updated_at, d.node_ip, d.host_port, d.service_name, d.service_id, d.engine_key,
-	d.state_since, m.auto, m.labels, m.capabilities, d.phase, d.phase_since
+	d.state_since, m.auto, m.labels, m.capabilities, d.phase, d.phase_since, d.max_model_len,
+	m.created_at, m.command, m.engine_args
 	FROM deployments d JOIN models m ON m.id = d.model_id`
 
 func scanRow(s scanner) (row, error) {
@@ -133,10 +140,13 @@ func scanRow(s scanner) (row, error) {
 		since        int64
 		auto         int
 		labels, caps string
+		engineArgs   string
+		command      sql.NullString
 	)
 	err := s.Scan(&r.ID, &r.ModelID, &r.ModelName, &r.Cluster, &r.Node, &r.State, &r.Error,
 		&r.CreatedAt, &r.UpdatedAt, &r.nodeIP, &r.hostPort, &r.serviceName, &r.serviceID, &r.engineKey,
-		&since, &auto, &labels, &caps, &r.Phase, &r.PhaseSince)
+		&since, &auto, &labels, &caps, &r.Phase, &r.PhaseSince, &r.MaxModelLen,
+		&r.modelCreatedAt, &command, &engineArgs)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return row{}, err
@@ -154,6 +164,18 @@ func scanRow(s scanner) (row, error) {
 	if err := json.Unmarshal([]byte(caps), &r.capabilities); err != nil {
 		return row{}, fmt.Errorf("deploy: deployment %s capabilities: %w", r.ID, err)
 	}
+	// The engine fields of a deployed model are locked, so the model's
+	// argv is the one the engine runs.
+	var mod Model
+	if err := json.Unmarshal([]byte(engineArgs), &mod.EngineArgs); err != nil {
+		return row{}, fmt.Errorf("deploy: deployment %s engine_args: %w", r.ID, err)
+	}
+	if command.Valid {
+		if err := json.Unmarshal([]byte(command.String), &mod.Command); err != nil {
+			return row{}, fmt.Errorf("deploy: deployment %s command: %w", r.ID, err)
+		}
+	}
+	r.features = Features(mod)
 	return r, nil
 }
 
@@ -413,9 +435,11 @@ func (m *Manager) RetryDeployment(ctx context.Context, id string) (Deployment, e
 			return Deployment{}, httpx.Unavailable("cannot remove the failed service from Oakestra: %v", err).Wrap(err)
 		}
 	}
+	// The next engine settles its context length anew, so the old one is
+	// not reported until it has been probed.
 	now := store.Millis(m.now())
 	res, err := m.db.ExecContext(ctx,
-		`UPDATE deployments SET state = ?, service_id = '', error = '', state_since = ?, updated_at = ?, `+phaseSet+`
+		`UPDATE deployments SET state = ?, service_id = '', error = '', max_model_len = 0, state_since = ?, updated_at = ?, `+phaseSet+`
 		 WHERE id = ? AND state = ?`,
 		append(append([]any{StatePending, now, now}, phaseArgs(PhaseCreating, now)...), id, StateFailed)...)
 	if err != nil {

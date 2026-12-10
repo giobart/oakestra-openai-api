@@ -260,6 +260,12 @@ func TestModelCapabilities(t *testing.T) {
 		t.Errorf("stored capabilities = %q", got.Capabilities)
 	}
 
+	emb, err := h.m.CreateModel(t.Context(), ModelInput{Name: "embedder", Reference: "r", MemoryMB: 1,
+		Capabilities: []string{"embeddings"}})
+	if err != nil || !emb.Serves(CapabilityEmbeddings) || emb.Serves(CapabilityChat) {
+		t.Fatalf("embeddings model = %+v, %v", emb, err)
+	}
+
 	up, err := h.m.UpdateModel(t.Context(), mod.ID, ModelPatch{Capabilities: &[]string{"decisions"}})
 	if err != nil || !slices.Equal(up.Capabilities, []string{"decisions"}) {
 		t.Fatalf("update = %q, %v", up.Capabilities, err)
@@ -268,6 +274,8 @@ func TestModelCapabilities(t *testing.T) {
 	for name, caps := range map[string][]string{
 		"empty":   {},
 		"unknown": {"chat", "vision"},
+		// Decisions are generated text; a pooling model cannot produce them.
+		"decisions and embeddings": {"decisions", "embeddings"},
 	} {
 		_, err := h.m.CreateModel(t.Context(), ModelInput{Name: "x", Reference: "r", MemoryMB: 1, Capabilities: caps})
 		assertStatus(t, err, http.StatusUnprocessableEntity)

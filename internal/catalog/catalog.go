@@ -30,8 +30,8 @@ const (
 )
 
 // Tasks of the model files and the capability (deploy.Capability*) each
-// becomes. A file without a task is a chat model; other tasks are skipped,
-// since the gateway has no route for them.
+// becomes. A file without a task is a chat model; other tasks are skipped
+// until they are mapped here.
 var taskCapabilities = map[string]string{
 	"":         "chat",
 	"chat":     "chat",

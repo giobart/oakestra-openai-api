@@ -22,8 +22,10 @@ const AutoModel = "auto"
 // Capabilities name the API families an endpoint serves; every route needs
 // one of them.
 const (
-	// CapabilityChat covers chat and text completions and embeddings.
+	// CapabilityChat covers chat and text completions.
 	CapabilityChat = "chat"
+	// CapabilityEmbeddings covers /v1/embeddings.
+	CapabilityEmbeddings = "embeddings"
 	// CapabilityDecisions covers vLLM's /v1/systemone and /v1/decisions.
 	CapabilityDecisions = "decisions"
 )
@@ -43,8 +45,8 @@ type Endpoint struct {
 	Auto   bool
 	Labels map[string]string
 	// Capabilities lists what the model serves (CapabilityChat,
-	// CapabilityDecisions). Empty means chat only, as for a model stored
-	// before models had capabilities.
+	// CapabilityEmbeddings, CapabilityDecisions). Empty means chat only, as
+	// for a model stored before models had capabilities.
 	Capabilities []string
 
 	Cluster, Node string
@@ -52,6 +54,15 @@ type Endpoint struct {
 	// http://10.0.0.5:18000.
 	BaseURL   string
 	EngineKey string
+
+	// MaxModelLen is the engine's context length, 0 when it reports none.
+	MaxModelLen int
+	// ModelCreatedAt is when the model was created, in unix ms; 0 if
+	// unknown.
+	ModelCreatedAt int64
+	// Features lists what the engine accepts beyond its routes ("tools",
+	// "reasoning"), sorted.
+	Features []string
 }
 
 // Caller is who sent a request: the API key and its owner, or the

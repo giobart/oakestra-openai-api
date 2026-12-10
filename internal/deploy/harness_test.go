@@ -195,7 +195,9 @@ type engine struct {
 	key     string
 	cmd     []string
 	healthy atomic.Bool
-	srv     *httptest.Server
+	// models replaces the /v1/models body when set.
+	models atomic.Pointer[string]
+	srv    *httptest.Server
 }
 
 func newEngines(t *testing.T) *engines {
@@ -228,7 +230,11 @@ func (e *engines) start(_ context.Context, d oakestratest.Deployment) error {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+			body := `{"object":"list","data":[]}`
+			if b := en.models.Load(); b != nil {
+				body = *b
+			}
+			_, _ = w.Write([]byte(body))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
