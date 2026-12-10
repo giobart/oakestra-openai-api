@@ -29,6 +29,9 @@
 // a single-cluster setup works with the default http://<cluster ip>:<port>
 // URL scheme.
 //
+// P2PNode (p2p.go) is the separate fake of a p2p node's API, the one an
+// addon reaches over its Unix socket in a p2p network.
+//
 // The Go API (AddNode, UpdateNode, RemoveNode, Fail, ExpireTokens,
 // Services, ...) lets tests drive and inspect the fake directly.
 package oakestratest

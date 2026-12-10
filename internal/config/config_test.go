@@ -159,6 +159,47 @@ func TestValidateErrors(t *testing.T) {
 	}
 }
 
+// In a p2p network Oakestra's own variables are enough: the definition's
+// service account and system manager URL are neither needed nor checked.
+func TestP2PPlane(t *testing.T) {
+	p2p := map[string]string{"ORCHESTRATION_PLANE": "p2p", "OAKESTRA_API_SOCKET": "/run/oakestra/api.sock"}
+	c, err := LoadFrom(with(p2p, "OOA_OAKESTRA_API", "not a url", "OOA_AUTH_URL", "neither"))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if !c.P2P() || c.APISocket != "/run/oakestra/api.sock" || c.AdminAuth != AdminAuthHeaders {
+		t.Fatalf("config = plane %q socket %q auth %q", c.Plane, c.APISocket, c.AdminAuth)
+	}
+	if c, err := LoadFrom(with(p2p, "OOA_ADMIN_AUTH", "none")); err != nil || c.AdminAuth != AdminAuthNone {
+		t.Fatalf("explicit none: %q, %v", c.AdminAuth, err)
+	}
+	for name, plane := range map[string]string{"root": "root", "cluster": "cluster", "unset": ""} {
+		c, err := LoadFrom(with(base(), "ORCHESTRATION_PLANE", plane))
+		if err != nil || c.P2P() || c.AdminAuth != AdminAuthIntrospect {
+			t.Errorf("%s: p2p %v auth %q err %v", name, c.P2P(), c.AdminAuth, err)
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"no socket", map[string]string{"ORCHESTRATION_PLANE": "p2p"}, "OAKESTRA_API_SOCKET"},
+		{"relative socket", with(p2p, "OAKESTRA_API_SOCKET", "api.sock"), "OAKESTRA_API_SOCKET"},
+		{"introspect without a system manager", with(p2p, "OOA_ADMIN_AUTH", "introspect"), "OOA_ADMIN_AUTH=introspect"},
+		{"headers outside p2p", with(base(), "OOA_ADMIN_AUTH", "headers"), "OOA_ADMIN_AUTH=headers"},
+		{"headers on a root", with(base(), "OOA_ADMIN_AUTH", "headers", "ORCHESTRATION_PLANE", "root"), "OOA_ADMIN_AUTH=headers"},
+		{"no service account on a root", map[string]string{"ORCHESTRATION_PLANE": "root"}, "OOA_OAKESTRA_USER"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadFrom(tt.env)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error %v does not mention %q", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestValidateReportsAllProblems(t *testing.T) {
 	_, err := LoadFrom(map[string]string{
 		"OOA_APP_NS":          "a.b",

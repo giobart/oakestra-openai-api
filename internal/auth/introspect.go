@@ -274,14 +274,53 @@ func WithUser(ctx context.Context, u User) context.Context {
 // devUser is injected when authentication is switched off.
 var devUser = User{Name: "dev", Roles: []string{AdminRole}, Admin: true}
 
+// Headers a p2p node sets on every request it passes to the addon UI, from
+// the user token it verified itself. It overwrites whatever the caller sent,
+// and the admin listener is reachable only from the UI container, so they
+// are trusted as they arrive.
+const (
+	HeaderUser  = "X-Oakestra-User"
+	HeaderRoles = "X-Oakestra-Roles"
+)
+
+// userFromHeaders reads the user a p2p node vouches for. Roles are comma
+// separated.
+func userFromHeaders(h http.Header) (User, bool) {
+	name := strings.TrimSpace(h.Get(HeaderUser))
+	if name == "" {
+		return User{}, false
+	}
+	u := User{Name: name, Roles: []string{}}
+	for role := range strings.SplitSeq(h.Get(HeaderRoles), ",") {
+		if role = strings.TrimSpace(role); role == "" {
+			continue
+		}
+		u.Roles = append(u.Roles, role)
+		if strings.EqualFold(role, AdminRole) {
+			u.Admin = true
+		}
+	}
+	return u, true
+}
+
 // Require authenticates admin requests. In introspect mode the bearer token
-// is validated by in; in none mode every request is the fixed dev admin.
-// An unknown mode fails closed as introspect.
+// is validated by in; in headers mode the user is the one the p2p node named;
+// in none mode every request is the fixed dev admin. An unknown mode fails
+// closed as introspect.
 func Require(mode config.AdminAuthMode, in *Introspector) httpx.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if mode == config.AdminAuthNone {
 				next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), devUser)))
+				return
+			}
+			if mode == config.AdminAuthHeaders {
+				u, ok := userFromHeaders(r.Header)
+				if !ok {
+					httpx.WriteError(w, r, httpx.Unauthorized("the request names no user; open the addon through an Oakestra node"))
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), u)))
 				return
 			}
 			token, ok := httpx.BearerToken(r)

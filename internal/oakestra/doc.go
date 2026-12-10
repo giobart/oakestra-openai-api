@@ -43,8 +43,27 @@
 //     the scheduler only places a service on a node that advertises every
 //     csi_driver its volumes name.
 //
+// A p2p network has no system manager. There P2PClient (p2pclient.go)
+// implements Client against the node the addon runs on, over the Unix
+// socket Oakestra mounts into the addon's containers. Wire facts of that
+// API:
+//   - No login. The socket identifies the addon, and the node lets it
+//     change only services it created.
+//   - GET /api/clusters returns one cluster, "p2p", with its members in
+//     "nodes"; there is no resource abstractor.
+//   - A direct constraint's "node" is the node id (a UUID) and "cluster"
+//     must be "p2p" or empty. A pinned service runs on that node or waits.
+//   - An application exists only through its services. Its id is
+//     "<name>.<namespace>", a service's id is its full name, and neither
+//     has a document id.
+//   - POST /api/service places the first instance right away and returns
+//     the applications touched. A service no node can take is listed with
+//     status PENDING and no instance, and the network retries by itself.
+//   - Errors are plain text, not JSON.
+//   - Deleting a missing service answers 404.
+//
 // HTTPClient (httpclient.go, auth.go) implements Client; the oakestratest
-// fake serves the same wire format. Access tokens live 10 minutes: the
+// fake serves the same wire format, and its P2PNode the p2p node's. Access tokens live 10 minutes: the
 // client reads their exp claim, refreshes a minute early, lets concurrent
 // callers share one login, and retries a request once after a 401.
 // BuildMicroservice and the *SLA helpers (slabuild.go) produce the SLA

@@ -40,7 +40,7 @@ cmd/ooa-fakeoak       fake Oakestra with simulated nodes and fake engines
 internal/config       env parsing and validation
 internal/store        SQLite, migrations, settings (keys listed in settings.go)
 internal/httpx        JSON helpers, error envelope, middleware, Serve
-internal/oakestra     Oakestra client, SLA builder, oakestratest fake
+internal/oakestra     Oakestra clients (system manager, p2p node socket), SLA builder, oakestratest fakes
 internal/modelpack    reads ModelPack artifacts from their OCI registry; registry facts in doc.go
 internal/catalog      ready-made models, read live from the oakestra-modelpack-models repo; facts in doc.go
 internal/deploy       owns tables models, deployments and node_drains; lifecycle loop, port allocation
@@ -84,6 +84,11 @@ constraints match cluster and node names, SLA `cmd` replaces ENTRYPOINT and CMD,
 to containerd unnormalized so images must carry their registry (`QualifyImage`), a volume's
 `config` reaches the CSI driver as VolumeContext, and the scheduler only places a service on a node
 that advertises every CSI driver its volumes name.
+
+In a p2p network (`ORCHESTRATION_PLANE=p2p`) the addon uses `oakestra.P2PClient` over the node's
+Unix socket instead; its wire facts are in the same `doc.go`. The rest of the code only sees
+`oakestra.Client` and must not branch on the plane, except `cmd` (which client) and `config`
+(which variables are required, default admin auth).
 
 ## Invariants
 

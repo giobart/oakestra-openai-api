@@ -36,6 +36,19 @@ func main() {
 	}
 }
 
+// oakestraClient picks the client for where the addon is installed: the
+// local node's socket in a p2p network, the system manager everywhere else.
+func oakestraClient(cfg config.Config, logger *slog.Logger) (oakestra.Client, error) {
+	if cfg.P2P() {
+		logger.Info("oakestra: p2p network, using the node API socket", "socket", cfg.APISocket)
+		return oakestra.NewP2P(oakestra.P2POptionsFromConfig(cfg))
+	}
+	logger.Info("oakestra: using the system manager", "api", cfg.Oakestra.API)
+	opts := oakestra.OptionsFromConfig(cfg)
+	opts.Logger = logger
+	return oakestra.New(opts)
+}
+
 func run() error {
 	cfg, err := config.Load()
 	if err != nil {
@@ -44,7 +57,7 @@ func run() error {
 	logger := httpx.NewLogger(cfg.LogLevel)
 	slog.SetDefault(logger)
 	logger.Info("starting ooa-server", "version", version, "listen", cfg.Listen,
-		"admin_listen", cfg.AdminListen, "oakestra", cfg.Oakestra.API, "admin_auth", cfg.AdminAuth)
+		"admin_listen", cfg.AdminListen, "plane", cfg.Plane, "admin_auth", cfg.AdminAuth)
 	for _, w := range cfg.Warnings() {
 		logger.Warn(w)
 	}
@@ -58,9 +71,7 @@ func run() error {
 	}
 	defer func() { _ = db.Close() }()
 
-	oakOpts := oakestra.OptionsFromConfig(cfg)
-	oakOpts.Logger = logger
-	oak, err := oakestra.New(oakOpts)
+	oak, err := oakestraClient(cfg, logger)
 	if err != nil {
 		return err
 	}

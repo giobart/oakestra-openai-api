@@ -1,6 +1,7 @@
 {
   "name": "openai-api",
   "description": "Manual OpenAI-compatible endpoint for Oakestra. Define models as ModelPack references, place them on nodes by hand and serve them behind one /v1 API on port 8095.",
+  "scope": ["root", "p2p"],
   "services": [
     {
       "service_name": "ooa",
