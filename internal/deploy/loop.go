@@ -18,7 +18,12 @@ import (
 // engine is taken out of rotation. One slow answer under load is normal.
 const unhealthyAfter = 3
 
-// tick runs one step for every deployment that is not failed.
+// scheduleTimeoutText starts the error of a deployment that failed on
+// ScheduleTimeout; reviveLate finds those deployments by it.
+const scheduleTimeoutText = "Oakestra did not report the engine running within"
+
+// tick runs one step for every deployment that is not failed, and checks
+// whether one that failed on ScheduleTimeout came up after all.
 func (m *Manager) tick(ctx context.Context) {
 	m.tickMu.Lock()
 	defer m.tickMu.Unlock()
@@ -54,6 +59,7 @@ func (m *Manager) tick(ctx context.Context) {
 		}
 		m.step(ctx, r)
 	}
+	m.reviveLate(ctx)
 	for id := range m.probeFailures {
 		if !alive[id] {
 			delete(m.probeFailures, id)
@@ -61,6 +67,31 @@ func (m *Manager) tick(ctx context.Context) {
 	}
 	m.pruneDrains(ctx)
 	m.publish(ctx, false)
+}
+
+// reviveLate moves a deployment that failed on ScheduleTimeout to starting
+// once Oakestra reports its engine running. The timeout leaves the service
+// in place, so a slow image or model pull can still end well, and a retry
+// would delete the service and start that pull over.
+func (m *Manager) reviveLate(ctx context.Context) {
+	rows, err := m.queryRows(ctx, `WHERE d.state = ? AND d.service_id != '' AND d.error LIKE ?`,
+		StateFailed, scheduleTimeoutText+"%")
+	if err != nil {
+		m.log.Error("deploy: list timed out deployments", "err", err)
+		return
+	}
+	for _, r := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		svc, err := m.oak.GetService(ctx, r.serviceID)
+		if err != nil {
+			continue
+		}
+		if inst := svc.LatestInstance(); inst != nil && inst.Status == oakestra.StatusRunning {
+			m.transition(ctx, r, StateStarting, "")
+		}
+	}
 }
 
 // step advances a deployment that is not serving; serving ones are
@@ -206,7 +237,7 @@ func (m *Manager) stepScheduling(ctx context.Context, r row) {
 	}
 	m.setPhase(ctx, &r, phaseFor(r.State, currentStatus(svc)))
 	if waited := m.now().Sub(r.stateSince); waited > m.cfg.ScheduleTimeout {
-		m.transition(ctx, r, StateFailed, fmt.Sprintf("Oakestra did not report the engine running within %s (status %q)",
+		m.transition(ctx, r, StateFailed, fmt.Sprintf(scheduleTimeoutText+" %s (status %q)",
 			m.cfg.ScheduleTimeout, currentStatus(svc)))
 		return
 	}

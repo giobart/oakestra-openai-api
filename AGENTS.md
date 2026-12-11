@@ -99,4 +99,5 @@ Unix socket instead; its wire facts are in the same `doc.go`. The rest of the co
 - Nothing from `/admin` is served on the public listener, and the two listeners must differ.
 - `/v1` responses carry no node or deployment details unless `OOA_DEBUG_HEADERS` is set.
 - Engine host ports are unique per node IP (`UNIQUE(node_ip, host_port)` is the allocator).
-- A failed deployment is never retried automatically; Retry is the user's decision.
+- A failed deployment is never retried automatically; Retry is the user's decision. A schedule
+  timeout only stops waiting: the service stays, and the row resumes if the engine comes up late.

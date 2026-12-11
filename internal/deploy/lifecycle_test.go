@@ -411,6 +411,29 @@ func TestScheduleTimeout(t *testing.T) {
 	}
 }
 
+func TestScheduleTimeoutRecoversWhenEngineRunsLate(t *testing.T) {
+	h := newHarness(t, nil)
+	d := h.deploy(h.model("qwen"), "c1", "n1")
+	h.tick()
+	h.hold(d.ID, oakestra.StatusCreating)
+	h.advance(h.cfg.ScheduleTimeout + time.Second)
+	h.tick()
+	h.wantState(d.ID, StateFailed)
+	h.tick()
+	h.wantState(d.ID, StateFailed)
+
+	h.hold(d.ID, oakestra.StatusRunning)
+	h.tick()
+	if r := h.wantState(d.ID, StateStarting); r.Error != "" {
+		t.Errorf("error kept after recovery: %q", r.Error)
+	}
+	h.tick()
+	h.wantState(d.ID, StateReady)
+	if n := len(h.fake.Services()); n != 1 {
+		t.Errorf("services = %d, want 1: recovery must keep the service", n)
+	}
+}
+
 func TestStartupTimeout(t *testing.T) {
 	h := newHarness(t, nil)
 	d := h.deploy(h.model("qwen"), "c1", "n1")
