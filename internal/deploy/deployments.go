@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
@@ -344,14 +345,15 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 	)
 	err := m.db.Tx(ctx, func(tx *sql.Tx) error {
 		var (
-			state State
-			phase Phase
-			d     Drain
+			state   State
+			phase   Phase
+			errText string
+			d       Drain
 		)
 		err := tx.QueryRowContext(ctx,
-			`SELECT d.state, d.phase, d.cluster_name, d.node_name, m.reference, m.name
+			`SELECT d.state, d.phase, d.error, d.cluster_name, d.node_name, m.reference, m.name
 			 FROM deployments d JOIN models m ON m.id = d.model_id WHERE d.id = ?`, id).
-			Scan(&state, &phase, &d.Cluster, &d.Node, &d.Reference, &d.ModelName)
+			Scan(&state, &phase, &errText, &d.Cluster, &d.Node, &d.Reference, &d.ModelName)
 		if errors.Is(err, sql.ErrNoRows) {
 			return httpx.NotFound("deployment %q not found", id)
 		}
@@ -372,10 +374,17 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 			}
 			drain = &d
 		}
+		// A refusal is kept: it is what tells stepDeleting that this Delete
+		// is the second one, after which the record goes even if Oakestra
+		// refuses again (see refusedDeleteText).
+		kept := ""
+		if strings.HasPrefix(errText, refusedDeleteText) {
+			kept = errText
+		}
 		ms := store.Millis(now)
-		args := append([]any{StateDeleting, ms, ms}, phaseArgs(PhaseStopping, ms)...)
+		args := append([]any{StateDeleting, kept, ms, ms}, phaseArgs(PhaseStopping, ms)...)
 		_, err = tx.ExecContext(ctx,
-			`UPDATE deployments SET state = ?, error = '', state_since = ?, updated_at = ?, `+phaseSet+` WHERE id = ?`,
+			`UPDATE deployments SET state = ?, error = ?, state_since = ?, updated_at = ?, `+phaseSet+` WHERE id = ?`,
 			append(args, id)...)
 		if err != nil {
 			return fmt.Errorf("deploy: delete deployment: %w", err)

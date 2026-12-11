@@ -322,6 +322,72 @@ func TestDeleteServiceAlreadyGone(t *testing.T) {
 	}
 }
 
+// A removal Oakestra refuses outright, as a p2p node does for a service it does
+// not count as the addon's, must not leave the deployment deleting for ever.
+func TestDeleteRefusedByOakestra(t *testing.T) {
+	h := newHarness(t, nil)
+	d := h.deploy(h.model("qwen"), "c1", "n1")
+	h.toReady(d.ID)
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Fail(oakestratest.Failure{
+		Method:  http.MethodDelete,
+		Path:    "/api/service/",
+		Status:  http.StatusForbidden,
+		Message: "service was not deployed by this addon",
+	})
+	h.tick()
+	r := h.wantState(d.ID, StateFailed)
+	if !strings.Contains(r.Error, "not deployed by this addon") {
+		t.Errorf("error = %q", r.Error)
+	}
+	if n := len(h.fake.Services()); n != 1 {
+		t.Errorf("services = %d, want 1: the service is not ours to remove", n)
+	}
+
+	// Asking again tries Oakestra once more, and this time the record goes
+	// even though the answer has not changed: a deployment nobody can remove
+	// would be worse than one whose service is left behind.
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.wantState(d.ID, StateDeleting)
+	h.tick()
+	if !h.gone(d.ID) {
+		t.Fatalf("row survived a second delete: %+v", h.row(d.ID))
+	}
+	if n := len(h.fake.Services()); n != 1 {
+		t.Errorf("services = %d, want 1: the service is still not ours to remove", n)
+	}
+}
+
+// A refusal that was dealt with between the two Deletes removes the service
+// as usual: the second Delete asks Oakestra before it gives up on it.
+func TestDeleteRefusedThenAllowed(t *testing.T) {
+	h := newHarness(t, nil)
+	d := h.deploy(h.model("qwen"), "c1", "n1")
+	h.toReady(d.ID)
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Fail(oakestratest.Failure{Method: http.MethodDelete, Path: "/api/service/", Status: http.StatusForbidden})
+	h.tick()
+	h.wantState(d.ID, StateFailed)
+
+	h.fake.ClearFailures()
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if !h.gone(d.ID) {
+		t.Fatal("row survived")
+	}
+	if n := len(h.fake.Services()); n != 0 {
+		t.Errorf("services = %d, want 0", n)
+	}
+}
+
 func TestPortAllocation(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.EnginePortRange = config.PortRange{Lo: 18000, Hi: 18001} })
 	h.addNode("c1", oakestratest.NodeSpec{Name: "n2"}) // shares 127.0.0.1 with n1

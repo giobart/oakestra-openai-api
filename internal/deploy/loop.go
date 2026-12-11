@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
@@ -21,6 +22,11 @@ const unhealthyAfter = 3
 // scheduleTimeoutText starts the error of a deployment that failed on
 // ScheduleTimeout; reviveLate finds those deployments by it.
 const scheduleTimeoutText = "Oakestra did not report the engine running within"
+
+// refusedDeleteText starts the error of a deployment whose removal Oakestra
+// turned down; stepDeleting reads it back to tell a repeated Delete from the
+// first one.
+const refusedDeleteText = "Oakestra refuses to remove service"
 
 // tick runs one step for every deployment that is not failed, and checks
 // whether one that failed on ScheduleTimeout came up after all.
@@ -305,7 +311,22 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 		ids = found
 	}
 	for _, id := range ids {
-		if err := m.oak.DeleteService(ctx, id); err != nil {
+		err := m.oak.DeleteService(ctx, id)
+		if refused(err) {
+			if strings.HasPrefix(r.Error, refusedDeleteText) {
+				// Turned down once already, and the user asked again: the
+				// service is not ours to remove, so the record goes rather
+				// than the deployment living on as undeletable.
+				m.forget(ctx, r, id, err)
+				return
+			}
+			// A deployment that says it is going away for good tells the user
+			// nothing. The row keeps its service id, so a second Delete asks
+			// Oakestra once more, in case the refusal was dealt with.
+			m.transition(ctx, r, StateFailed, fmt.Sprintf("%s %s: %v", refusedDeleteText, id, err))
+			return
+		}
+		if err != nil {
 			m.note(ctx, r, err.Error())
 			return
 		}
@@ -316,6 +337,31 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 		return
 	}
 	m.log.Info("deploy: deployment removed", "deployment", r.ID, "model", r.ModelName)
+}
+
+// forget removes a deployment whose service Oakestra will not take away. The
+// service may well still be running, so it is named in full: it has to be
+// removed where it is, and until it is, the host port it holds is counted as
+// free and can be handed to another engine on that address.
+func (m *Manager) forget(ctx context.Context, r row, serviceID string, cause error) {
+	res, err := m.db.ExecContext(ctx, `DELETE FROM deployments WHERE id = ? AND state = ?`, r.ID, StateDeleting)
+	if err != nil {
+		m.log.Error("deploy: forget deployment", "deployment", r.ID, "err", err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return
+	}
+	m.log.Warn("deploy: deployment forgotten after Oakestra refused to remove its service; the engine may still be running and has to be removed in Oakestra",
+		"deployment", r.ID, "model", r.ModelName, "service", serviceID, "cluster", r.Cluster,
+		"node", r.Node, "address", r.nodeIP, "port", r.hostPort, "err", cause)
+}
+
+// refused reports whether Oakestra turned the request down for what it is
+// rather than for the state it was in, which no repetition fixes. A missing
+// service is not one of those: the clients count it as deleted.
+func refused(err error) bool {
+	return errors.Is(err, oakestra.ErrForbidden) || errors.Is(err, oakestra.ErrInvalid)
 }
 
 // orphanedServices returns the ids of services called name that no row
