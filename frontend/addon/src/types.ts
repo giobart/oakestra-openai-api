@@ -72,8 +72,8 @@ export interface Overview {
   scheduler: string;
 }
 
-/** What a model serves: the OpenAI chat routes, vLLM's decision routes, or both. */
-export type Capability = 'chat' | 'decisions';
+/** What a model serves: the OpenAI chat routes, embeddings, or vLLM's decision routes. */
+export type Capability = 'chat' | 'decisions' | 'embeddings';
 
 export interface Model {
   id: string;
@@ -218,6 +218,17 @@ export type DeploymentPhase =
   | 'loading'
   | 'stopping';
 
+/** Node-side model download progress; the backend leaves it out when it cannot tell. */
+export interface PullProgress {
+  state: 'pulling' | 'done';
+  downloaded_bytes: number;
+  /** 0 until the size is known. */
+  total_bytes: number;
+  layers_done: number;
+  /** 0 until the layer count is known. */
+  layers_total: number;
+}
+
 export interface Deployment {
   id: string;
   model_id: string;
@@ -229,6 +240,13 @@ export interface Deployment {
   /** Unix milliseconds the phase began; 0 when there is none. */
   phase_since: number;
   error: string;
+  /** Context length the engine reports in /v1/models; 0 while unknown. */
+  max_model_len: number;
+  /**
+   * While scheduling, the download that is running. On a failed deployment, a download the node
+   * keeps doing after the engine's mount time limit hit.
+   */
+  pull?: PullProgress;
   created_at: number;
   updated_at: number;
 }
@@ -346,7 +364,7 @@ export interface DecisionResponse {
 }
 
 export type UsageRange = '24h' | '7d' | '30d';
-/** type groups by what the request needed: chat or decisions. */
+/** type groups by what the request needed: chat, embeddings or decisions. */
 export type UsageGroupBy = 'source' | 'api_key' | 'model' | 'node' | 'user' | 'type';
 
 export interface UsageTotals {

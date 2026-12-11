@@ -8,8 +8,9 @@
 //   - Every model is one file models/<name>.yaml with name, version, title,
 //     description, license, an optional task and source.repo (a Hugging Face
 //     repository). Task "chat" (or none) becomes the chat capability and
-//     "decision" the decisions capability; any other task is skipped, since
-//     the gateway has no route for it.
+//     "decision" the decisions capability; any other task is skipped until
+//     it is mapped here. No file declares an embedding task yet; once one
+//     does, mapping it to the embeddings capability is all it needs.
 //   - CI pushes each file as ghcr.io/<owner>/models/<name>:<version>, where
 //     owner is the repository owner. A file merged before its build finished
 //     has no artifact yet; the Enricher reports that as not found and the

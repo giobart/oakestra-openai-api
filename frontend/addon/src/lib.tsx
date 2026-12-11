@@ -8,7 +8,7 @@ import {
 
 import { useEffect, useState } from 'react';
 
-import type { Deployment, DeploymentPhase, DeploymentState } from './types';
+import type { Deployment, DeploymentPhase, DeploymentState, PullProgress } from './types';
 
 /** One decimal below 10 GB, whole gigabytes above. */
 export function formatMb(mb: number): string {
@@ -28,6 +28,50 @@ const DEPLOYMENT_TONES: Record<DeploymentState, StatusTone> = {
   unhealthy: 'warning',
   failed: 'destructive',
 };
+
+/** Whole percent downloaded, or null while the total is unknown. Floored so 99.9% never reads as done. */
+export function pullPercent(pull: PullProgress): number | null {
+  if (!(pull.total_bytes > 0)) return null;
+  return Math.min(Math.max(Math.floor((pull.downloaded_bytes / pull.total_bytes) * 100), 0), 100);
+}
+
+const MB = 1024 * 1024;
+
+/** "4.2 GB of 10 GB, 3 of 7 layers"; either half is left out while its total is unknown. */
+export function formatPull(pull: PullProgress): string {
+  const parts: string[] = [];
+  if (pull.total_bytes > 0) {
+    parts.push(`${formatMb(pull.downloaded_bytes / MB)} of ${formatMb(pull.total_bytes / MB)}`);
+  }
+  if (pull.layers_total > 0) parts.push(`${pull.layers_done} of ${pull.layers_total} layers`);
+  return parts.join(', ');
+}
+
+/**
+ * The progress a badge shows: only while the node is actually downloading. A failed deployment's
+ * background pull counts while it is still running; a finished one has nothing left to count.
+ */
+export function pullBadgePercent(deployment: Deployment): number | null {
+  const { pull, state } = deployment;
+  if (!pull) return null;
+  if (state === 'failed' && pull.state !== 'pulling') return null;
+  return pullPercent(pull);
+}
+
+/** Download progress in words for a tooltip, or '' when the deployment has none to report. */
+export function pullHint(deployment: Deployment): string {
+  const { pull, state } = deployment;
+  if (!pull) return '';
+  if (state !== 'failed') return formatPull(pull);
+  if (pull.state === 'done') return 'Model downloaded, press Retry to start it';
+  const percent = pullPercent(pull);
+  const detail = formatPull(pull);
+  const head = percent === null ? 'Still downloading on the node' : `Still downloading on the node: ${percent}%`;
+  return detail ? `${head} (${detail})` : head;
+}
+
+/** True while a failed deployment's node keeps downloading, so the list should poll quickly. */
+export const isBackgroundPulling = (d: Deployment): boolean => d.state === 'failed' && d.pull?.state === 'pulling';
 
 /** A state the lifecycle loop is still moving: the badge pulses and the list polls faster. */
 export const isTransient = (state: DeploymentState): boolean => DEPLOYMENT_TONES[state] === 'info';
@@ -87,6 +131,7 @@ export function DeploymentStateBadge({
   phaseSince = 0,
   now,
   short = false,
+  percent = null,
 }: {
   state: DeploymentState;
   phase?: DeploymentPhase;
@@ -94,14 +139,19 @@ export function DeploymentStateBadge({
   now?: number;
   /** One-word phase labels (SHORT_PHASE_LABELS). */
   short?: boolean;
+  /** Download progress, shown in place of the elapsed time; null leaves the badge as it was. */
+  percent?: number | null;
 }) {
   const transient = isTransient(state);
   const label = phase ? (short ? SHORT_PHASE_LABELS : PHASE_LABELS)[phase] : state;
   const timed = transient && !!phase && phaseSince > 0;
   const clock = useTicker(timed && now === undefined);
+  // A canvas slot has no room for both numbers, and the percentage says more than the clock.
+  const detail =
+    percent !== null ? `${percent}%` : timed ? formatElapsed((now ?? clock) - phaseSince) : '';
   return (
     <StatusBadge tone={DEPLOYMENT_TONES[state]} pulse={transient}>
-      {timed ? `${label} · ${formatElapsed((now ?? clock) - phaseSince)}` : label}
+      {detail ? `${label} · ${detail}` : label}
     </StatusBadge>
   );
 }
@@ -113,6 +163,7 @@ export const DeploymentBadge = ({ deployment, short }: { deployment: Deployment;
     phase={deployment.phase}
     phaseSince={deployment.phase_since}
     short={short}
+    percent={pullBadgePercent(deployment)}
   />
 );
 

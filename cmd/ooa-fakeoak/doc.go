@@ -47,6 +47,21 @@
 // pulls the image and downloads the model. -stage-delay=0 starts it within
 // the deploy request.
 //
+// With -csi-status-listen (for example :9100) the fake also serves the
+// ModelPack CSI driver's external status endpoint: gRPC csi.v1.Controller
+// ListVolumes, plaintext, with the driver's metadata check and, with
+// -csi-status-token, its token check. It lists the model volume of every
+// instance in INSTANTIATION as PULLING, with no size for the first tenth of
+// -stage-delay and then a fake 6 GiB in 4 layers filling up over the stage,
+// and the volume of every RUNNING instance as MOUNTED; volumes of other
+// instances are not listed, as the driver drops a failed pull. The listener
+// answers for every node, which is right as long as all nodes report the
+// address it is reached at (compose: -node-ip ooa-fakeoak). Point the
+// server's OOA_MODEL_CSI_STATUS_PORT at its port. The gRPC part lives here
+// so oakestratest stays free of it; it reads the fake's instances through
+// Services, and an instance's last_modified_timestamp is when its current
+// status began.
+//
 // Every flag can also be set through the environment as OOA_FAKEOAK_<FLAG>
 // with dashes turned into underscores (OOA_FAKEOAK_NODE_IP); flags win.
 //

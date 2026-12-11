@@ -38,6 +38,9 @@ type Options struct {
 	// References checks a model's OCI reference when a model is created or
 	// its reference changes. Nil skips the check.
 	References ReferenceChecker
+	// Pulls reads model download progress from the nodes' CSI drivers. Nil,
+	// or a Config without OOA_MODEL_CSI_STATUS_PORT, turns polling off.
+	Pulls PullStatus
 }
 
 // Manager owns models, deployments and the deployment loop. Its methods are
@@ -61,6 +64,15 @@ type Manager struct {
 	tickMu        sync.Mutex
 	appID         string
 	probeFailures map[string]int
+	pullHostsDown map[string]bool
+
+	pulls       PullStatus
+	pullTimeout time.Duration
+	// pullMu guards what the loop learned about model downloads, which the
+	// API reads; see pulls.go.
+	pullMu      sync.Mutex
+	pullOf      map[string]Pull
+	pullSettled map[string]bool
 
 	pubMu     sync.Mutex
 	listeners []func([]Endpoint)
@@ -88,6 +100,11 @@ func New(opts Options) (*Manager, error) {
 		refs:          opts.References,
 		kick:          make(chan struct{}, 1),
 		probeFailures: make(map[string]int),
+		pullHostsDown: make(map[string]bool),
+		pulls:         opts.Pulls,
+		pullTimeout:   pullPollTimeout,
+		pullOf:        make(map[string]Pull),
+		pullSettled:   make(map[string]bool),
 	}
 	if m.probe == nil {
 		m.probe = &http.Client{Timeout: probeTimeout, Transport: &http.Transport{
@@ -154,6 +171,12 @@ type Endpoint struct {
 	BaseURL string
 	// EngineKey must be sent as the bearer token to the engine.
 	EngineKey string
+	// MaxModelLen is the context length the engine reported, 0 if none.
+	MaxModelLen int
+	// ModelCreatedAt is when the model was created, in unix ms.
+	ModelCreatedAt int64
+	// Features are the model's (see Features), sorted and never nil.
+	Features []string
 }
 
 // OnChange registers fn to receive the full set of routable endpoints
@@ -204,6 +227,10 @@ func (m *Manager) endpoints(ctx context.Context) ([]Endpoint, error) {
 			Node:         r.Node,
 			BaseURL:      r.baseURL(),
 			EngineKey:    r.engineKey,
+
+			MaxModelLen:    r.MaxModelLen,
+			ModelCreatedAt: r.modelCreatedAt,
+			Features:       r.features,
 		})
 	}
 	return out, nil

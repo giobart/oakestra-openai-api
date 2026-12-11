@@ -104,7 +104,12 @@ const CAPABILITIES: { value: Capability; label: string; description: string }[] 
   {
     value: 'chat',
     label: 'Chat',
-    description: 'Chat completions, completions and embeddings.',
+    description: 'Chat completions and text completions.',
+  },
+  {
+    value: 'embeddings',
+    label: 'Embeddings',
+    description: 'The /v1/embeddings route, for embedding models.',
   },
   {
     value: 'decisions',
@@ -207,6 +212,8 @@ function validate(form: FormState): Errors {
 
   if (!form.reference.trim()) errors.reference = 'Enter the ModelPack reference.';
   if (form.capabilities.length === 0) errors.capabilities = 'Pick at least one.';
+  else if (form.capabilities.includes('decisions') && form.capabilities.includes('embeddings'))
+    errors.capabilities = 'Decisions and Embeddings cannot be combined.';
 
   const memory = Number(form.memory);
   if (!form.memory.trim()) errors.memory = 'Enter how much memory the engine needs.';
@@ -662,7 +669,7 @@ function ServesField({
   return (
     <FieldSet className="oai:gap-0" data-invalid={!!error} aria-describedby="model-serves-hint">
       <FieldLegend variant="label">Serves</FieldLegend>
-      <div className="oai:grid oai:gap-2 oai:sm:grid-cols-2">
+      <div className="oai:grid oai:gap-2 oai:sm:grid-cols-3">
         {CAPABILITIES.map((option) => {
           const id = `model-serves-${option.value}`;
           return (
@@ -698,7 +705,7 @@ function ServesField({
           ? 'Locked while the model has deployments. Remove them on the Placement page to change it.'
           : decisions
             ? 'vLLM is started with --logprobs-mode=raw_logprobs, which decisions need.'
-            : 'A general model like Qwen3 serves both from one engine; a dedicated decision checkpoint only serves decisions.'}
+            : 'A general model like Qwen3 serves chat and decisions from one engine; a dedicated decision checkpoint only serves decisions, and an embedding model only embeddings.'}
       </FieldDescription>
       <FieldError className="oai:mt-2">{error}</FieldError>
       {oldImage ? (

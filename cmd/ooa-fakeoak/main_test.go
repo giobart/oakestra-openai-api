@@ -356,6 +356,7 @@ func TestParseFlags(t *testing.T) {
 		{"-user", "ooa"},
 		{"-no-modelpack", "node9"},
 		{"-node-ip", ""},
+		{"-csi-status-token", "tok"},
 	} {
 		if _, err := parseFlags(args, noEnv); err == nil {
 			t.Errorf("%v accepted", args)
@@ -363,18 +364,20 @@ func TestParseFlags(t *testing.T) {
 	}
 
 	env := map[string]string{
-		"OOA_FAKEOAK_NODE_IP":      "ooa-fakeoak",
-		"OOA_FAKEOAK_ENGINE_BIND":  "0.0.0.0",
-		"OOA_FAKEOAK_NODES":        "4",
-		"OOA_FAKEOAK_NO_MODELPACK": "node3, node4",
-		"OOA_FAKEOAK_PUBLIC_URL":   "http://ooa-fakeoak:10000/",
+		"OOA_FAKEOAK_NODE_IP":           "ooa-fakeoak",
+		"OOA_FAKEOAK_ENGINE_BIND":       "0.0.0.0",
+		"OOA_FAKEOAK_NODES":             "4",
+		"OOA_FAKEOAK_NO_MODELPACK":      "node3, node4",
+		"OOA_FAKEOAK_PUBLIC_URL":        "http://ooa-fakeoak:10000/",
+		"OOA_FAKEOAK_CSI_STATUS_LISTEN": ":9100",
 	}
 	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
 	f, err := parseFlags([]string{"-nodes", "5"}, lookup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.nodeIP != "ooa-fakeoak" || f.engineBind != "0.0.0.0" || f.nodes != 5 || strings.Join(f.noModelpack, ",") != "node3,node4" {
+	if f.nodeIP != "ooa-fakeoak" || f.engineBind != "0.0.0.0" || f.nodes != 5 || strings.Join(f.noModelpack, ",") != "node3,node4" ||
+		f.csiListen != ":9100" {
 		t.Fatalf("flags = %+v", f)
 	}
 	if got := abstractorOverrides(f); got != "cluster1=http://ooa-fakeoak:10000/cluster/cluster1" {

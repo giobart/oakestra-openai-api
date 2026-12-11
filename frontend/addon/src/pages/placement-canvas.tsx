@@ -28,7 +28,7 @@ import {
 import { createContext, useContext, useState, type DragEvent } from 'react';
 
 import { useRetryDeployment } from '../api';
-import { DeploymentBadge, formatMb, PHASE_LABELS } from '../lib';
+import { DeploymentBadge, formatMb, PHASE_LABELS, pullHint } from '../lib';
 import {
   capacity,
   dropBlocker,
@@ -204,9 +204,15 @@ function DeployedBadge({ deployment }: { deployment: Deployment }) {
       <DeploymentBadge deployment={deployment} short />
     </span>
   );
-  const hint = [deployment.phase ? PHASE_LABELS[deployment.phase] : '', deployment.error]
-    .filter(Boolean)
-    .join(': ');
+  const pull = pullHint(deployment);
+  // A running download reads as part of the phase; a failed deployment's background one is a
+  // note after the error.
+  const hint =
+    deployment.state === 'failed'
+      ? [deployment.error.replace(/\.$/, ''), pull].filter(Boolean).join('. ')
+      : [deployment.phase ? PHASE_LABELS[deployment.phase] : '', pull, deployment.error]
+          .filter(Boolean)
+          .join(': ');
   if (!hint) return badge;
   // A title attribute never reaches keyboard and touch users, so the hint gets a focusable
   // trigger. Transient states can carry an error too (a problem the loop is retrying).

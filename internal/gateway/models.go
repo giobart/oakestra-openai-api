@@ -15,30 +15,51 @@ import (
 	"github.com/robertjndw/oakestra-openai-api/internal/scheduler"
 )
 
-// modelObject is OpenAI's model object plus capabilities, which tells a
-// client which routes the model answers. OpenAI clients ignore the extra
-// field.
+// modelObject is OpenAI's model object plus a few fields OpenAI clients
+// ignore: capabilities tells which routes the model answers, features what
+// its requests may use beyond that, and max_model_len the context window.
 type modelObject struct {
 	ID           string   `json:"id"`
 	Object       string   `json:"object"`
 	Created      int64    `json:"created"`
 	OwnedBy      string   `json:"owned_by"`
 	Capabilities []string `json:"capabilities"`
+	Features     []string `json:"features"`
+	MaxModelLen  int      `json:"max_model_len,omitempty"`
 }
 
 // models lists the ready models by name, then "auto" with the union of the
 // capabilities it can route, if any model is eligible for it.
+//
+// A request may land on any ready endpoint of a model, so per model the
+// context window is the smallest any endpoint reports and the features are
+// those every endpoint has. Only aggregates leave here: nothing tells the
+// endpoints apart.
 func (g *Gateway) models() []modelObject {
 	st := g.state.Load()
 	out := make([]modelObject, 0, len(st.byModel)+1)
 	for _, name := range slices.Sorted(maps.Keys(st.byModel)) {
+		eps := st.byModel[name]
 		caps := map[string]bool{}
-		for _, e := range st.byModel[name] {
+		var created int64
+		features := append([]string{}, eps[0].Features...)
+		for _, e := range eps {
 			for _, c := range e.Capabilities {
 				caps[c] = true
 			}
+			if e.ModelCreatedAt > 0 && (created == 0 || e.ModelCreatedAt < created) {
+				created = e.ModelCreatedAt
+			}
+			features = slices.DeleteFunc(features, func(f string) bool { return !slices.Contains(e.Features, f) })
 		}
-		out = append(out, g.model(name, caps))
+		m := g.model(name, caps)
+		if created > 0 {
+			m.Created = created / 1000
+		}
+		slices.Sort(features)
+		m.Features = slices.Compact(features)
+		m.MaxModelLen = minMaxModelLen(eps)
+		out = append(out, m)
 	}
 	auto := map[string]bool{}
 	for c, eps := range st.auto {
@@ -47,14 +68,30 @@ func (g *Gateway) models() []modelObject {
 		}
 	}
 	if len(auto) > 0 {
-		out = append(out, g.model(AutoModel, auto))
+		m := g.model(AutoModel, auto)
+		// Clients size chat requests by the window, and a chat request on
+		// "auto" only goes to chat endpoints.
+		m.MaxModelLen = minMaxModelLen(st.auto[CapabilityChat])
+		out = append(out, m)
 	}
 	return out
 }
 
+// minMaxModelLen is the smallest positive context length of eps, 0 if none
+// reports one.
+func minMaxModelLen(eps []*ep) int {
+	n := 0
+	for _, e := range eps {
+		if e.MaxModelLen > 0 && (n == 0 || e.MaxModelLen < n) {
+			n = e.MaxModelLen
+		}
+	}
+	return n
+}
+
 func (g *Gateway) model(id string, caps map[string]bool) modelObject {
 	return modelObject{ID: id, Object: "model", Created: g.started.Unix(), OwnedBy: "oakestra",
-		Capabilities: slices.Sorted(maps.Keys(caps))}
+		Capabilities: slices.Sorted(maps.Keys(caps)), Features: []string{}}
 }
 
 func (g *Gateway) listModels(w http.ResponseWriter, _ *http.Request) {

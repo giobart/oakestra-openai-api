@@ -34,6 +34,7 @@ type harness struct {
 	oak     *oakestra.HTTPClient
 	m       *Manager
 	engines *engines
+	pulls   *fakePulls
 
 	// down makes the fake drop every connection, like an unreachable
 	// system manager.
@@ -55,7 +56,7 @@ func newHarness(t *testing.T, tweak func(*config.Config)) *harness {
 	if tweak != nil {
 		tweak(&cfg)
 	}
-	h := &harness{t: t, cfg: cfg, engines: newEngines(t), clock: time.UnixMilli(1_800_000_000_000)}
+	h := &harness{t: t, cfg: cfg, engines: newEngines(t), pulls: newFakePulls(), clock: time.UnixMilli(1_800_000_000_000)}
 
 	h.fake = oakestratest.New(oakestratest.Options{
 		OnDeploy:   h.engines.start,
@@ -90,6 +91,7 @@ func newHarness(t *testing.T, tweak func(*config.Config)) *harness {
 		ProbeClient: h.engines.client(),
 		Now:         h.now,
 		Logger:      slog.New(slog.DiscardHandler),
+		Pulls:       h.pulls,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +197,9 @@ type engine struct {
 	key     string
 	cmd     []string
 	healthy atomic.Bool
-	srv     *httptest.Server
+	// models replaces the /v1/models body when set.
+	models atomic.Pointer[string]
+	srv    *httptest.Server
 }
 
 func newEngines(t *testing.T) *engines {
@@ -228,7 +232,11 @@ func (e *engines) start(_ context.Context, d oakestratest.Deployment) error {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+			body := `{"object":"list","data":[]}`
+			if b := en.models.Load(); b != nil {
+				body = *b
+			}
+			_, _ = w.Write([]byte(body))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

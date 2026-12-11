@@ -83,12 +83,23 @@ Only generative models (Qwen3, Gemma 4 and the like) answer `/v1/decisions`. Ded
 checkpoints such as Decision 3.0 or Clef only answer `/v1/systemone`; vLLM returns 501 for them on
 `/v1/decisions`.
 
-**Capabilities.** A model's "Serves" field (`capabilities` in the admin API) lists `chat` and/or
-`decisions`. The default is chat only, and it is locked while the model has deployments. Plain
-generation models such as Qwen3 or Gemma 4 can serve both. Dedicated decision checkpoints such as
-Clef-Flash or Decision 3.0 serve decisions only, so untick Chat for them. Naming a model on a
-route it does not serve answers 400 `model_not_supported`; `auto` only routes to models that serve
-the route, and `/v1/models` shows each model's `capabilities`.
+**Capabilities.** A model's "Serves" field (`capabilities` in the admin API) lists `chat`,
+`embeddings` and/or `decisions`. The default is chat only, and it is locked while the model has
+deployments. Plain generation models such as Qwen3 or Gemma 4 can serve chat and decisions.
+Dedicated decision checkpoints such as Clef-Flash or Decision 3.0 serve decisions only, so untick
+Chat for them. Embedding models need Embeddings, which cannot be combined with Decisions. Naming a
+model on a route it does not serve answers 400 `model_not_supported`; `auto` only routes to models
+that serve the route, and `/v1/models` shows each model's `capabilities`. A chat model is still
+accepted on `/v1/embeddings` when named explicitly, so models saved before Embeddings existed keep
+working, but `auto` never sends embeddings to it.
+
+**What `/v1/models` reports.** Besides `capabilities`, each model carries `features`: `tools` when
+its engine runs with `--enable-auto-tool-choice` (vLLM rejects `tools` otherwise) and `reasoning`
+when it runs with `--reasoning-parser`. `max_model_len` is the context length the engines report
+in their own `/v1/models`, the smallest across the model's ready deployments, since vLLM settles
+it at startup and it can differ per node. Engines that do not report one, such as llama.cpp, leave
+the field out. `auto` reports the smallest window among the chat models it may pick and no
+features. `created` is when the model was created.
 
 **Engine flags.** vLLM answers the decision routes with 501 unless it runs with a logprobs mode.
 For a model that serves decisions, the addon appends `--logprobs-mode=raw_logprobs` when the engine

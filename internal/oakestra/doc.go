@@ -42,6 +42,32 @@
 //   - A volume's "config" map reaches the CSI driver as VolumeContext, and
 //     the scheduler only places a service on a node that advertises every
 //     csi_driver its volumes name.
+//   - The node engine gives each CSI stage and publish call one hour
+//     (node_engine/csi/csi_manager.go; two minutes before publishTimeout
+//     was introduced), does not retry, and reports the
+//     error as the instance's status_detail with a failed status, as
+//     "volume <id> (<driver>): NodePublishVolume: <grpc error>". It never
+//     unpublishes a volume whose publish failed. What that means for the
+//     ModelPack driver's async mount is in package modelcsi.
+//
+// A p2p network has no system manager. There P2PClient (p2pclient.go)
+// implements Client against the node the addon runs on, over the Unix
+// socket Oakestra mounts into the addon's containers. Wire facts of that
+// API:
+//   - No login. The socket identifies the addon, and the node lets it
+//     change only services it created.
+//   - GET /api/clusters returns one cluster, "p2p", with its members in
+//     "nodes"; there is no resource abstractor.
+//   - A direct constraint's "node" is the node id (a UUID) and "cluster"
+//     must be "p2p" or empty. A pinned service runs on that node or waits.
+//   - An application exists only through its services. Its id is
+//     "<name>.<namespace>", a service's id is its full name, and neither
+//     has a document id.
+//   - POST /api/service places the first instance right away and returns
+//     the applications touched. A service no node can take is listed with
+//     status PENDING and no instance, and the network retries by itself.
+//   - Errors are plain text, not JSON.
+//   - Deleting a missing service answers 404.
 //
 // A p2p network has no system manager. There P2PClient (p2pclient.go)
 // implements Client against the node the addon runs on, over the Unix

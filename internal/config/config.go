@@ -89,6 +89,18 @@ type Config struct {
 	// the driver up by that exact name.
 	ModelCSIDriver string `env:"OOA_MODEL_CSI_DRIVER" envDefault:"model.csi.modelpack.org"`
 	ModelCSIRefKey string `env:"OOA_MODEL_CSI_REF_KEY" envDefault:"model.csi.modelpack.org/reference"`
+	// ModelCSIAsyncMount asks the driver to pull detached from the node
+	// engine's publish call ("<driver>/async-mount"), so a download that
+	// outlasts the node engine's mount time limit keeps going and Retry
+	// resumes it instead of starting over.
+	ModelCSIAsyncMount bool `env:"OOA_MODEL_CSI_ASYNC_MOUNT" envDefault:"true"`
+	// ModelCSIStatusPort is the port of the driver's external_csi_endpoint
+	// on every node, which reports byte-level pull progress. 0 turns
+	// progress polling off.
+	ModelCSIStatusPort int `env:"OOA_MODEL_CSI_STATUS_PORT" envDefault:"0"`
+	// ModelCSIStatusToken is the driver's external_csi_authorization, sent
+	// in plaintext with every progress request; empty sends none.
+	ModelCSIStatusToken string `env:"OOA_MODEL_CSI_STATUS_TOKEN"`
 	// ModelMountPath is where the model volume appears inside the engine.
 	ModelMountPath string `env:"OOA_MODEL_MOUNT_PATH" envDefault:"/model"`
 
@@ -233,6 +245,9 @@ func (c Config) Validate() error {
 	if c.ModelCSIRefKey == "" {
 		add("OOA_MODEL_CSI_REF_KEY is empty")
 	}
+	if c.ModelCSIStatusPort < 0 || c.ModelCSIStatusPort > 65535 {
+		add("OOA_MODEL_CSI_STATUS_PORT %d must be 0 (off) or a port", c.ModelCSIStatusPort)
+	}
 	if !strings.HasPrefix(c.ModelMountPath, "/") {
 		add("OOA_MODEL_MOUNT_PATH %q must be an absolute path", c.ModelMountPath)
 	}
@@ -286,6 +301,9 @@ func (c Config) Warnings() []string {
 	}
 	if c.Oakestra.User == "Admin" && c.Oakestra.Password == "Admin" {
 		w = append(w, "OOA_OAKESTRA_USER/PASSWORD are the Admin/Admin defaults; create a dedicated Oakestra user")
+	}
+	if c.ModelCSIStatusToken != "" && c.ModelCSIStatusPort == 0 {
+		w = append(w, "OOA_MODEL_CSI_STATUS_TOKEN is set but OOA_MODEL_CSI_STATUS_PORT is 0, so pull progress is not polled")
 	}
 	if c.DebugHeaders {
 		w = append(w, "OOA_DEBUG_HEADERS=true: /v1 responses reveal deployment and node names")

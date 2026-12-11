@@ -150,6 +150,7 @@ func (a *API) usageLabels(ctx context.Context, groupBy string, groups []gateway.
 		labels[""] = "(none)"
 	case gateway.GroupType:
 		labels[gateway.CapabilityChat], labels[gateway.CapabilityDecisions] = "Chat", "Decisions"
+		labels[gateway.CapabilityEmbeddings] = "Embeddings"
 		labels[""] = "Other"
 	}
 	return labels

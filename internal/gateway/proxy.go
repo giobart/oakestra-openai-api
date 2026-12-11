@@ -29,14 +29,20 @@ const (
 // route is where an API is served and what a model needs to answer it.
 type route struct {
 	path, capability string
+	// legacy is a capability that still lets an explicitly named model
+	// through. Models saved before "embeddings" existed served embeddings
+	// under "chat"; refusing them would break working clients, and the
+	// engine itself rejects a model that cannot embed. "auto" ignores it,
+	// since guessing there would route to the wrong kind of model.
+	legacy string
 }
 
 var routes = map[string]route{
-	APIChat:        {"/v1/chat/completions", CapabilityChat},
-	APICompletions: {"/v1/completions", CapabilityChat},
-	APIEmbeddings:  {"/v1/embeddings", CapabilityChat},
-	APISystemOne:   {"/v1/systemone", CapabilityDecisions},
-	APIDecisions:   {"/v1/decisions", CapabilityDecisions},
+	APIChat:        {"/v1/chat/completions", CapabilityChat, ""},
+	APICompletions: {"/v1/completions", CapabilityChat, ""},
+	APIEmbeddings:  {"/v1/embeddings", CapabilityEmbeddings, CapabilityChat},
+	APISystemOne:   {"/v1/systemone", CapabilityDecisions, ""},
+	APIDecisions:   {"/v1/decisions", CapabilityDecisions, ""},
 }
 
 // Handler serves the /v1 routes behind the API key check. Health endpoints
@@ -186,7 +192,10 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request, api string)
 	} else if len(eps) > 0 {
 		// Capabilities are per model, so this keeps all of eps or none. An
 		// engine would answer 404 or 501; naming the route is clearer.
-		if eps = serving(eps, rt.capability); len(eps) == 0 {
+		if eps = serving(eps, rt.capability); len(eps) == 0 && rt.legacy != "" {
+			eps = serving(st.byModel[model], rt.legacy)
+		}
+		if len(eps) == 0 {
 			record(http.StatusBadRequest)
 			writeError(w, http.StatusBadRequest, typeInvalidRequest, codeModelNotSupport, "model",
 				fmt.Sprintf("the model %q does not serve %s", model, rt.path))

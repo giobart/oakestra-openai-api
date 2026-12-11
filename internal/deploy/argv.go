@@ -101,6 +101,34 @@ func EnableDecisions(argv []string, m Model) []string {
 	return append(slices.Clone(argv), logprobsModeFlag+"=raw_logprobs")
 }
 
+// Features name what an engine accepts beyond its capabilities' routes.
+const (
+	// FeatureTools means the engine accepts "tools" in a chat request: vLLM
+	// rejects them unless started with --enable-auto-tool-choice (and a
+	// --tool-call-parser, which it requires alongside).
+	FeatureTools = "tools"
+	// FeatureReasoning means the engine separates the reasoning from the
+	// answer (--reasoning-parser); without it the reasoning stays in the
+	// content.
+	FeatureReasoning = "reasoning"
+)
+
+// Features returns the sorted features the argv of m turns on. None of the
+// flags the server adds (CapUnifiedMemory, FitContextLength,
+// EnableDecisions) affect them, so the model alone decides, whatever node
+// it runs on.
+func Features(m Model) []string {
+	argv := EngineArgv(m, "", "")
+	out := []string{}
+	if hasFlag(argv, "--reasoning-parser") {
+		out = append(out, FeatureReasoning)
+	}
+	if hasFlag(argv, "--enable-auto-tool-choice") {
+		out = append(out, FeatureTools)
+	}
+	return out
+}
+
 func isVLLMServe(argv []string) bool {
 	return len(argv) >= 2 && path.Base(argv[0]) == "vllm" && argv[1] == "serve"
 }

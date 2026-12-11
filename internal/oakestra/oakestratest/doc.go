@@ -16,6 +16,11 @@
 // pulling the image and mounting volumes; the deploy request then answers
 // at once. Without it (the default) the instance runs before the request
 // returns. SetInstanceStatus holds an instance in any status for tests.
+// Each step of that walk, and SetInstanceStatus, stamps the instance's
+// LastModified, so a reader can tell how long it has been in its step;
+// cmd/ooa-fakeoak derives fake model download progress from that. The CSI
+// driver's status endpoint it imitates is not part of this package, which
+// stays free of gRPC.
 //
 // Like the real scheduler, placement fails when the pinned node lacks a CSI
 // driver one of the service's volumes names: the service gets the status

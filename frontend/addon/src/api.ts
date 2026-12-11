@@ -9,7 +9,7 @@ import {
 import { useMemo } from 'react';
 import { ADDON_ID } from 'virtual:oakestra-addon';
 
-import { isTransient } from './lib';
+import { isBackgroundPulling, isTransient } from './lib';
 
 import type {
   CatalogModel,
@@ -273,9 +273,12 @@ export const useDeployments = () => {
   return useQuery({
     queryKey: key('deployments'),
     queryFn: ({ signal }) => client.deployments(signal),
-    // Poll quickly only while something is changing, so an idle page stays quiet.
+    // Poll quickly only while something is changing, so an idle page stays quiet. A failed
+    // deployment whose node still downloads is changing too, and its percentage should move.
     refetchInterval: (query) =>
-      query.state.data?.some((d) => isTransient(d.state)) ? POLL_FAST_MS : POLL_SLOW_MS,
+      query.state.data?.some((d) => isTransient(d.state) || isBackgroundPulling(d))
+        ? POLL_FAST_MS
+        : POLL_SLOW_MS,
   });
 };
 
