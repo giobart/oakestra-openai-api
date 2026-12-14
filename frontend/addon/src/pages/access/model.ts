@@ -137,26 +137,6 @@ export function impactText(impact: Impact): string {
   return `${who} will lose access${named}.${keys} Administrators keep access.`;
 }
 
-export type SortKey = 'user' | 'used';
-export interface Sort {
-  key: SortKey;
-  dir: 'asc' | 'desc';
-}
-
-export function sortRows(rows: AccessRow[], sort: Sort): AccessRow[] {
-  const sign = sort.dir === 'asc' ? 1 : -1;
-  const byName = (a: AccessRow, b: AccessRow) => a.username.localeCompare(b.username);
-  return [...rows].sort((a, b) => {
-    if (sort.key === 'used') {
-      const diff = (a.user?.used_tokens ?? 0) - (b.user?.used_tokens ?? 0);
-      // Ties fall back to the name, always A to Z, so equal rows do not jump around.
-      if (diff !== 0) return sign * diff;
-      return byName(a, b);
-    }
-    return sign * byName(a, b);
-  });
-}
-
 /** "Default (1M)", "Default (unlimited)", "2M", "Unlimited". */
 export function limitLabel(row: AccessRow, defaultTokens: number | null): string {
   const tokens = effectiveLimit(row, defaultTokens);

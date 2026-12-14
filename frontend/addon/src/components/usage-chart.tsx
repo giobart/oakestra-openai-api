@@ -57,7 +57,7 @@ export function UsageChart({ report, metric, colors, className, legend = true }:
     const out: ChartConfig = {};
     report.series.forEach((series, i) => {
       const color = palette[i]!;
-      out[`s${i}`] = { label: series.label, theme: { light: color.light, dark: color.dark } };
+      out[`s${i}`] = { label: series.label, color };
     });
     return out;
   }, [report.series, palette]);
@@ -77,11 +77,13 @@ export function UsageChart({ report, metric, colors, className, legend = true }:
     <figure
       role="img"
       aria-label={`${metric === 'tokens' ? 'Tokens' : 'Requests'} per interval over the last ${report.range}, stacked by ${GROUP_NAMES[report.group_by]}`}
-      className="oai:m-0"
+      // The height sits on the figure: the chart fills it, and a caller's h-full needs this
+      // element to pass the card's height on.
+      className={cn('oai:m-0 oai:h-72', className)}
     >
       <ChartContainer
         config={config}
-        className={cn('oai:aspect-auto oai:h-72 oai:w-full', className)}
+        className="oai:aspect-auto oai:h-full oai:w-full"
         initialDimension={{ width: 800, height: 288 }}
       >
         <AreaChart data={data} margin={{ left: 4, right: 8, top: 8 }}>

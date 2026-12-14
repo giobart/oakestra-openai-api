@@ -3,7 +3,7 @@ import {
   Button,
   CopyButton,
   EmptyState,
-  PageHeader,
+  Page,
   QueryErrorAlert,
   Skeleton,
   Tabs,
@@ -28,7 +28,7 @@ import type { useModelChoices } from './playground/shared';
 
 export function PlaygroundPage() {
   return (
-    <AccessGate>
+    <AccessGate title="Playground">
       <PlaygroundContent />
     </AccessGate>
   );
@@ -39,12 +39,6 @@ const DESCRIPTIONS: Record<PlaygroundMode, string> = {
   decision:
     'Ask a deployed model for structured decisions through the gateway. Requests run as you, without an API key.',
 };
-
-// The shell's tabs are underlined; in a toolbar a pill reads better as "pick one of two views".
-const segmentList =
-  'oai:h-9 oai:w-fit oai:gap-0.5 oai:overflow-y-hidden oai:rounded-lg oai:border-0 oai:bg-muted oai:p-0.5';
-const segmentTrigger =
-  'oai:mb-0 oai:h-8 oai:rounded-md oai:border-0 oai:px-3 oai:data-[state=active]:bg-background oai:data-[state=active]:shadow-xs oai:dark:data-[state=active]:bg-input/50';
 
 function PlaygroundContent() {
   const publicUrl = usePublicUrl().data;
@@ -87,36 +81,40 @@ function PlaygroundContent() {
     );
 
   return (
-    <Tabs
-      value={mode}
-      onValueChange={(value) => setModeParam(parseMode(value))}
-      className="oai:flex oai:flex-col oai:gap-6"
+    // The chat scrolls inside its own panel, so it takes the height left in the viewport; the
+    // decision form is long and scrolls with the page.
+    <Page
+      title="Playground"
+      description={DESCRIPTIONS[mode]}
+      meta={<QuotaSummary />}
+      actions={actions}
+      fill={mode === 'chat'}
     >
-      <PageHeader title="Playground" description={DESCRIPTIONS[mode]} actions={actions} />
-
-      <div className="oai:-mt-2 oai:flex oai:flex-wrap oai:items-center oai:justify-between oai:gap-x-4 oai:gap-y-2">
-        <TabsList aria-label="Playground mode" className={segmentList}>
-          <TabsTrigger value="chat" className={segmentTrigger}>
+      <Tabs
+        value={mode}
+        onValueChange={(value) => setModeParam(parseMode(value))}
+        className="oai:flex oai:min-h-0 oai:flex-col oai:gap-4"
+      >
+        <TabsList variant="segmented" aria-label="Playground mode">
+          <TabsTrigger value="chat">
             <MessagesSquareIcon aria-hidden /> Chat
           </TabsTrigger>
-          <TabsTrigger value="decision" className={segmentTrigger}>
+          <TabsTrigger value="decision">
             <ListChecksIcon aria-hidden /> Decision
           </TabsTrigger>
         </TabsList>
-        <QuotaSummary />
-      </div>
-
-      <TabsContent value="chat">
-        <ModelsGate mode="chat" models={chat.models}>
-          <ChatMode session={chat} />
-        </ModelsGate>
-      </TabsContent>
-      <TabsContent value="decision">
-        <ModelsGate mode="decision" models={decision.models}>
-          <DecisionMode session={decision} publicUrl={publicUrl} />
-        </ModelsGate>
-      </TabsContent>
-    </Tabs>
+        <TabsContent value="chat" className="oai:flex oai:min-h-0 oai:flex-1 oai:flex-col">
+          <ModelsGate mode="chat" models={chat.models}>
+            <ChatMode session={chat} />
+          </ModelsGate>
+        </TabsContent>
+        <TabsContent value="decision">
+          <ModelsGate mode="decision" models={decision.models}>
+            <DecisionMode session={decision} publicUrl={publicUrl} />
+          </ModelsGate>
+        </TabsContent>
+      </Tabs>
+    </Page>
   );
 }
 
@@ -137,7 +135,7 @@ function ModelsGate({
       <QueryErrorAlert title="Could not load the models" error={models.error} onRetry={models.refetch} />
     );
   }
-  if (models.pending) return <Skeleton className="oai:h-[32rem] oai:w-full" />;
+  if (models.pending) return <Skeleton className="oai:h-96 oai:w-full" />;
   if (models.choices.length > 0) return <>{children}</>;
   if (mode === 'chat') {
     return (
@@ -145,9 +143,9 @@ function ModelsGate({
         icon={<MessagesSquareIcon />}
         title="No model is ready"
         description="Deploy a model on the Placement page. Once it is ready you can chat with it here."
-        action={
+        actions={
           <Button asChild>
-            <Link to={path('placement')}>Go to placement</Link>
+            <Link to={path('placement')}>Go to Placement</Link>
           </Button>
         }
       />
@@ -162,10 +160,10 @@ function ModelsGate({
           ? 'Tick Decisions under Serves when you add or edit a model, then deploy it on the Placement page.'
           : 'No ready model serves decisions yet. Ask an administrator to deploy one.'
       }
-      action={
+      actions={
         admin ? (
           <Button asChild>
-            <Link to={path('models')}>Go to models</Link>
+            <Link to={path('models')}>Go to Models</Link>
           </Button>
         ) : undefined
       }

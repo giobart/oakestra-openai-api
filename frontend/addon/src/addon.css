@@ -6,17 +6,20 @@
  * shell's, so an unprefixed utility could beat the shell's own classes, and Tailwind happily
  * generates them from class-like words in comments. Keep the prefix equal to `prefix` in
  * vite.config.ts.
+ *
+ * addon-theme.css is Tailwind's theme without its colour palette, heavy shadows and oversized
+ * text, so only the dashboard's tokens from theme.css are there to pick from.
  */
-@import 'tailwindcss/theme.css' layer(theme) prefix(oai);
+@import '@oakestra/ui/addon-theme.css' layer(theme) prefix(oai);
 @import 'tailwindcss/utilities.css' layer(utilities);
 @import '@oakestra/ui/theme.css';
 
 @source './';
 
 /*
- * The two utilities the chat primitives in src/components/chat use, copied from shadcn's
- * tailwind.css (shadcn 4.23). Importing that file would add its custom variants as well, and the
- * CLI package it ships in is far too heavy for two rules.
+ * The scroll fade the chat scroller uses, copied from shadcn's tailwind.css (shadcn 4.23).
+ * Importing that file would add its custom variants as well, and the CLI package it ships in is
+ * far too heavy for one rule. It is a mask, so it fades whatever colour the content has.
  */
 @property --scroll-fade-b {
   syntax: '<length-percentage>';
@@ -61,50 +64,6 @@
 
   @supports not (animation-timeline: scroll()) {
     --scroll-fade-b: var(--_scroll-fade-size-b);
-  }
-}
-
-@keyframes tw-shimmer {
-  from {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: 0 0;
-  }
-}
-
-@utility shimmer {
-  --_spread: var(--shimmer-spread, calc(3ch + 40px));
-  --_base: currentColor;
-  --_highlight: var(--shimmer-color, oklch(from currentColor l c h / calc(alpha * 0.2)));
-
-  background-image: linear-gradient(
-    90deg,
-    var(--_base) calc(50% - var(--_spread)),
-    color-mix(in oklch, var(--_highlight), var(--_base) 50%) calc(50% - var(--_spread) * 0.5),
-    var(--_highlight) 50%,
-    color-mix(in oklch, var(--_highlight), var(--_base) 50%) calc(50% + var(--_spread) * 0.5),
-    var(--_base) calc(50% + var(--_spread))
-  );
-  background-repeat: no-repeat;
-  background-size: calc(200% + var(--_spread) * 2) 100%;
-  background-position: 0 0;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: tw-shimmer var(--shimmer-duration, 2s) linear infinite;
-
-  @variant dark {
-    --_highlight: var(
-      --shimmer-color,
-      oklch(from currentColor max(0.8, calc(l + 0.4)) c h / calc(alpha + 0.4))
-    );
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    animation: none;
-    background-image: none;
-    -webkit-text-fill-color: currentColor;
   }
 }
 

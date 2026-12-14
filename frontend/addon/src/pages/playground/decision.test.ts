@@ -51,7 +51,7 @@ describe('modelChoices', () => {
   });
 
   it('treats a model without capabilities as chat only', () => {
-    const legacy = { ...model, name: 'old' } as Partial<Model> as Model;
+    const legacy: Model = { ...model, name: 'old' };
     delete (legacy as Partial<Model>).capabilities;
     expect(modelChoices([ready('old')], [legacy], 'chat')).toEqual(['auto', 'old']);
     expect(modelChoices([ready('old')], [legacy], 'decisions')).toEqual([]);

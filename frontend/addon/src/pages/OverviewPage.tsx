@@ -4,11 +4,13 @@ import {
   AlertDescription,
   AlertTitle,
   Button,
+  CodeBlock,
   CopyButton,
-  PageHeader,
+  Page,
   QueryErrorAlert,
   SectionCard,
   Skeleton,
+  Stack,
   StatCard,
   StatGroup,
   StatusBadge,
@@ -17,6 +19,7 @@ import {
   TabsList,
   TabsTrigger,
 } from '@oakestra/ui';
+import { ChartCard } from '@oakestra/ui/chart';
 import { ArrowRightIcon, LightbulbIcon } from 'lucide-react';
 import { lazy, Suspense } from 'react';
 import { Link } from 'react-router';
@@ -125,41 +128,29 @@ const DECISION_SNIPPETS = [
   {
     id: 'systemone',
     label: 'SystemOne',
+    language: 'shell',
     hint: "vLLM's own decisions API. Every decision model serves it, including Decision 3.0 (d3) and Clef.",
     build: systemOneSnippet,
   },
   {
     id: 'decisions',
     label: 'OpenAI Decisions',
+    language: 'shell',
     hint: "OpenAI's Decisions API, so client.decisions.create in the OpenAI Python SDK works too. Only generative models such as Qwen3 serve it; d3 and Clef answer 501.",
     build: openAIDecisionsSnippet,
   },
 ] as const;
 
 const SNIPPETS = [
-  { id: 'curl', label: 'curl', build: curlSnippet },
-  { id: 'python', label: 'Python', build: pythonSnippet },
-  { id: 'javascript', label: 'JavaScript', build: javascriptSnippet },
+  { id: 'curl', label: 'curl', language: 'shell', build: curlSnippet },
+  { id: 'python', label: 'Python', language: 'python', build: pythonSnippet },
+  { id: 'javascript', label: 'JavaScript', language: 'javascript', build: javascriptSnippet },
 ] as const;
-
-function SnippetBlock({ code, label }: { code: string; label: string }) {
-  return (
-    <div className="oai:relative">
-      <pre className="oai:overflow-x-auto oai:rounded-md oai:bg-muted oai:p-3 oai:pr-12 oai:font-mono oai:text-xs">
-        {code}
-      </pre>
-      <CopyButton
-        value={code}
-        label={`Copy ${label} snippet`}
-        className="oai:absolute oai:top-1.5 oai:right-1.5"
-      />
-    </div>
-  );
-}
 
 interface Snippet {
   id: string;
   label: string;
+  language?: string;
   /** A line above the code, when the tabs differ in more than the client. */
   hint?: string;
   build: (publicUrl: string) => string;
@@ -168,9 +159,7 @@ interface Snippet {
 function SnippetTabs({ publicUrl, snippets }: { publicUrl: string; snippets: readonly Snippet[] }) {
   return (
     <Tabs defaultValue={snippets[0]!.id}>
-      {/* The triggers' -mb-px underline overflows the list by 1px, and its overflow-x-auto
-          turns that into a vertical scrollbar. */}
-      <TabsList className="oai:overflow-y-hidden">
+      <TabsList variant="segmented">
         {snippets.map((s) => (
           <TabsTrigger key={s.id} value={s.id}>
             {s.label}
@@ -178,9 +167,11 @@ function SnippetTabs({ publicUrl, snippets }: { publicUrl: string; snippets: rea
         ))}
       </TabsList>
       {snippets.map((s) => (
-        <TabsContent key={s.id} value={s.id} className="oai:flex oai:flex-col oai:gap-2 oai:pt-2">
-          {s.hint ? <p className="oai:text-sm oai:text-muted-foreground">{s.hint}</p> : null}
-          <SnippetBlock code={s.build(publicUrl)} label={s.label} />
+        <TabsContent key={s.id} value={s.id} className="oai:pt-2">
+          <Stack gap="sm">
+            {s.hint ? <p className="oai:text-sm oai:text-muted-foreground">{s.hint}</p> : null}
+            <CodeBlock code={s.build(publicUrl)} title={`${s.label} snippet`} language={s.language} />
+          </Stack>
         </TabsContent>
       ))}
     </Tabs>
@@ -235,43 +226,40 @@ function TrafficCard() {
   const description = total
     ? `${countOf(total.requests, 'request')} and ${countOf(total.prompt_tokens + total.completion_tokens, 'token')} in the last 24 hours.`
     : 'Requests in the last 24 hours.';
-  const chartSkeleton = <Skeleton className="oai:h-44 oai:w-full" />;
 
+  if (usage.isError) {
+    return (
+      <SectionCard title="Traffic" description={description}>
+        <QueryErrorAlert
+          title="Could not load the usage"
+          error={usage.error}
+          onRetry={() => void usage.refetch()}
+        />
+      </SectionCard>
+    );
+  }
   return (
-    <SectionCard
+    <ChartCard
       title="Traffic"
       description={description}
-      action={
+      actions={
         <Button asChild variant="ghost" size="sm">
           <Link to={path('usage')}>
             View usage <ArrowRightIcon aria-hidden />
           </Link>
         </Button>
       }
+      height={176}
+      loading={!usage.data}
+      empty={usage.data?.total.requests === 0}
+      emptyLabel="No requests in the last 24 hours."
     >
-      {usage.isError ? (
-        <p className="oai:text-sm oai:text-muted-foreground">
-          Usage is not available right now.{' '}
-          <button
-            type="button"
-            className="oai:underline oai:underline-offset-4"
-            onClick={() => void usage.refetch()}
-          >
-            Try again
-          </button>
-        </p>
-      ) : !usage.data ? (
-        chartSkeleton
-      ) : usage.data.total.requests === 0 ? (
-        <p className="oai:py-6 oai:text-center oai:text-sm oai:text-muted-foreground">
-          No requests in the last 24 hours.
-        </p>
-      ) : (
-        <Suspense fallback={chartSkeleton}>
-          <UsageChart report={usage.data} metric="requests" className="oai:h-44" />
+      {usage.data ? (
+        <Suspense fallback={<Skeleton className="oai:h-full oai:w-full" />}>
+          <UsageChart report={usage.data} metric="requests" className="oai:h-full" />
         </Suspense>
-      )}
-    </SectionCard>
+      ) : null}
+    </ChartCard>
   );
 }
 
@@ -300,11 +288,11 @@ export function OverviewPage() {
   const { deployments } = data ?? { deployments: { ready: 0, total: 0 } };
 
   return (
-    <div className="oai:space-y-6">
-      <PageHeader
-        title="OpenAI API"
-        description="An OpenAI-compatible endpoint backed by models running on your Oakestra workers."
-      />
+    <Page
+      title="OpenAI API"
+      description="An OpenAI-compatible endpoint backed by models running on your Oakestra workers."
+      meta={data ? <span>Backend version {data.version}</span> : null}
+    >
       {overview.isError ? (
         <QueryErrorAlert
           title="Could not load the overview"
@@ -334,7 +322,7 @@ export function OverviewPage() {
         </StatCard>
         <StatCard
           label="Deployments"
-          value={data ? `${deployments.ready} of ${deployments.total}` : undefined}
+          value={data ? `${deployments.ready}/${deployments.total}` : undefined}
           hint="ready"
           tone={data && deployments.total > 0 && deployments.ready === 0 ? 'warning' : 'default'}
           loading={loading}
@@ -388,7 +376,7 @@ export function OverviewPage() {
       <SectionCard
         title="Try it"
         description='Model "auto" lets the scheduler pick a ready model. Create a key on the API keys page.'
-        action={<PlaygroundLink mode="chat" />}
+        actions={<PlaygroundLink mode="chat" />}
       >
         {data ? (
           <SnippetTabs publicUrl={data.public_url} snippets={SNIPPETS} />
@@ -402,7 +390,7 @@ export function OverviewPage() {
       <SectionCard
         title="Structured decisions"
         description="Ask typed questions about a text and get a probability for every option."
-        action={<PlaygroundLink mode="decision" />}
+        actions={<PlaygroundLink mode="decision" />}
       >
         {data ? (
           <SnippetTabs publicUrl={data.public_url} snippets={DECISION_SNIPPETS} />
@@ -410,12 +398,6 @@ export function OverviewPage() {
           <Skeleton className="oai:h-48 oai:w-full" />
         )}
       </SectionCard>
-
-      {data ? (
-        <p className="oai:text-center oai:text-xs oai:text-muted-foreground">
-          Backend version {data.version}
-        </p>
-      ) : null}
-    </div>
+    </Page>
   );
 }

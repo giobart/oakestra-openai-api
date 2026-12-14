@@ -1,4 +1,4 @@
-import * as React from 'react';
+import type * as React from 'react';
 import { cn } from '@oakestra/ui';
 import { cva, type VariantProps } from 'class-variance-authority';
 
@@ -17,30 +17,22 @@ const bubbleVariants = cva(
   {
     variants: {
       variant: {
-        default:
-          'oai:*:data-[slot=bubble-content]:bg-primary oai:*:data-[slot=bubble-content]:text-primary-foreground oai:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-primary/80',
-        secondary:
-          'oai:*:data-[slot=bubble-content]:bg-secondary oai:*:data-[slot=bubble-content]:text-secondary-foreground oai:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-[color-mix(in_oklch,var(--secondary),var(--foreground)_5%)]',
-        muted:
-          'oai:*:data-[slot=bubble-content]:bg-muted oai:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-[color-mix(in_oklch,var(--muted),var(--foreground)_5%)]',
-        tinted:
-          'oai:*:data-[slot=bubble-content]:bg-[oklch(from_var(--primary)_0.93_calc(c*0.4)_h)] oai:*:data-[slot=bubble-content]:text-foreground oai:dark:*:data-[slot=bubble-content]:bg-[oklch(from_var(--primary)_0.3_calc(c*0.4)_h)] oai:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-[oklch(from_var(--primary)_0.88_calc(c*0.5)_h)] oai:dark:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-[oklch(from_var(--primary)_0.35_calc(c*0.5)_h)]',
-        outline:
-          'oai:*:data-[slot=bubble-content]:border-border oai:*:data-[slot=bubble-content]:bg-background oai:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-muted oai:[&>[data-slot=bubble-content]:is(button,a):hover]:text-foreground oai:dark:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-input/30',
+        // The person's own messages: a neutral surface, because primary is kept for controls.
+        muted: 'oai:*:data-[slot=bubble-content]:bg-muted oai:*:data-[slot=bubble-content]:text-foreground',
         ghost:
-          'oai:border-none oai:*:data-[slot=bubble-content]:rounded-none oai:*:data-[slot=bubble-content]:bg-transparent oai:*:data-[slot=bubble-content]:p-0 oai:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-muted oai:[&>[data-slot=bubble-content]:is(button,a):hover]:text-foreground oai:dark:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-muted/50',
+          'oai:border-none oai:*:data-[slot=bubble-content]:rounded-none oai:*:data-[slot=bubble-content]:bg-transparent oai:*:data-[slot=bubble-content]:p-0',
         destructive:
-          'oai:*:data-[slot=bubble-content]:bg-destructive/10 oai:*:data-[slot=bubble-content]:text-destructive oai:dark:*:data-[slot=bubble-content]:bg-destructive/20 oai:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-destructive/20 oai:dark:[&>[data-slot=bubble-content]:is(button,a):hover]:bg-destructive/30',
+          'oai:*:data-[slot=bubble-content]:bg-destructive/10 oai:*:data-[slot=bubble-content]:text-destructive oai:dark:*:data-[slot=bubble-content]:bg-destructive/20',
       },
     },
     defaultVariants: {
-      variant: 'default',
+      variant: 'muted',
     },
   },
 );
 
 function Bubble({
-  variant = 'default',
+  variant = 'muted',
   align = 'start',
   className,
   ...props
@@ -64,7 +56,7 @@ function BubbleContent({ className, ...props }: React.ComponentProps<'div'>) {
     <div
       data-slot="bubble-content"
       className={cn(
-        'oai:w-fit oai:max-w-full oai:min-w-0 oai:overflow-hidden oai:rounded-xl oai:border oai:border-transparent oai:px-3 oai:py-2 oai:text-sm oai:leading-relaxed oai:wrap-break-word oai:group-data-[align=end]/bubble:self-end oai:[button]:text-left oai:[button,a]:transition-colors oai:[button,a]:outline-none oai:[button,a]:focus-visible:border-ring oai:[button,a]:focus-visible:ring-3 oai:[button,a]:focus-visible:ring-ring/50',
+        'oai:w-fit oai:max-w-full oai:min-w-0 oai:overflow-hidden oai:rounded-lg oai:border oai:border-transparent oai:px-3 oai:py-2 oai:text-sm oai:leading-relaxed oai:wrap-break-word oai:group-data-[align=end]/bubble:self-end oai:[button]:text-left oai:[button,a]:transition-colors oai:[button,a]:outline-none oai:[button,a]:focus-visible:border-ring oai:[button,a]:focus-visible:ring-2 oai:[button,a]:focus-visible:ring-ring/50',
         className,
       )}
       {...props}

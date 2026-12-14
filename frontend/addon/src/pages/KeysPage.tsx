@@ -1,11 +1,9 @@
+import { useAddonPath } from '@oakestra/dashboard-sdk';
 import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
   Button,
   ConfirmDialog,
-  CopyButton,
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -13,116 +11,97 @@ import {
   DialogTitle,
   DropdownMenuItem,
   EmptyState,
-  Input,
-  Label,
-  PageHeader,
-  QueryErrorAlert,
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemTitle,
+  MetaList,
+  OneTimeSecret,
+  Page,
+  QueryState,
+  RelativeTime,
   RowMenu,
-  Skeleton,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
 } from '@oakestra/ui';
-import { useAddonPath } from '@oakestra/dashboard-sdk';
-import { ActivityIcon, KeyRoundIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
+import { DataList, type DataListSortOption } from '@oakestra/ui/data-table';
+import { FormDialog, TextField, useSchemaForm } from '@oakestra/ui/form';
+import { ActivityIcon, KeyRoundIcon, PlusIcon, Trash2Icon } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
+import { z } from 'zod';
 
 import { useCreateKey, useDeleteKey, useIsAdmin, useKeys } from '../api';
 import { AccessGate, QuotaSummary } from '../components/access';
-import { formatRelative, formatTime } from '../lib';
 import type { CreatedKey, Key } from '../types';
 
+const keySchema = z.object({ name: z.string().trim().min(1, 'Enter a name.') });
+
 function CreateKeyDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
-  const [name, setName] = useState('');
   const [created, setCreated] = useState<CreatedKey | null>(null);
   const create = useCreateKey();
+  const form = useSchemaForm({
+    schema: keySchema,
+    defaultValues: { name: '' },
+    onSubmit: (values) => create.mutateAsync(values.name),
+    onSaved: (_, result) => setCreated(result),
+  });
 
-  function close(next: boolean) {
-    onOpenChange(next);
-    if (!next) {
-      setName('');
-      setCreated(null);
-      create.reset();
-    }
+  const close = () => {
+    onOpenChange(false);
+    setCreated(null);
+  };
+
+  if (created) {
+    return (
+      <Dialog open={open} onOpenChange={(next) => !next && close()}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Key {created.key.name} created</DialogTitle>
+            <DialogDescription>Copy the secret now.</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
+            <OneTimeSecret
+              data-testid="key-secret"
+              label="Secret"
+              value={created.secret}
+              description="This secret will not be shown again. Only a hash is stored: if you lose it, revoke the key and create a new one."
+            />
+          </DialogBody>
+          <DialogFooter>
+            <Button onClick={close}>Done</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
   }
 
   return (
-    <Dialog open={open} onOpenChange={close}>
-      <DialogContent>
-        {created ? (
-          <>
-            <DialogHeader>
-              <DialogTitle>Key {created.key.name} created</DialogTitle>
-              <DialogDescription>Copy the secret now.</DialogDescription>
-            </DialogHeader>
-            <Alert variant="warning">
-              <TriangleAlertIcon aria-hidden />
-              <AlertTitle>This secret will not be shown again</AlertTitle>
-              <AlertDescription>
-                Only a hash is stored. If you lose it, revoke the key and create a new one.
-              </AlertDescription>
-            </Alert>
-            <div className="oai:flex oai:items-start oai:gap-2 oai:rounded-md oai:border oai:bg-muted oai:p-2 oai:pl-3">
-              <code
-                data-testid="key-secret"
-                className="oai:min-w-0 oai:flex-1 oai:py-1 oai:font-mono oai:text-sm oai:break-all oai:select-all"
-              >
-                {created.secret}
-              </code>
-              <CopyButton value={created.secret} label="Copy secret" variant="outline" />
-            </div>
-            <DialogFooter>
-              <Button onClick={() => close(false)}>Done</Button>
-            </DialogFooter>
-          </>
-        ) : (
-          <form
-            className="oai:space-y-4"
-            onSubmit={(event) => {
-              event.preventDefault();
-              create.mutate(name.trim(), { onSuccess: setCreated });
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>Create API key</DialogTitle>
-              <DialogDescription>Name it after the client that will use it.</DialogDescription>
-            </DialogHeader>
-            <div className="oai:space-y-2">
-              <Label htmlFor="key-name">Name</Label>
-              <Input
-                id="key-name"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="e.g. editor-plugin"
-                autoFocus
-                autoComplete="off"
-                required
-              />
-            </div>
-            {create.isError ? (
-              <p role="alert" className="oai:text-sm oai:text-destructive">
-                {create.error.message}
-              </p>
-            ) : null}
-            <DialogFooter>
-              <Button type="submit" disabled={!name.trim() || create.isPending}>
-                {create.isPending ? 'Creating...' : 'Create key'}
-              </Button>
-            </DialogFooter>
-          </form>
-        )}
-      </DialogContent>
-    </Dialog>
+    <FormDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      form={form}
+      title="Create API key"
+      description="Name it after the client that will use it."
+      submitLabel="Create key"
+      pendingLabel="Creating..."
+      errorTitle="Could not create the key"
+      size="sm"
+    >
+      <TextField name="name" label="Name" placeholder="e.g. editor-plugin" autoComplete="off" />
+    </FormDialog>
   );
 }
 
+const searchValue = (key: Key) => [key.name, key.prefix, key.owner].join(' ');
+
+const SORT_OPTIONS: readonly DataListSortOption<Key>[] = [
+  { id: 'created', label: 'Newest', value: (key) => key.created_at, desc: true },
+  { id: 'name', label: 'Name', value: (key) => key.name },
+  { id: 'used', label: 'Recently used', value: (key) => key.last_used_at ?? 0, desc: true },
+];
+
 export function KeysPage() {
   return (
-    <AccessGate>
+    <AccessGate title="API keys">
       <KeysContent />
     </AccessGate>
   );
@@ -136,101 +115,85 @@ function KeysContent() {
   const revoke = useDeleteKey();
   const path = useAddonPath();
   const navigate = useNavigate();
+  const createButton = (
+    <Button onClick={() => setCreating(true)}>
+      <PlusIcon aria-hidden /> Create key
+    </Button>
+  );
 
   return (
-    <div className="oai:space-y-6">
-      <PageHeader
-        title="API keys"
-        description={
-          admin
-            ? 'Clients send a key as a bearer token to the OpenAI endpoint. Every key is listed here.'
-            : 'Clients send a key as a bearer token to the OpenAI endpoint. You see and manage your own keys.'
-        }
-        actions={
-          keys.data?.length ? (
-            <Button onClick={() => setCreating(true)}>
-              <PlusIcon aria-hidden /> Create key
-            </Button>
-          ) : null
-        }
-      />
-      <QuotaSummary />
-      {keys.isError ? (
-        <QueryErrorAlert
-          title="Could not load the keys"
-          error={keys.error}
-          onRetry={() => void keys.refetch()}
-        />
-      ) : keys.isPending ? (
-        <Skeleton className="oai:h-32 oai:w-full" />
-      ) : keys.data.length === 0 ? (
-        <EmptyState
-          icon={<KeyRoundIcon />}
-          title="No API keys yet"
-          description="Create a key to let a client call the endpoint."
-          action={
-            <Button onClick={() => setCreating(true)}>
-              <PlusIcon aria-hidden /> Create key
-            </Button>
-          }
-        />
-      ) : (
-        <div className="oai:overflow-hidden oai:rounded-lg oai:border oai:bg-card">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead>Key</TableHead>
-                {admin ? <TableHead>Owner</TableHead> : null}
-                <TableHead>Created</TableHead>
-                <TableHead>Last used</TableHead>
-                <TableHead className="oai:w-10">
-                  <span className="oai:sr-only">Actions</span>
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {keys.data.map((key) => (
-                <TableRow key={key.id}>
-                  <TableCell className="oai:font-medium">{key.name}</TableCell>
-                  <TableCell>
-                    <code className="oai:font-mono oai:text-xs oai:text-muted-foreground">{key.prefix}...</code>
-                  </TableCell>
-                  {admin ? (
-                    <TableCell className={key.owner ? undefined : 'oai:text-muted-foreground'}>
-                      {key.owner || 'admin-managed'}
-                    </TableCell>
-                  ) : null}
-                  <TableCell className="oai:text-muted-foreground">
-                    <time dateTime={new Date(key.created_at).toISOString()} title={formatTime(key.created_at)}>
-                      {formatRelative(key.created_at)}
-                    </time>
-                  </TableCell>
-                  <TableCell className="oai:text-muted-foreground">
-                    <span title={formatTime(key.last_used_at)}>{formatRelative(key.last_used_at)}</span>
-                  </TableCell>
-                  <TableCell className="oai:text-right">
-                    <RowMenu label={`Actions for ${key.name}`}>
-                        <DropdownMenuItem
-                          onSelect={() =>
-                            void navigate(
-                              `${path('usage')}?${new URLSearchParams({ api_key_id: key.id, group_by: 'model' })}`,
-                            )
-                          }
-                        >
-                          <ActivityIcon aria-hidden /> View usage
-                        </DropdownMenuItem>
-                        <DropdownMenuItem variant="destructive" onSelect={() => setRevoking(key)}>
-                          <Trash2Icon aria-hidden /> Revoke
-                        </DropdownMenuItem>
-                      </RowMenu>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
-      )}
+    <Page
+      title="API keys"
+      description={
+        admin
+          ? 'Clients send a key as a bearer token to the OpenAI endpoint. Every key is listed here.'
+          : 'Clients send a key as a bearer token to the OpenAI endpoint. You see and manage your own keys.'
+      }
+      meta={<QuotaSummary />}
+      actions={keys.data?.length ? createButton : null}
+    >
+      <QueryState query={keys} errorTitle="Could not load the keys" skeleton="list">
+        {(data) => (
+          <DataList
+            label="API keys"
+            noun="key"
+            data={data}
+            getRowId={(key) => key.id}
+            searchValue={searchValue}
+            searchPlaceholder="Search keys"
+            sortOptions={SORT_OPTIONS}
+            emptyState={
+              <EmptyState
+                icon={<KeyRoundIcon />}
+                title="No API keys yet"
+                description="Create a key to let a client call the endpoint."
+                actions={createButton}
+              />
+            }
+            renderItem={(key) => (
+              <Item data-testid={`key-${key.id}`}>
+                <ItemContent>
+                  <ItemTitle>
+                    {key.name}
+                    <code className="oai:font-mono oai:text-xs oai:font-normal oai:text-muted-foreground">
+                      {key.prefix}...
+                    </code>
+                  </ItemTitle>
+                  <MetaList size="xs">
+                    {admin ? (
+                      <span>
+                        Owner: <span>{key.owner || 'admin-managed'}</span>
+                      </span>
+                    ) : null}
+                    <span>
+                      Created <RelativeTime value={key.created_at} />
+                    </span>
+                    <span>
+                      Last used <RelativeTime value={key.last_used_at} fallback="never" />
+                    </span>
+                  </MetaList>
+                </ItemContent>
+                <ItemActions>
+                  <RowMenu label={`Actions for ${key.name}`}>
+                    <DropdownMenuItem
+                      onSelect={() =>
+                        void navigate(
+                          `${path('usage')}?${new URLSearchParams({ api_key_id: key.id, group_by: 'model' })}`,
+                        )
+                      }
+                    >
+                      <ActivityIcon aria-hidden /> View usage
+                    </DropdownMenuItem>
+                    <DropdownMenuItem variant="destructive" onSelect={() => setRevoking(key)}>
+                      <Trash2Icon aria-hidden /> Revoke
+                    </DropdownMenuItem>
+                  </RowMenu>
+                </ItemActions>
+              </Item>
+            )}
+          />
+        )}
+      </QueryState>
 
       <CreateKeyDialog open={creating} onOpenChange={setCreating} />
       <ConfirmDialog
@@ -238,11 +201,12 @@ function KeysContent() {
         onOpenChange={(open) => !open && setRevoking(null)}
         title={`Revoke ${revoking?.name ?? 'key'}?`}
         description="Clients using this key stop working immediately."
-        confirmLabel="Revoke"
+        confirmLabel="Revoke key"
+        pendingLabel="Revoking..."
         destructive
         pending={revoke.isPending}
         onConfirm={() => revoking && revoke.mutate(revoking, { onSettled: () => setRevoking(null) })}
       />
-    </div>
+    </Page>
   );
 }

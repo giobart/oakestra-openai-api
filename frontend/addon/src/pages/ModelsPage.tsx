@@ -6,17 +6,17 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   EmptyState,
-  PageHeader,
-  QueryErrorAlert,
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemTitle,
+  Page,
+  plural,
+  QueryState,
   RowMenu,
-  Skeleton,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
 } from '@oakestra/ui';
+import { DataList, type DataListSortOption } from '@oakestra/ui/data-table';
 import { BoxIcon, GpuIcon, MemoryStickIcon, PencilIcon, PlusIcon, Trash2Icon } from 'lucide-react';
 import { useState } from 'react';
 
@@ -27,13 +27,11 @@ import { CatalogDialog } from './CatalogDialog';
 import { ModelDialog } from './ModelDialog';
 import { capabilitiesOf } from './playground/decision';
 
-const surface = 'oai:overflow-hidden oai:rounded-lg oai:border oai:bg-card';
-
 function Resources({ model }: { model: Model }) {
   return (
-    <span className="oai:inline-flex oai:items-center oai:gap-3 oai:whitespace-nowrap oai:tabular-nums">
+    <span className="oai:inline-flex oai:items-center oai:gap-3 oai:whitespace-nowrap oai:text-sm oai:tabular-nums">
       <span className="oai:inline-flex oai:items-center oai:gap-1" title="Memory">
-        <MemoryStickIcon aria-hidden className="oai:size-3.5 oai:text-muted-foreground" />
+        <MemoryStickIcon aria-hidden className="oai:size-4 oai:text-muted-foreground" />
         {formatMb(model.memory_mb)}
       </span>
       <span
@@ -44,7 +42,7 @@ function Resources({ model }: { model: Model }) {
         }
         title="GPUs"
       >
-        <GpuIcon aria-hidden className="oai:size-3.5 oai:text-muted-foreground" />
+        <GpuIcon aria-hidden className="oai:size-4 oai:text-muted-foreground" />
         {model.vgpus > 0 ? `${model.vgpus} GPU` : 'No GPU'}
       </span>
     </span>
@@ -57,17 +55,13 @@ const CAPABILITY_LABELS = {
   embeddings: 'Embeddings',
 } as const;
 
-function Capabilities({ model }: { model: Model }) {
-  return (
-    <span className="oai:flex oai:flex-wrap oai:gap-1">
-      {capabilitiesOf(model).map((capability) => (
-        <Badge key={capability} variant="outline">
-          {CAPABILITY_LABELS[capability]}
-        </Badge>
-      ))}
-    </span>
-  );
-}
+const searchValue = (model: Model) =>
+  [model.name, model.reference, ...capabilitiesOf(model)].join(' ');
+
+const SORT_OPTIONS: readonly DataListSortOption<Model>[] = [
+  { id: 'name', label: 'Name', value: (model) => model.name },
+  { id: 'memory', label: 'Most memory', value: (model) => model.memory_mb, desc: true },
+];
 
 export function ModelsPage() {
   const models = useModels();
@@ -97,124 +91,97 @@ export function ModelsPage() {
   );
 
   return (
-    <div className="oai:space-y-6">
-      <PageHeader
-        title="Models"
-        description="LLMs that can be placed on worker nodes and served through the endpoint."
-        actions={admin && models.data?.length ? addButton : null}
-      />
-      {models.isError ? (
-        <QueryErrorAlert
-          title="Could not load the models"
-          error={models.error}
-          onRetry={() => void models.refetch()}
-        />
-      ) : models.isPending ? (
-        <div className={`${surface} oai:space-y-3 oai:p-4`} aria-busy>
-          <Skeleton className="oai:h-6 oai:w-1/3" />
-          <Skeleton className="oai:h-6 oai:w-full" />
-          <Skeleton className="oai:h-6 oai:w-full" />
-        </div>
-      ) : models.data.length === 0 ? (
-        <EmptyState
-          className="oai:rounded-lg oai:border oai:border-dashed"
-          icon={<BoxIcon />}
-          title="No models yet"
-          description={
-            admin
-              ? 'A model is a ModelPack reference plus the engine that serves it. Add one, then place it on a node on the Placement page.'
-              : 'An admin has not added any models yet.'
-          }
-          action={admin ? addButton : undefined}
-        />
-      ) : (
-        <div className={surface}>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead className="oai:pl-4">Name</TableHead>
-                <TableHead>Serves</TableHead>
-                <TableHead>Reference</TableHead>
-                <TableHead>Resources</TableHead>
-                <TableHead className="oai:text-right">Deployments</TableHead>
-                {admin ? (
-                  <TableHead className="oai:w-12">
-                    <span className="oai:sr-only">Actions</span>
-                  </TableHead>
-                ) : null}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {models.data.map((model) => {
-                const count = deploymentCount(model);
-                return (
-                  <TableRow key={model.id}>
-                    <TableCell className="oai:pl-4">
-                      <span className="oai:flex oai:items-center oai:gap-2">
-                        <span className="oai:font-medium">{model.name}</span>
-                        {model.auto ? (
-                          <Badge
-                            variant="secondary"
-                            title='The scheduler may pick this model for "model": "auto"'
-                          >
-                            auto
-                          </Badge>
-                        ) : null}
-                      </span>
-                    </TableCell>
-                    <TableCell>
-                      <Capabilities model={model} />
-                    </TableCell>
-                    <TableCell>
-                      <span className="oai:flex oai:max-w-80 oai:items-center oai:gap-1">
-                        <code
-                          className="oai:min-w-0 oai:truncate oai:font-mono oai:text-xs oai:text-muted-foreground"
-                          title={model.reference}
+    <Page
+      title="Models"
+      description="LLMs that can be placed on worker nodes and served through the endpoint."
+      actions={admin && models.data?.length ? addButton : null}
+    >
+      <QueryState query={models} errorTitle="Could not load the models" skeleton="list">
+        {(data) => (
+          <DataList
+            label="Models"
+            noun="model"
+            data={data}
+            getRowId={(model) => model.id}
+            searchValue={searchValue}
+            searchPlaceholder="Search models"
+            sortOptions={SORT_OPTIONS}
+            emptyState={
+              <EmptyState
+                icon={<BoxIcon />}
+                title="No models yet"
+                description={
+                  admin
+                    ? 'A model is a ModelPack reference plus the engine that serves it. Add one, then place it on a node on the Placement page.'
+                    : 'An admin has not added any models yet.'
+                }
+                actions={admin ? addButton : undefined}
+              />
+            }
+            renderItem={(model) => {
+              const count = deploymentCount(model);
+              return (
+                <Item data-testid={`model-${model.name}`} className="oai:flex-wrap">
+                  <ItemContent className="oai:min-w-48">
+                    <ItemTitle>
+                      {model.name}
+                      {model.auto ? (
+                        <Badge
+                          variant="secondary"
+                          title='The scheduler may pick this model for "model": "auto"'
                         >
-                          {model.reference}
-                        </code>
-                        <CopyButton
-                          value={model.reference}
-                          label={`Copy the reference of ${model.name}`}
-                          size="icon-xs"
-                          className="oai:shrink-0"
-                        />
-                      </span>
-                    </TableCell>
-                    <TableCell>
-                      <Resources model={model} />
-                    </TableCell>
-                    <TableCell
+                          auto
+                        </Badge>
+                      ) : null}
+                      {capabilitiesOf(model).map((capability) => (
+                        <Badge key={capability} variant="outline">
+                          {CAPABILITY_LABELS[capability]}
+                        </Badge>
+                      ))}
+                    </ItemTitle>
+                    <ItemDescription className="oai:flex oai:min-w-0 oai:items-center oai:gap-1">
+                      <code className="oai:min-w-0 oai:truncate oai:font-mono" title={model.reference}>
+                        {model.reference}
+                      </code>
+                      <CopyButton
+                        value={model.reference}
+                        label={`Copy the reference of ${model.name}`}
+                        size="icon-xs"
+                        className="oai:relative oai:z-10 oai:shrink-0"
+                      />
+                    </ItemDescription>
+                  </ItemContent>
+                  <ItemActions className="oai:gap-4">
+                    <Resources model={model} />
+                    <span
                       className={
                         count
-                          ? 'oai:text-right oai:tabular-nums'
-                          : 'oai:text-right oai:tabular-nums oai:text-muted-foreground'
+                          ? 'oai:w-28 oai:text-right oai:text-sm oai:tabular-nums'
+                          : 'oai:w-28 oai:text-right oai:text-sm oai:tabular-nums oai:text-muted-foreground'
                       }
                     >
-                      {count ?? '-'}
-                    </TableCell>
+                      {count === undefined ? '-' : plural(count, 'deployment')}
+                    </span>
                     {admin ? (
-                      <TableCell className="oai:pr-2 oai:text-right">
-                        <RowMenu label={`Actions for ${model.name}`}>
-                          <DropdownMenuItem onSelect={() => setEditing(model)}>
-                            <PencilIcon aria-hidden />
-                            Edit
-                          </DropdownMenuItem>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(model)}>
-                            <Trash2Icon aria-hidden />
-                            Delete
-                          </DropdownMenuItem>
-                        </RowMenu>
-                      </TableCell>
+                      <RowMenu label={`Actions for ${model.name}`}>
+                        <DropdownMenuItem onSelect={() => setEditing(model)}>
+                          <PencilIcon aria-hidden />
+                          Edit
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(model)}>
+                          <Trash2Icon aria-hidden />
+                          Delete
+                        </DropdownMenuItem>
+                      </RowMenu>
                     ) : null}
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </div>
-      )}
+                  </ItemActions>
+                </Item>
+              );
+            }}
+          />
+        )}
+      </QueryState>
 
       {picking ? (
         <CatalogDialog
@@ -240,11 +207,12 @@ export function ModelsPage() {
         onOpenChange={(open) => !open && setDeleting(null)}
         title={`Delete ${deleting?.name ?? 'model'}?`}
         description={deleteDescription}
-        confirmLabel="Delete"
+        confirmLabel="Delete model"
+        pendingLabel="Deleting..."
         destructive
         pending={remove.isPending}
         onConfirm={() => deleting && remove.mutate(deleting, { onSettled: () => setDeleting(null) })}
       />
-    </div>
+    </Page>
   );
 }

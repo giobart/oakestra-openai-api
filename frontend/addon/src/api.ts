@@ -1,11 +1,11 @@
-import { addonQueryKey, useAddonApi, useNotify, type AddonApi } from '@oakestra/dashboard-sdk';
 import {
-  keepPreviousData,
-  type QueryClient,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query';
+  addonQueryKey,
+  useAddonClient,
+  useAddonMutation,
+  useNotify,
+  type AddonClient,
+} from '@oakestra/dashboard-sdk';
+import { keepPreviousData, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { ADDON_ID } from 'virtual:oakestra-addon';
 
@@ -36,144 +36,139 @@ import type {
   UsageReport,
 } from './types';
 
-/** A failed backend call. `message` is the backend's own text and safe to show as it is. */
-export class BackendError extends Error {
-  readonly status: number;
-  readonly code: string;
-  /** Structured context, such as `reason` from an inspection or `reference` from validation. */
-  readonly details: Record<string, unknown>;
-
-  constructor(status: number, code: string, message: string, details: Record<string, unknown> = {}) {
-    super(message);
-    this.details = details;
-    this.name = 'BackendError';
-    this.status = status;
-    this.code = code;
-  }
+/**
+ * The parts of the client's `ApiError` read here. The class lives in `@oakestra/api`, which an
+ * addon may only import types from, so failures are recognised by shape like the SDK does.
+ */
+interface BackendFailure extends Error {
+  name: 'ApiError';
+  status: number;
+  body?: unknown;
 }
 
-async function errorFrom(response: Response): Promise<BackendError> {
-  let body: ErrorBody = {};
-  try {
-    body = (await response.json()) as ErrorBody;
-  } catch {
-    // nginx answers 502 and 504 with HTML while the backend is down; the status says enough.
-  }
-  return new BackendError(
-    response.status,
-    body.error?.code ?? 'unknown',
-    body.error?.message || `The backend answered with HTTP ${response.status}.`,
-    body.error?.details,
+export function isBackendFailure(error: unknown): error is BackendFailure {
+  return (
+    error instanceof Error &&
+    error.name === 'ApiError' &&
+    typeof (error as { status?: unknown }).status === 'number'
   );
 }
 
 /**
- * Sends a call and turns every failure into a BackendError, except an abort, which the caller
- * started and expects back as it is. Gateway errors have `error.message` like the admin envelope,
- * so errorFrom handles both.
+ * The backend answers errors as `{error: {code, message, details}}`. The client reads the
+ * message from it but not the code or the details, so these read them from the kept body.
  */
-async function send(api: AddonApi, path: string, init: RequestInit = {}): Promise<Response> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (init.body !== undefined) headers['Content-Type'] = 'application/json';
-  let response: Response;
-  try {
-    response = await api.fetch(path, { ...init, headers });
-  } catch (error) {
-    if (init.signal?.aborted) throw error;
-    throw new BackendError(0, 'network', 'The OpenAI API backend is not reachable.');
+function envelope(error: unknown): ErrorBody['error'] {
+  if (!isBackendFailure(error)) return undefined;
+  const body = error.body as ErrorBody | null | undefined;
+  return typeof body === 'object' && body !== null ? body.error : undefined;
+}
+
+/** The backend's machine-readable code, such as `insufficient_quota`. */
+export const errorCode = (error: unknown): string | undefined => envelope(error)?.code;
+
+/** Structured context, such as `reason` from an inspection or a field map from validation. */
+export const errorDetails = (error: unknown): Record<string, unknown> =>
+  envelope(error)?.details ?? {};
+
+/** A failed save whose `details` name the fields they belong to, which forms put on the field. */
+class FieldFailure extends Error {
+  readonly status: number;
+  readonly fieldErrors: Record<string, string>;
+  constructor(cause: BackendFailure, fieldErrors: Record<string, string>) {
+    super(cause.message, { cause });
+    this.name = 'FieldFailure';
+    this.status = cause.status;
+    this.fieldErrors = fieldErrors;
   }
-  if (!response.ok) throw await errorFrom(response);
-  return response;
 }
 
-async function request<T>(api: AddonApi, path: string, init: RequestInit = {}): Promise<T> {
-  const text = await (await send(api, path, init)).text();
-  return (text ? JSON.parse(text) : undefined) as T;
+/**
+ * The same error with the string entries of its `details` as `fieldErrors`, so a form puts each
+ * validation message on its field. Anything else passes through unchanged.
+ */
+export function withFieldErrors(error: unknown): unknown {
+  if (!isBackendFailure(error)) return error;
+  const fields = Object.entries(errorDetails(error)).filter(
+    (entry): entry is [string, string] => typeof entry[1] === 'string',
+  );
+  return fields.length === 0 ? error : new FieldFailure(error, Object.fromEntries(fields));
 }
 
-const jsonBody = (method: string, body: unknown): RequestInit => ({
-  method,
-  body: JSON.stringify(body),
-});
-
-/** The typed backend calls, bound to one addon API client. */
-export function createClient(api: AddonApi) {
+/** The typed backend calls, bound to the addon's client. */
+export function createClient(client: AddonClient) {
+  const id = encodeURIComponent;
   return {
-    me: (signal?: AbortSignal) => request<Me>(api, '/v1/me', { signal }),
-    overview: (signal?: AbortSignal) => request<Overview>(api, '/v1/overview', { signal }),
+    me: (signal?: AbortSignal) => client.get<Me>('/v1/me', { signal }),
+    overview: (signal?: AbortSignal) => client.get<Overview>('/v1/overview', { signal }),
     models: (signal?: AbortSignal) =>
-      request<{ models: Model[] }>(api, '/v1/models', { signal }).then((r) => r.models),
+      client.get<{ models: Model[] }>('/v1/models', { signal }).then((r) => r.models),
     catalog: (signal?: AbortSignal) =>
-      request<{ models: CatalogModel[] }>(api, '/v1/catalog', { signal }).then((r) => r.models),
-    createModel: (input: ModelInput) =>
-      request<Model>(api, '/v1/models', jsonBody('POST', input)),
+      client.get<{ models: CatalogModel[] }>('/v1/catalog', { signal }).then((r) => r.models),
+    createModel: (input: ModelInput) => client.post<Model>('/v1/models', { body: input }),
     inspectModel: (reference: string, signal?: AbortSignal) =>
-      request<ModelInspection>(api, '/v1/models/inspect', {
-        ...jsonBody('POST', { reference }),
-        signal,
-      }),
-    updateModel: (id: string, input: Partial<ModelInput>) =>
-      request<Model>(api, `/v1/models/${encodeURIComponent(id)}`, jsonBody('PATCH', input)),
-    deleteModel: (id: string) =>
-      request<void>(api, `/v1/models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-    nodes: (signal?: AbortSignal) => request<NodesResponse>(api, '/v1/nodes', { signal }),
+      client.post<ModelInspection>('/v1/models/inspect', { body: { reference }, signal }),
+    updateModel: (modelId: string, input: Partial<ModelInput>) =>
+      client.patch<Model>(`/v1/models/${id(modelId)}`, { body: input }),
+    deleteModel: (modelId: string) => client.delete<void>(`/v1/models/${id(modelId)}`),
+    nodes: (signal?: AbortSignal) => client.get<NodesResponse>('/v1/nodes', { signal }),
     deployments: (signal?: AbortSignal) =>
-      request<{ deployments: Deployment[] }>(api, '/v1/deployments', { signal }).then(
-        (r) => r.deployments,
-      ),
+      client
+        .get<{ deployments: Deployment[] }>('/v1/deployments', { signal })
+        .then((r) => r.deployments),
     createDeployment: (input: { model_id: string; cluster: string; node: string }) =>
-      request<Deployment>(api, '/v1/deployments', jsonBody('POST', input)),
-    deleteDeployment: (id: string) =>
-      request<void>(api, `/v1/deployments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-    retryDeployment: (id: string) =>
-      request<void>(api, `/v1/deployments/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+      client.post<Deployment>('/v1/deployments', { body: input }),
+    deleteDeployment: (deploymentId: string) =>
+      client.delete<void>(`/v1/deployments/${id(deploymentId)}`),
+    retryDeployment: (deploymentId: string) =>
+      client.post<void>(`/v1/deployments/${id(deploymentId)}/retry`),
     keys: (signal?: AbortSignal) =>
-      request<{ keys: Key[] }>(api, '/v1/keys', { signal }).then((r) => r.keys),
-    createKey: (name: string) => request<CreatedKey>(api, '/v1/keys', jsonBody('POST', { name })),
-    deleteKey: (id: string) =>
-      request<void>(api, `/v1/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-    settings: (signal?: AbortSignal) => request<Settings>(api, '/v1/settings', { signal }),
+      client.get<{ keys: Key[] }>('/v1/keys', { signal }).then((r) => r.keys),
+    createKey: (name: string) => client.post<CreatedKey>('/v1/keys', { body: { name } }),
+    deleteKey: (keyId: string) => client.delete<void>(`/v1/keys/${id(keyId)}`),
+    settings: (signal?: AbortSignal) => client.get<Settings>('/v1/settings', { signal }),
     saveSettings: (scheduler: Settings['scheduler']) =>
-      request<Settings>(api, '/v1/settings', jsonBody('PUT', { scheduler })),
-    access: (signal?: AbortSignal) => request<AccessSettings>(api, '/v1/access', { signal }),
+      client.put<Settings>('/v1/settings', { body: { scheduler } }),
+    access: (signal?: AbortSignal) => client.get<AccessSettings>('/v1/access', { signal }),
     saveAccess: (input: AccessSettingsInput) =>
-      request<AccessSettings>(api, '/v1/access', jsonBody('PUT', input)),
+      client.put<AccessSettings>('/v1/access', { body: input }),
     saveAccessUser: (username: string, input: AccessUserInput) =>
-      request<AccessUser>(
-        api,
-        `/v1/access/users/${encodeURIComponent(username)}`,
-        jsonBody('PUT', input),
-      ),
+      client.put<AccessUser>(`/v1/access/users/${id(username)}`, { body: input }),
     deleteAccessUser: (username: string) =>
-      request<void>(api, `/v1/access/users/${encodeURIComponent(username)}`, { method: 'DELETE' }),
+      client.delete<void>(`/v1/access/users/${id(username)}`),
     directory: (signal?: AbortSignal) =>
-      request<Directory>(api, '/v1/access/directory', { signal }),
-    // The raw response, so the playground can read a streamed answer as it arrives.
+      client.get<Directory>('/v1/access/directory', { signal }),
+    // The raw response, so the playground can read a streamed answer as it arrives. A non-2xx
+    // answer still rejects with an ApiError.
     chat: (body: ChatRequest, signal?: AbortSignal) =>
-      send(api, '/v1/playground/chat/completions', { ...jsonBody('POST', body), signal }),
+      client.stream('/v1/playground/chat/completions', {
+        method: 'POST',
+        body,
+        signal,
+        headers: { Accept: 'application/json' },
+      }),
     // vLLM's decision endpoint does not stream, so it is read as plain JSON.
     decide: (body: DecisionRequest, signal?: AbortSignal) =>
-      request<DecisionResponse>(api, '/v1/playground/systemone', {
-        ...jsonBody('POST', body),
+      client.post<DecisionResponse>('/v1/playground/systemone', { body, signal }),
+    usage: (filter: UsageFilter, signal?: AbortSignal) =>
+      client.get<UsageReport>('/v1/usage', {
+        // An empty api_key_id is left out by the client, which means every key.
+        query: { range: filter.range, group_by: filter.groupBy, api_key_id: filter.apiKeyId },
         signal,
       }),
-    usage: (filter: UsageFilter, signal?: AbortSignal) => {
-      const params = new URLSearchParams({ range: filter.range, group_by: filter.groupBy });
-      if (filter.apiKeyId) params.set('api_key_id', filter.apiKeyId);
-      return request<UsageReport>(api, `/v1/usage?${params}`, { signal });
-    },
   };
 }
 
 export type Client = ReturnType<typeof createClient>;
 
 export function useClient(): Client {
-  const api = useAddonApi();
-  return useMemo(() => createClient(api), [api]);
+  const client = useAddonClient();
+  return useMemo(() => createClient(client), [client]);
 }
 
 // The shell and all addons share one QueryClient, so the addon id keeps the keys apart.
 const key = (...parts: string[]) => addonQueryKey(ADDON_ID, ...parts);
+const keys = (...parts: string[]): QueryKey[] => parts.map((part) => key(part));
 
 const POLL_FAST_MS = 3_000;
 const POLL_SLOW_MS = 15_000;
@@ -318,121 +313,138 @@ export const useUsage = (filter: UsageFilter) => {
   });
 };
 
-const invalidate = (queryClient: QueryClient, parts: string[]) =>
-  Promise.all(parts.map((part) => queryClient.invalidateQueries({ queryKey: key(part) })));
-
-// A failed mutation is toasted by the shell's MutationCache with meta.errorMessage as the title.
-// Leave errorMessage out when the caller renders the failure itself, so it is not shown twice.
-function useApiMutation<V, R>(
-  run: (client: Client, variables: V) => Promise<R>,
-  options: {
-    errorMessage?: string;
-    invalidate: string[];
-    success?: (result: R, variables: V) => string;
-  },
-) {
+/** The dialog shows a failure next to the field it belongs to, so nothing is toasted. */
+export const useSaveModel = () => {
   const client = useClient();
-  const queryClient = useQueryClient();
-  const notify = useNotify();
-  return useMutation({
-    mutationFn: (variables: V) => run(client, variables),
-    meta: options.errorMessage ? { errorMessage: options.errorMessage } : { silent: true },
-    onSuccess: async (result, variables) => {
-      await invalidate(queryClient, options.invalidate);
-      if (options.success) notify.success(options.success(result, variables));
-    },
+  return useAddonMutation({
+    mutationFn: (v: { id?: string; input: ModelInput }) =>
+      (v.id ? client.updateModel(v.id, v.input) : client.createModel(v.input)).catch(
+        (error: unknown) => {
+          throw withFieldErrors(error);
+        },
+      ),
+    errorMessage: false,
+    invalidate: keys('models', 'overview'),
+    success: (model) => `Model ${model.name} saved`,
   });
-}
+};
 
-export const useSaveModel = () =>
-  useApiMutation(
-    (c, v: { id?: string; input: ModelInput }) =>
-      v.id ? c.updateModel(v.id, v.input) : c.createModel(v.input),
-    {
-      // The model dialog shows the failure next to the form it belongs to.
-      invalidate: ['models', 'overview'],
-      success: (model) => `Model ${model.name} saved`,
-    },
-  );
-
-export const useDeleteModel = () =>
-  useApiMutation((c, model: Model) => c.deleteModel(model.id), {
+export const useDeleteModel = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (model: Model) => client.deleteModel(model.id),
     errorMessage: 'Could not delete the model',
-    invalidate: ['models', 'overview'],
+    invalidate: keys('models', 'overview'),
     success: (_, model) => `Model ${model.name} deleted`,
   });
+};
 
-export const useCreateDeployment = () =>
-  useApiMutation(
-    (c, input: { model_id: string; cluster: string; node: string }) => c.createDeployment(input),
-    {
-      errorMessage: 'Could not deploy the model',
-      invalidate: ['deployments', 'overview'],
-      success: (d) => `Deploying ${d.model_name} to ${d.node}`,
-    },
-  );
+export const useCreateDeployment = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (input: { model_id: string; cluster: string; node: string }) =>
+      client.createDeployment(input),
+    errorMessage: 'Could not deploy the model',
+    invalidate: keys('deployments', 'overview'),
+    success: (d) => `Deploying ${d.model_name} to ${d.node}`,
+  });
+};
 
-export const useDeleteDeployment = () =>
-  useApiMutation((c, d: Deployment) => c.deleteDeployment(d.id), {
+export const useDeleteDeployment = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (d: Deployment) => client.deleteDeployment(d.id),
     errorMessage: 'Could not remove the deployment',
-    invalidate: ['deployments', 'overview'],
+    invalidate: keys('deployments', 'overview'),
     success: (_, d) => `Removing ${d.model_name} from ${d.node}`,
   });
+};
 
-export const useRetryDeployment = () =>
-  useApiMutation((c, d: Deployment) => c.retryDeployment(d.id), {
+export const useRetryDeployment = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (d: Deployment) => client.retryDeployment(d.id),
     errorMessage: 'Could not retry the deployment',
-    invalidate: ['deployments', 'overview'],
+    invalidate: keys('deployments', 'overview'),
   });
+};
 
-// The create dialog shows failures inline (it keeps the secret on screen), so it opts out of the
-// shell's error toast.
-export const useCreateKey = () =>
-  useApiMutation((c, name: string) => c.createKey(name), { invalidate: ['keys', 'overview'] });
+// The create dialog shows failures inline (it keeps the secret on screen), so nothing is toasted.
+export const useCreateKey = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (name: string) => client.createKey(name).catch((error: unknown) => {
+      throw withFieldErrors(error);
+    }),
+    errorMessage: false,
+    invalidate: keys('keys', 'overview'),
+  });
+};
 
-export const useDeleteKey = () =>
-  useApiMutation((c, k: Key) => c.deleteKey(k.id), {
+export const useDeleteKey = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (k: Key) => client.deleteKey(k.id),
     errorMessage: 'Could not revoke the key',
-    invalidate: ['keys', 'overview'],
+    invalidate: keys('keys', 'overview'),
     success: (_, k) => `Key ${k.name} revoked`,
   });
-
-export const useSaveSettings = () =>
-  useApiMutation((c, scheduler: Settings['scheduler']) => c.saveSettings(scheduler), {
-    errorMessage: 'Could not save the settings',
-    invalidate: ['settings', 'overview'],
-    success: () => 'Settings saved',
-  });
+};
 
 // Access changes alter /me (can_use, quota) and which keys are valid, so those refresh too.
-const ACCESS_INVALIDATE = ['access', 'me', 'keys', 'overview'];
+const ACCESS_INVALIDATE = keys('access', 'me', 'keys', 'overview');
 
-export const useSaveAccess = () =>
-  useApiMutation(
-    (c, v: AccessSettingsInput) => c.saveAccess(v),
-    {
-      errorMessage: 'Could not save the access settings',
-      invalidate: ACCESS_INVALIDATE,
-      success: (_, v) => (v.default_quota ? 'Default limit saved' : 'Access policy saved'),
+/** What the settings form changed: each part is sent only when it differs from the saved one. */
+export interface SettingsChange {
+  scheduler?: Settings['scheduler'];
+  access?: AccessSettingsInput;
+}
+
+/**
+ * Saves the settings form. Scheduler and access live behind two endpoints, so one save may send
+ * two requests; the form shows a failure of either, nothing is toasted.
+ */
+export const useSaveSettings = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: async (change: SettingsChange) => {
+      try {
+        if (change.scheduler) await client.saveSettings(change.scheduler);
+        if (change.access) await client.saveAccess(change.access);
+      } catch (error) {
+        throw withFieldErrors(error);
+      }
     },
-  );
+    errorMessage: false,
+    invalidate: [...keys('settings'), ...ACCESS_INVALIDATE],
+    success: 'Settings saved',
+  });
+};
 
-export const useSaveAccessUser = () =>
-  useApiMutation(
-    (c, v: { username: string; input: AccessUserInput }) => c.saveAccessUser(v.username, v.input),
-    {
-      errorMessage: 'Could not save the user',
-      invalidate: ACCESS_INVALIDATE,
-      success: (user) => `User ${user.username} saved`,
-    },
-  );
+/**
+ * One user's access row. The switch in the list toasts a failure; the limit dialog shows it
+ * itself and passes `false`.
+ */
+export const useSaveAccessUser = (errorMessage: string | false = 'Could not save the user') => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (v: { username: string; input: AccessUserInput }) =>
+      client.saveAccessUser(v.username, v.input),
+    errorMessage,
+    invalidate: ACCESS_INVALIDATE,
+    success: (user) => `User ${user.username} saved`,
+  });
+};
 
-export const useDeleteAccessUser = () =>
-  useApiMutation((c, username: string) => c.deleteAccessUser(username), {
+export const useDeleteAccessUser = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (username: string) => client.deleteAccessUser(username),
     errorMessage: 'Could not remove the user',
     invalidate: ACCESS_INVALIDATE,
     success: (_, username) => `User ${username} removed`,
   });
+};
 
 export interface SavedUser {
   username: string;
@@ -442,13 +454,14 @@ export interface SavedUser {
 
 /**
  * Saves several users at once and reports each outcome, so a dialog can keep the failures on
- * screen. One toast and one refetch for the batch instead of one per user.
+ * screen. One toast and one refetch for the batch instead of one per user, and none of either
+ * when nothing was saved.
  */
 export function useSaveAccessUsers() {
   const client = useClient();
-  const queryClient = useQueryClient();
   const notify = useNotify();
-  return useMutation({
+  const savedCount = (results: SavedUser[]) => results.filter((r) => r.error === null).length;
+  return useAddonMutation({
     mutationFn: async (entries: { username: string; input: AccessUserInput }[]) => {
       const results = await Promise.allSettled(
         entries.map((e) => client.saveAccessUser(e.username, e.input)),
@@ -467,12 +480,11 @@ export function useSaveAccessUsers() {
       });
     },
     // Failures are listed in the dialog, per user.
-    meta: { silent: true },
-    onSuccess: async (results) => {
-      const saved = results.filter((r) => r.error === null).length;
-      if (saved === 0) return;
-      await invalidate(queryClient, ACCESS_INVALIDATE);
-      notify.success(saved === 1 ? 'User saved' : `${saved} users saved`);
+    errorMessage: false,
+    invalidate: (results) => (savedCount(results) > 0 ? ACCESS_INVALIDATE : []),
+    onSuccess: (results) => {
+      const saved = savedCount(results);
+      if (saved > 0) notify.success(saved === 1 ? 'User saved' : `${saved} users saved`);
     },
   });
 }

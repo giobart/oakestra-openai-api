@@ -1,50 +1,6 @@
 import type { CatalogModel, Deployment, Key, Me, Model, Node, PullProgress, UsageReport } from '../src/types';
 
-export interface RecordedCall {
-  method: string;
-  path: string;
-  /** The query string, routes are matched without it. */
-  query: URLSearchParams;
-  body: unknown;
-}
-
-type Handler = (call: RecordedCall) => unknown;
-
-const json = (body: unknown, status = 200) =>
-  new Response(status === 204 ? null : JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-
-/**
- * A fake backend for `renderInHost({ addonFetch })`, routes keyed `METHOD /v1/path`. Unmocked
- * routes answer 404 in the backend's error envelope, so a page that calls more than a test
- * expects shows up as an error instead of hanging.
- */
-export function createBackend(routes: Record<string, Handler>) {
-  const calls: RecordedCall[] = [];
-  const addonFetch = async (request: Request): Promise<Response> => {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/^\/addon-assets\/[^/]+\/api/, '');
-    const text = request.method === 'GET' ? '' : await request.clone().text();
-    const call = {
-      method: request.method,
-      path,
-      query: url.searchParams,
-      body: text ? (JSON.parse(text) as unknown) : undefined,
-    };
-    calls.push(call);
-    const handler = routes[`${request.method} ${path}`];
-    if (!handler) {
-      return json({ error: { code: 'not_found', message: `no mock for ${request.method} ${path}` } }, 404);
-    }
-    const result = handler(call);
-    return result instanceof Response ? result : json(result);
-  };
-  return { addonFetch, calls };
-}
-
-export const created = (body: unknown) => json(body, 201);
+// Fixtures shared by the page tests; the backend itself is the SDK's createFakeBackend.
 
 const unlimited = { tokens: null, window: '30d', used: 0 } as const;
 

@@ -27,57 +27,48 @@ jobs:
       - run: make check
       - run: make vuln
 
-  # The addon UI links the dashboard's SDK and UI packages from source by the relative path
-  # ../../../dashboard-v2/packages/*, so both repositories are checked out side by side at the
-  # commit pinned in DASHBOARD_REF.
   addon:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # @oakestra/dashboard-sdk and @oakestra/ui come from GitHub Packages.
+      packages: read
+    defaults:
+      run:
+        working-directory: frontend/addon
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: oakestra-openai-api
-
-      - id: ref
-        run: echo "ref=$(cat oakestra-openai-api/DASHBOARD_REF)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@v7
-        with:
-          repository: oakestra/dashboard-v2
-          ref: ${{ steps.ref.outputs.ref }}
-          path: dashboard-v2
-          # A private dashboard repo needs a PAT with read access in DASHBOARD_REPO_TOKEN; the
-          # default token only covers this repo.
-          token: ${{ secrets.DASHBOARD_REPO_TOKEN || github.token }}
-
       - uses: pnpm/action-setup@v6
         with:
-          package_json_file: oakestra-openai-api/frontend/addon/package.json
+          package_json_file: frontend/addon/package.json
+      # registry-url makes setup-node write a user config that reads NODE_AUTH_TOKEN. pnpm
+      # ignores credentials in the repository's own .npmrc.
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: |
-            dashboard-v2/pnpm-lock.yaml
-            oakestra-openai-api/frontend/addon/pnpm-lock.yaml
-      - name: Install dashboard packages
-        working-directory: dashboard-v2
-        run: pnpm install --frozen-lockfile --filter "@oakestra/dashboard-sdk..." --filter "@oakestra/ui..."
-      - name: Addon checks
-        working-directory: oakestra-openai-api/frontend/addon
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm typecheck
-          pnpm test
-          pnpm build
+          cache-dependency-path: frontend/addon/pnpm-lock.yaml
+          registry-url: https://npm.pkg.github.com
+          scope: '@oakestra'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm build
 
-  # Manual only: brings up the dashboard dev stack (mock system manager and addons manager), then
-  # this repo's compose.yaml with the fake Oakestra, and runs deploy/smoke.sh. Both checkouts sit
-  # side by side because compose.yaml builds the UI from ../dashboard-v2.
+  # Manual only: brings up the dashboard dev stack (mock system manager and addons manager) at the
+  # commit pinned in DASHBOARD_REF, then this repo's compose.yaml with the fake Oakestra, and runs
+  # deploy/smoke.sh.
   smoke:
     if: github.event_name == 'workflow_dispatch'
     needs: [checks, addon]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -99,6 +90,8 @@ jobs:
         run: docker compose -f compose.dev.yml up -d --build
       - name: Start the addon stack
         working-directory: oakestra-openai-api
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: docker compose up -d --build
       - name: Smoke test
         working-directory: oakestra-openai-api
@@ -137,23 +130,10 @@ jobs:
           - image: oakestra-openai-api-addon-ui
             context: oakestra-openai-api/frontend/addon
             file: oakestra-openai-api/frontend/addon/Dockerfile
-            dashboard: true
     steps:
       - uses: actions/checkout@v7
         with:
           path: oakestra-openai-api
-
-      - id: ref
-        if: matrix.dashboard
-        run: echo "ref=$(cat oakestra-openai-api/DASHBOARD_REF)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@v7
-        if: matrix.dashboard
-        with:
-          repository: oakestra/dashboard-v2
-          ref: ${{ steps.ref.outputs.ref }}
-          path: dashboard-v2
-          token: ${{ secrets.DASHBOARD_REPO_TOKEN || github.token }}
 
       # No QEMU: the Go images cross-compile on the runner, and the UI build is static files.
       - uses: docker/setup-buildx-action@v4
@@ -184,7 +164,10 @@ jobs:
           target: ${{ matrix.target }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
-          build-contexts: ${{ matrix.dashboard && 'dashboard=dashboard-v2' || '' }}
+          # Only the UI image reads it (for @oakestra/* from GitHub Packages); the Go targets
+          # ignore the secret.
+          secrets: |
+            NODE_AUTH_TOKEN=${{ secrets.GITHUB_TOKEN }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' }}
           tags: ${{ steps.meta.outputs.tags }}

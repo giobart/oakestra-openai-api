@@ -3,7 +3,7 @@
 # be up:
 #
 #   (cd ../dashboard-v2 && docker compose -f compose.dev.yml up -d --build)
-#   docker compose up -d --build
+#   NODE_AUTH_TOKEN=$(gh auth token) docker compose up -d --build
 #   deploy/smoke.sh
 #
 # Logs in at the dashboard's mock system manager, places a model through the admin API, chats

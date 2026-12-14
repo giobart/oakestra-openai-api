@@ -1,33 +1,14 @@
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-  Button,
-  cn,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  Label,
-  plural,
-  Skeleton,
-  Textarea,
-} from '@oakestra/ui';
-import {
-  Command,
-  CommandEmpty,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from '@oakestra/ui/command';
-import { AlertCircleIcon, CheckIcon } from 'lucide-react';
-import { useId, useState } from 'react';
+import { cn, Field, FieldError, FieldLabel, plural, Skeleton } from '@oakestra/ui';
+import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from '@oakestra/ui/command';
+import { FormDialog, TextareaField, useSchemaForm } from '@oakestra/ui/form';
+import { CheckIcon } from 'lucide-react';
+import { useId, useMemo, useState } from 'react';
+import { useController, useFormContext, useWatch } from 'react-hook-form';
+import { z } from 'zod';
 
 import { type SavedUser, useSaveAccessUsers } from '../../api';
 import type { AccessSettings, Directory } from '../../types';
-import { LimitChoice, type LimitDraft, quotaOf } from './LimitChoice';
+import { draftOf, LimitFields, limitSchema, quotaOf } from './limit';
 import { defaultLimitText } from './model';
 
 const MAX_NAME = 128;
@@ -42,7 +23,46 @@ const splitNames = (text: string): string[] => [
   ),
 ];
 
-const EMPTY_DRAFT: LimitDraft = { mode: 'default', tokens: '' };
+
+/** The picker lists directory users; without the directory names are typed instead. */
+const schemaFor = (picker: boolean) =>
+  z
+    .object({ picked: z.array(z.string()), typed: z.string(), limit: limitSchema })
+    .superRefine((value, ctx) => {
+      if (picker) {
+        if (value.picked.length === 0) {
+          ctx.addIssue({ code: 'custom', path: ['picked'], message: 'Pick at least one user.' });
+        }
+        return;
+      }
+      const names = splitNames(value.typed);
+      if (names.length === 0) {
+        ctx.addIssue({ code: 'custom', path: ['typed'], message: 'Type at least one username.' });
+      } else if (names.some((n) => n.length > MAX_NAME)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['typed'],
+          message: `Names can be at most ${MAX_NAME} characters.`,
+        });
+      }
+    });
+
+/** The outcome of a submit that left failures, so the alert can say what was saved. */
+class PartialSave extends Error {
+  constructor(results: SavedUser[]) {
+    const failed = results.filter((r) => r.error !== null);
+    const saved = results.length - failed.length;
+    super(
+      [
+        ...failed.map((f) => `${f.username}: ${f.error}`),
+        saved > 0
+          ? `${plural(saved, 'other user')} saved. Submit again to retry the rest.`
+          : 'Nothing was saved. Submit again to retry.',
+      ].join('\n'),
+    );
+    this.name = 'PartialSave';
+  }
+}
 
 export function AddUsersDialog({
   open,
@@ -59,248 +79,190 @@ export function AddUsersDialog({
   admins: Set<string>;
   directoryPending: boolean;
 }) {
-  const id = useId();
   const save = useSaveAccessUsers();
-  const [selected, setSelected] = useState<string[]>([]);
-  const [typed, setTyped] = useState('');
-  const [draft, setDraft] = useState<LimitDraft>(EMPTY_DRAFT);
-  // The outcome of the last submit that left failures; empty otherwise.
-  const [outcome, setOutcome] = useState<SavedUser[]>([]);
-  const failed = outcome.filter((r) => r.error !== null);
-  const savedCount = outcome.length - failed.length;
-
+  const picker = directory?.available === true;
   // Under "everyone" a row grants nothing new; it only carries a limit.
   const grants = data.policy !== 'everyone';
-  const picker = directory?.available === true;
-  const stored = new Map(data.users.map((u) => [u.username, u]));
-  const names = picker ? selected : splitNames(typed);
-  const tooLong = names.filter((n) => n.length > MAX_NAME);
-  const quota = quotaOf(draft);
-  const ready = names.length > 0 && tooLong.length === 0 && quota !== null && !save.isPending;
+  const stored = useMemo(() => new Map(data.users.map((u) => [u.username, u])), [data.users]);
+  const [failedNames, setFailedNames] = useState<string[]>([]);
 
-  function close(next: boolean) {
-    if (save.isPending) return;
-    onOpenChange(next);
-    if (!next) {
-      setSelected([]);
-      setTyped('');
-      setDraft(EMPTY_DRAFT);
-      setOutcome([]);
-    }
-  }
+  const form = useSchemaForm({
+    schema: useMemo(() => schemaFor(picker), [picker]),
+    defaultValues: {
+      picked: [],
+      typed: '',
+      limit: draftOf(null, data.default_quota.tokens),
+    },
+    onSubmit: async (values) => {
+      setFailedNames([]);
+      const names = picker ? values.picked : splitNames(values.typed);
+      const quota = quotaOf(values.limit);
+      const results = await save.mutateAsync(
+        names.map((username) => ({
+          username,
+          input: { granted: grants || (stored.get(username)?.granted ?? false), ...quota },
+        })),
+      );
+      const left = results.filter((r) => r.error !== null).map((r) => r.username);
+      if (left.length > 0) {
+        // Keep only the failures selected, so a second submit retries just those.
+        form.setValue('picked', left);
+        form.setValue('typed', left.join('\n'));
+        setFailedNames(left);
+        throw new PartialSave(results);
+      }
+    },
+    onSaved: () => onOpenChange(false),
+  });
 
-  function toggle(name: string) {
-    setSelected((current) =>
-      current.includes(name) ? current.filter((n) => n !== name) : [...current, name],
-    );
-  }
-
-  /** Why a directory user cannot be picked, or null when they can. */
-  function blocked(name: string): string | null {
-    if (grants && admins.has(name)) return 'Already has access';
-    if (stored.has(name)) return 'Already listed';
-    return null;
-  }
-
+  const [picked, typed] = useWatch({ control: form.control, name: ['picked', 'typed'] });
+  const count = picker ? picked.length : splitNames(typed).length;
   const title = grants ? 'Add users' : 'Set user limits';
-  const description =
-    data.policy === 'granted'
-      ? 'The users you add can use the Playground and create API keys right away.'
-      : data.policy === 'admins'
-        ? 'Their access takes effect once the policy is Selected users. Their limit applies now.'
-        : 'Everyone already has access. Pick users to give them a limit of their own.';
   const submitLabel =
-    names.length === 0
+    count === 0
       ? title
       : grants
-        ? `Add ${plural(names.length, 'user')}`
-        : `Set limit for ${plural(names.length, 'user')}`;
+        ? `Add ${plural(count, 'user')}`
+        : `Set limit for ${plural(count, 'user')}`;
 
   return (
-    <Dialog open={open} onOpenChange={close}>
-      <DialogContent className="oai:sm:max-w-lg">
-        <form
-          className="oai:space-y-5"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!ready || !quota) return;
-            save.mutate(
-              names.map((username) => ({
-                username,
-                input: { granted: grants || (stored.get(username)?.granted ?? false), ...quota },
-              })),
-              {
-                onSuccess: (results) => {
-                  const failures = results.filter((r) => r.error !== null);
-                  if (failures.length === 0) {
-                    close(false);
-                    return;
-                  }
-                  // Keep only the failures selected, so a second submit retries just those.
-                  const left = failures.map((f) => f.username);
-                  setOutcome(results);
-                  setSelected(left);
-                  setTyped(left.join('\n'));
-                },
-              },
-            );
+    <FormDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) setFailedNames([]);
+        onOpenChange(next);
+      }}
+      form={form}
+      title={title}
+      description={
+        data.policy === 'granted'
+          ? 'The users you add can use the Playground and create API keys right away.'
+          : data.policy === 'admins'
+            ? 'Their access takes effect once the policy is Selected users. Their limit applies now.'
+            : 'Everyone already has access. Pick users to give them a limit of their own.'
+      }
+      submitLabel={submitLabel}
+      errorTitle={
+        failedNames.length === 1
+          ? `Could not save ${failedNames[0]}`
+          : `Could not save ${plural(failedNames.length, 'user')}`
+      }
+    >
+      {directoryPending ? (
+        <Field>
+          <FieldLabel>Users</FieldLabel>
+          <Skeleton className="oai:h-56 oai:w-full" />
+        </Field>
+      ) : picker ? (
+        <UserPicker
+          users={directory.users}
+          blocked={(name) => {
+            if (grants && admins.has(name)) return 'Already has access';
+            if (stored.has(name)) return 'Already listed';
+            return null;
           }}
-        >
-          <DialogHeader>
-            <DialogTitle>{title}</DialogTitle>
-            <DialogDescription>{description}</DialogDescription>
-          </DialogHeader>
+          admins={admins}
+        />
+      ) : (
+        <TextareaField
+          name="typed"
+          label="Usernames"
+          description="The user list is not available, so type dashboard usernames. Separate them with commas, spaces or new lines."
+          placeholder={'alice, bob\ncarol'}
+          rows={3}
+          autoComplete="off"
+          spellCheck={false}
+        />
+      )}
+      <LimitFields
+        defaultText={defaultLimitText(data.default_quota.tokens, data.default_quota.window, false)}
+        window={data.default_quota.window}
+      />
+    </FormDialog>
+  );
+}
 
-          <div className="oai:space-y-2">
-            {directoryPending ? (
-              <>
-                <Label>Users</Label>
-                <Skeleton className="oai:h-56 oai:w-full" />
-              </>
-            ) : picker ? (
-              <>
-                <div className="oai:flex oai:items-baseline oai:justify-between oai:gap-2">
-                  <Label id={`${id}-users`}>Users</Label>
+/** Several directory users, searchable, bound to `picked`. */
+function UserPicker({
+  users,
+  blocked,
+  admins,
+}: {
+  users: Directory['users'];
+  /** Why a user cannot be picked, or null when they can. */
+  blocked: (name: string) => string | null;
+  admins: Set<string>;
+}) {
+  const id = useId();
+  const { control } = useFormContext<{ picked: string[] }>();
+  const { field, fieldState } = useController({ name: 'picked', control });
+  const selected = field.value;
+  const toggle = (name: string) =>
+    field.onChange(
+      selected.includes(name) ? selected.filter((n) => n !== name) : [...selected, name],
+    );
+
+  return (
+    <Field data-invalid={fieldState.invalid || undefined}>
+      <div className="oai:flex oai:items-baseline oai:justify-between oai:gap-2">
+        <FieldLabel id={`${id}-users`}>Users</FieldLabel>
+        <span aria-live="polite" className="oai:text-xs oai:tabular-nums oai:text-muted-foreground">
+          {selected.length > 0 ? `${selected.length} selected` : null}
+        </span>
+      </div>
+      <Command
+        aria-labelledby={`${id}-users`}
+        className={cn(
+          'oai:rounded-md oai:border oai:bg-transparent',
+          fieldState.invalid && 'oai:border-destructive',
+        )}
+      >
+        <CommandInput placeholder="Search by name or role" />
+        <CommandList className="oai:max-h-60" aria-multiselectable="true">
+          <CommandEmpty>No dashboard user matches.</CommandEmpty>
+          {[...users]
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((u) => {
+              const reason = blocked(u.name);
+              const checked = selected.includes(u.name);
+              return (
+                <CommandItem
+                  key={u.name}
+                  value={u.name}
+                  keywords={u.roles}
+                  disabled={reason !== null}
+                  aria-checked={reason === null ? checked : undefined}
+                  onSelect={() => toggle(u.name)}
+                  className="oai:mx-1 oai:my-0.5 oai:gap-3 oai:py-2 oai:first:mt-1 oai:last:mb-1"
+                >
                   <span
-                    aria-live="polite"
-                    className="oai:text-xs oai:tabular-nums oai:text-muted-foreground"
+                    aria-hidden
+                    className={cn(
+                      'oai:flex oai:size-4 oai:shrink-0 oai:items-center oai:justify-center oai:rounded-sm oai:border oai:border-input',
+                      checked && 'oai:border-primary oai:bg-primary oai:text-primary-foreground',
+                    )}
                   >
-                    {selected.length > 0 ? `${selected.length} selected` : null}
+                    {checked ? <CheckIcon className="oai:size-3.5 oai:text-current" /> : null}
                   </span>
-                </div>
-                <Command
-                  aria-labelledby={`${id}-users`}
-                  className="oai:rounded-md oai:border oai:bg-transparent"
-                >
-                  <CommandInput placeholder="Search by name or role" />
-                  <CommandList className="oai:max-h-60" aria-multiselectable="true">
-                    <CommandEmpty>No dashboard user matches.</CommandEmpty>
-                    {[...directory.users]
-                      .sort((a, b) => a.name.localeCompare(b.name))
-                      .map((u) => {
-                        const reason = blocked(u.name);
-                        const checked = selected.includes(u.name);
-                        return (
-                          <CommandItem
-                            key={u.name}
-                            value={u.name}
-                            keywords={u.roles}
-                            disabled={reason !== null}
-                            aria-checked={reason === null ? checked : undefined}
-                            onSelect={() => toggle(u.name)}
-                            className="oai:mx-1 oai:my-0.5 oai:gap-3 oai:py-2 oai:first:mt-1 oai:last:mb-1"
-                          >
-                            <span
-                              aria-hidden
-                              className={cn(
-                                'oai:flex oai:size-4 oai:shrink-0 oai:items-center oai:justify-center oai:rounded-[4px] oai:border oai:border-input',
-                                checked && 'oai:border-primary oai:bg-primary oai:text-primary-foreground',
-                              )}
-                            >
-                              {checked ? <CheckIcon className="oai:size-3.5 oai:text-current" /> : null}
-                            </span>
-                            <span className="oai:min-w-0 oai:flex-1">
-                              <span className="oai:block oai:truncate">{u.name}</span>
-                              {u.roles.length > 0 ? (
-                                <span className="oai:block oai:truncate oai:text-xs oai:text-muted-foreground">
-                                  {u.roles.join(', ')}
-                                </span>
-                              ) : null}
-                            </span>
-                            {reason || admins.has(u.name) ? (
-                              <span className="oai:shrink-0 oai:text-xs oai:text-muted-foreground">
-                                {reason ?? 'Administrator'}
-                              </span>
-                            ) : null}
-                          </CommandItem>
-                        );
-                      })}
-                  </CommandList>
-                </Command>
-              </>
-            ) : (
-              <>
-                <Label htmlFor={`${id}-names`}>Usernames</Label>
-                <Textarea
-                  id={`${id}-names`}
-                  value={typed}
-                  onChange={(event) => setTyped(event.target.value)}
-                  placeholder={'alice, bob\ncarol'}
-                  rows={3}
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-describedby={`${id}-names-hint`}
-                  aria-invalid={tooLong.length > 0 || undefined}
-                  autoFocus
-                />
-                <p
-                  id={`${id}-names-hint`}
-                  className={cn(
-                    'oai:text-xs',
-                    tooLong.length > 0 ? 'oai:text-destructive' : 'oai:text-muted-foreground',
-                  )}
-                >
-                  {tooLong.length > 0
-                    ? `Names can be at most ${MAX_NAME} characters.`
-                    : names.length > 0
-                      ? `${plural(names.length, 'user')}: ${names.join(', ')}`
-                      : 'The user list is not available, so type dashboard usernames. Separate them with commas, spaces or new lines.'}
-                </p>
-              </>
-            )}
-          </div>
-
-          <div className="oai:space-y-2">
-            <Label id={`${id}-limit`}>Limit</Label>
-            <LimitChoice
-              label="Limit for the new users"
-              draft={draft}
-              onChange={setDraft}
-              defaultText={defaultLimitText(
-                data.default_quota.tokens,
-                data.default_quota.window,
-                false,
-              )}
-              window={data.default_quota.window}
-              disabled={save.isPending}
-            />
-          </div>
-
-          {failed.length > 0 ? (
-            <Alert variant="destructive">
-              <AlertCircleIcon aria-hidden />
-              <AlertTitle>
-                {failed.length === 1
-                  ? `Could not save ${failed[0]?.username}`
-                  : `Could not save ${failed.length} users`}
-              </AlertTitle>
-              <AlertDescription>
-                <ul className="oai:space-y-0.5">
-                  {failed.map((f) => (
-                    <li key={f.username}>
-                      <span className="oai:font-medium">{f.username}</span>: {f.error}
-                    </li>
-                  ))}
-                </ul>
-                <p className="oai:mt-1">
-                  {savedCount > 0
-                    ? `${plural(savedCount, 'other user')} saved. Submit again to retry the rest.`
-                    : 'Nothing was saved. Submit again to retry.'}
-                </p>
-              </AlertDescription>
-            </Alert>
-          ) : null}
-
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => close(false)} disabled={save.isPending}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!ready}>
-              {save.isPending ? 'Saving...' : submitLabel}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+                  <span className="oai:min-w-0 oai:flex-1">
+                    <span className="oai:block oai:truncate">{u.name}</span>
+                    {u.roles.length > 0 ? (
+                      <span className="oai:block oai:truncate oai:text-xs oai:text-muted-foreground">
+                        {u.roles.join(', ')}
+                      </span>
+                    ) : null}
+                  </span>
+                  {reason || admins.has(u.name) ? (
+                    <span className="oai:shrink-0 oai:text-xs oai:text-muted-foreground">
+                      {reason ?? 'Administrator'}
+                    </span>
+                  ) : null}
+                </CommandItem>
+              );
+            })}
+        </CommandList>
+      </Command>
+      {fieldState.error ? <FieldError>{fieldState.error.message}</FieldError> : null}
+    </Field>
   );
 }

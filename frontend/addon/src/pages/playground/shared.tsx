@@ -11,7 +11,7 @@ import {
 import { BoxIcon, ChevronDownIcon } from 'lucide-react';
 import { useMemo } from 'react';
 
-import { BackendError, useDeployments, useModels } from '../../api';
+import { errorCode, isBackendFailure, useDeployments, useModels } from '../../api';
 import { InputGroupButton } from '../../components/chat';
 import type { Capability } from '../../types';
 import { modelChoices } from './decision';
@@ -38,7 +38,7 @@ export const pickModel = (choices: readonly string[], selected: string): string 
 
 /** The gateway's quota message names the limit and window; the prefix says what happened. */
 export function describeError(err: unknown): string {
-  if (err instanceof BackendError && err.status === 429 && err.code === 'insufficient_quota') {
+  if (isBackendFailure(err) && err.status === 429 && errorCode(err) === 'insufficient_quota') {
     return `Your token quota is used up. ${err.message}`;
   }
   return err instanceof Error ? err.message : String(err);

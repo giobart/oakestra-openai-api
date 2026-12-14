@@ -5,9 +5,10 @@ import {
   Badge,
   Button,
   EmptyState,
-  PageHeader,
+  Page,
   plural,
   QueryErrorAlert,
+  sectionTitleClassName,
   Skeleton,
   TooltipProvider,
 } from '@oakestra/ui';
@@ -15,7 +16,6 @@ import {
   ArrowDownToLineIcon,
   CheckIcon,
   GripVerticalIcon,
-  LoaderCircleIcon,
   ServerIcon,
   TriangleAlertIcon,
 } from 'lucide-react';
@@ -69,7 +69,9 @@ const nodeKey = (node: Node) => `${node.cluster}/${node.name}`;
 // Width of the palette plus its margin, kept clear when the canvas fits its content.
 const PALETTE_INSET = 288;
 
-const FLOATING = 'oai:rounded-xl oai:border oai:bg-card oai:shadow-lg';
+// Floats over the canvas, so the hairline and the card surface have to set it apart: the
+// dashboard keeps shadows at xs.
+const FLOATING = 'oai:rounded-lg oai:border oai:bg-card oai:shadow-xs';
 
 /** The floating box with every model; its cards are what gets dragged onto the canvas. */
 function ModelPalette({
@@ -96,13 +98,13 @@ function ModelPalette({
     <aside
       aria-label="Models"
       className={`${FLOATING} oai:flex oai:max-h-[min(28rem,60vh)] oai:w-64 oai:flex-col oai:transition-[border-color,box-shadow] ${
-        target.over ? 'oai:border-primary oai:ring-4 oai:ring-primary/15' : returning ? 'oai:border-primary/50' : ''
+        target.over ? 'oai:border-primary oai:ring-2 oai:ring-primary/30' : returning ? 'oai:border-primary/50' : ''
       }`}
       {...target.handlers}
     >
       <header className="oai:border-b oai:px-4 oai:py-3">
         <div className="oai:flex oai:items-center oai:gap-2">
-          <h2 className="oai:text-sm oai:font-semibold">Models</h2>
+          <h2 className={sectionTitleClassName}>Models</h2>
           <Badge variant="secondary" className="oai:tabular-nums">
             {models.length}
           </Badge>
@@ -124,18 +126,18 @@ function ModelPalette({
                 <li
                   key={model.id}
                   data-testid={`model-${model.name}`}
-                  className={`oai:flex oai:items-center oai:gap-2.5 oai:rounded-lg oai:border oai:bg-background oai:py-2 oai:pr-2.5 oai:transition-[box-shadow,border-color,opacity] ${
-                    admin ? `oai:pl-2 ${GRAB} oai:hover:border-foreground/20 oai:hover:shadow-sm` : 'oai:pl-3'
+                  className={`oai:flex oai:items-center oai:gap-2.5 oai:rounded-md oai:border oai:bg-background oai:py-2 oai:pr-2.5 oai:transition-[border-color,opacity] ${
+                    admin ? `oai:pl-2 ${GRAB} oai:hover:border-foreground/20` : 'oai:pl-3'
                   } ${lifted ? 'oai:opacity-40' : ''}`}
                   {...dragProps(admin, model.name, () => onDragModel(model), onDragEnd)}
                 >
                   {admin ? (
-                    <GripVerticalIcon aria-hidden className="oai:-mx-0.5 oai:size-4 oai:shrink-0 oai:text-muted-foreground/60" />
+                    <GripVerticalIcon aria-hidden className="oai:-mx-0.5 oai:size-4 oai:shrink-0 oai:text-muted-foreground" />
                   ) : null}
                   <Swatch modelId={model.id} className="oai:size-3" />
                   <div className="oai:min-w-0 oai:flex-1">
                     <div className="oai:truncate oai:text-sm oai:leading-5 oai:font-medium">{model.name}</div>
-                    <div className="oai:truncate oai:font-mono oai:text-[11px] oai:leading-4 oai:text-muted-foreground">
+                    <div className="oai:truncate oai:font-mono oai:text-xs oai:text-muted-foreground">
                       {formatResources(model)}
                     </div>
                   </div>
@@ -241,13 +243,9 @@ function ApplyBar({
             <Button size="sm" variant="ghost" disabled={!pending || applying} onClick={onDiscard}>
               Discard
             </Button>
-            <Button size="sm" disabled={!pending || applying} onClick={onApply}>
-              {applying ? (
-                <LoaderCircleIcon aria-hidden className="oai:animate-spin" />
-              ) : (
-                <CheckIcon aria-hidden />
-              )}
-              {applying ? 'Applying' : 'Apply'}
+            <Button size="sm" disabled={!pending} loading={applying} onClick={onApply}>
+              <CheckIcon aria-hidden />
+              {applying ? 'Applying...' : 'Apply changes'}
             </Button>
           </span>
         </div>
@@ -256,7 +254,7 @@ function ApplyBar({
             role="alert"
             className={`${FLOATING} oai:mt-2 oai:flex oai:max-w-md oai:items-start oai:gap-2 oai:px-3 oai:py-2 oai:text-xs oai:text-muted-foreground`}
           >
-            <TriangleAlertIcon aria-hidden className="oai:mt-0.5 oai:size-3.5 oai:shrink-0 oai:text-warning" />
+            <TriangleAlertIcon aria-hidden className="oai:mt-0.5 oai:size-4 oai:shrink-0 oai:text-warning" />
             <span>
               {lingering.map((d) => d.model_name).join(', ')}{' '}
               {lingering.length === 1 ? 'is' : 'are'} still downloading. The node keeps downloading
@@ -290,6 +288,9 @@ export function PlacementPage() {
   // The data refreshes underneath the plan; entries that lost their subject are dropped.
   useEffect(() => {
     if (deploymentsQuery.data && modelsQuery.data && nodesQuery.data) {
+      // Refetches arrive from the server, which is the external system this effect follows; the
+      // plan is user state, so it is pruned rather than derived from the data.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setPlan((current) => prune(current, deployments, models, nodes));
     }
   }, [deployments, models, nodes, deploymentsQuery.data, modelsQuery.data, nodesQuery.data]);
@@ -378,11 +379,12 @@ export function PlacementPage() {
     // delay is longer than the shell's instant one because the board is dense with icon buttons
     // and tips would flicker on every pass of the pointer.
     <TooltipProvider delayDuration={300}>
-      <div className="oai:space-y-4">
-        <PageHeader
-          title="Placement"
-          description="Which model runs on which worker node. Changes are planned on the canvas and take effect when you apply them."
-        />
+      <Page
+        title="Placement"
+        description="Which model runs on which worker node. Changes are planned on the canvas and take effect when you apply them."
+        width="full"
+        fill
+      >
         {warnings.length > 0 ? (
           <Alert variant="warning">
             <TriangleAlertIcon aria-hidden />
@@ -407,11 +409,11 @@ export function PlacementPage() {
             onRetry={() => void nodesQuery.refetch()}
           />
         ) : nodesQuery.isPending ? (
-          <Skeleton className="oai:h-[32rem] oai:w-full oai:rounded-xl" />
+          <Skeleton className="oai:h-96 oai:w-full oai:rounded-lg" />
         ) : nodes.length === 0 ? (
           <EmptyState icon={<ServerIcon />} title="No worker nodes" description="Oakestra reported no nodes." />
         ) : (
-          <div className="oai:h-[calc(100dvh-15rem)] oai:min-h-[32rem] oai:overflow-hidden oai:rounded-xl oai:border oai:bg-muted/30">
+          <div className="oai:h-full oai:min-h-96 oai:overflow-hidden oai:rounded-lg oai:border oai:bg-muted/30">
             <BoardContext value={board}>
               <Canvas
                 label="Placement canvas"
@@ -479,7 +481,7 @@ export function PlacementPage() {
             </BoardContext>
           </div>
         )}
-      </div>
+      </Page>
     </TooltipProvider>
   );
 }
