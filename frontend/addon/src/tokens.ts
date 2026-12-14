@@ -5,7 +5,7 @@ const SUFFIX: Record<string, number> = { k: 1e3, m: 1e6, b: 1e9 };
 
 // Group separators people paste or type: commas, spaces (including the narrow no-break space
 // some locales print), underscores and apostrophes.
-const SEPARATORS = /[,\s  _']/g;
+const SEPARATORS = /[,\s\u00a0\u202f_']/g;
 
 /**
  * Reads a token amount the way people write one: "1000000", "1,000,000", "500k", "1.5M", "2m".
@@ -22,21 +22,11 @@ export function parseTokens(text: string): number | null {
   return Math.round(value);
 }
 
-// Fixed to en-US so the separators the input adds are always ones parseTokens strips.
+// Fixed to en-US so the separators a custom amount is shown with are always ones parseTokens strips.
 const grouped = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 
 /** 1000000 as "1,000,000". */
 export const groupTokens = (n: number): string => grouped.format(n);
-
-/**
- * The text an input should show while someone types: plain digits get thousands separators,
- * anything else (a shorthand in progress such as "1.5") is left exactly as typed.
- */
-export function formatTokensInput(text: string): string {
-  const digits = text.replace(SEPARATORS, '');
-  if (!/^\d+$/.test(digits)) return text;
-  return groupTokens(Number(digits));
-}
 
 const PER: Record<QuotaWindow, string> = { '1d': 'day', '7d': '7 days', '30d': '30 days' };
 const DAYS: Record<QuotaWindow, number> = { '1d': 1, '7d': 7, '30d': 30 };
@@ -56,11 +46,6 @@ export function limitHint(tokens: number, window: QuotaWindow): string {
   return `${formatCount(tokens)} tokens, about ${formatCount(tokens / days)} per day`;
 }
 
-/** The hint under a token input: what the amount means, or how to fix what was typed. */
-export function tokensHint(text: string, window: QuotaWindow): string {
-  const tokens = parseTokens(text);
-  if (tokens !== null) return limitHint(tokens, window);
-  return text.trim() === ''
-    ? 'Type an amount such as 500k or 1.5M.'
-    : 'Use a whole number, or a shorthand such as 500k or 1.5M.';
-}
+/** What a limit being edited means, or what to type while the custom amount is none (`NaN`). */
+export const tokensHint = (tokens: number, window: QuotaWindow): string =>
+  Number.isNaN(tokens) ? 'Type an amount such as 500k or 1.5M.' : limitHint(tokens, window);

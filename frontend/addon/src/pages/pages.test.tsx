@@ -1,4 +1,11 @@
-import { renderInHost } from '@oakestra/dashboard-sdk/testing';
+import {
+  createFakeBackend,
+  deferred,
+  json,
+  renderInHost,
+  type FakeBackend,
+  type FakeRoutes,
+} from '@oakestra/dashboard-sdk/testing';
 import { act, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useLocation } from 'react-router';
@@ -8,8 +15,6 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   adminMe,
   catalogEntry,
-  createBackend,
-  created,
   deployment,
   key,
   memberMe,
@@ -53,7 +58,9 @@ import { ModelsPage } from './ModelsPage';
 import { OverviewPage } from './OverviewPage';
 import { PlacementPage } from './PlacementPage';
 import { PlaygroundPage } from './PlaygroundPage';
-import { SettingsPage } from './SettingsPage';
+import { AccessPage } from './settings/AccessPage';
+import { LimitsPage } from './settings/LimitsPage';
+import { SchedulerPage } from './settings/SchedulerPage';
 import { UsagePage } from './UsagePage';
 
 const errorResponse = (status: number, code: string, message: string, details?: unknown) =>
@@ -62,12 +69,22 @@ const errorResponse = (status: number, code: string, message: string, details?: 
     headers: { 'Content-Type': 'application/json' },
   });
 
-const render = (ui: React.ReactElement, addonFetch: (r: Request) => Promise<Response>) =>
-  renderInHost(ui, { addon: { addonId: ADDON_ID }, addonFetch });
+const created = (body: unknown) => json(body, { status: 201 });
+
+// Pages call more than most tests declare (/v1/me, /v1/nodes); those get the 404 they would get
+// from an unmocked route, without a warning per request.
+const fakeBackend = (routes: FakeRoutes) => createFakeBackend(routes, { onUnmatched: 'silent' });
+
+/** The query of a recorded call, whose path keeps the query string as sent. */
+const queryOf = (call: { path: string }) => new URL(call.path, 'http://test').searchParams;
+const pathOf = (call: { path: string }) => call.path.split('?')[0];
+
+const render = (ui: React.ReactElement, backend: FakeBackend) =>
+  renderInHost(ui, { addon: { addonId: ADDON_ID }, backend });
 
 describe('OverviewPage', () => {
   it('shows the endpoint, a curl snippet and the counts', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/overview': () => ({
         public_url: 'https://llm.example.com/',
         version: '1.2.3',
@@ -78,15 +95,15 @@ describe('OverviewPage', () => {
         scheduler: 'least-loaded',
       }),
     });
-    render(<OverviewPage />, addonFetch);
+    render(<OverviewPage />, backend);
     expect(await screen.findByText('https://llm.example.com/v1')).toBeTruthy();
-    expect(screen.getByText('2 of 4')).toBeTruthy();
+    expect(screen.getByText('2/4')).toBeTruthy();
     expect(screen.getByText('least-loaded')).toBeTruthy();
     expect(screen.getByText(/llm\.example\.com\/v1\/chat\/completions/).textContent).toContain('"model": "auto"');
   });
 
   it('switches the snippet to the OpenAI SDKs', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/overview': () => ({
         public_url: 'https://llm.example.com/',
         version: '1.2.3',
@@ -97,7 +114,7 @@ describe('OverviewPage', () => {
         scheduler: 'least-inflight',
       }),
     });
-    render(<OverviewPage />, addonFetch);
+    render(<OverviewPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('tab', { name: 'Python' }));
     expect(screen.getByText(/base_url="https:\/\/llm\.example\.com\/v1"/)).toBeTruthy();
@@ -106,7 +123,7 @@ describe('OverviewPage', () => {
   });
 
   it('shows both decision APIs in their own card', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/overview': () => ({
         public_url: 'https://llm.example.com/',
         version: '1.2.3',
@@ -117,7 +134,7 @@ describe('OverviewPage', () => {
         scheduler: 'least-inflight',
       }),
     });
-    render(<OverviewPage />, addonFetch);
+    render(<OverviewPage />, backend);
     // Its own card with both decision APIs, not a tab next to the client tools.
     expect(await screen.findByText(/llm\.example\.com\/v1\/systemone/)).toBeTruthy();
     expect(screen.getByText(/"state"/)).toBeTruthy();
@@ -134,7 +151,7 @@ describe('OverviewPage', () => {
   });
 
   it('points a new admin at the first missing step', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => ({
         public_url: 'https://llm.example.com/',
@@ -146,7 +163,7 @@ describe('OverviewPage', () => {
         scheduler: 'least-inflight',
       }),
     });
-    render(<OverviewPage />, addonFetch);
+    render(<OverviewPage />, backend);
     expect(await screen.findByText('Add your first model')).toBeTruthy();
     expect(screen.getByRole('link', { name: /Go to Models/ })).toBeTruthy();
   });
@@ -154,27 +171,31 @@ describe('OverviewPage', () => {
 
 describe('ModelsPage', () => {
   it('lists models with their deployment count and creates one', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [deployment] }),
       'POST /v1/models': () => created(model),
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     expect(await screen.findByText('qwen-7b')).toBeTruthy();
     expect(screen.getByText('16 GB')).toBeTruthy();
-    await waitFor(() => expect(screen.getByRole('cell', { name: '1' })).toBeTruthy());
+    await waitFor(() => expect(within(screen.getByTestId('model-qwen-7b')).getByText('1 deployment')).toBeTruthy());
 
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
-    // The engine settings stay folded away when creating.
-    expect(screen.queryByLabelText('Extra engine arguments')).toBeNull();
+    // The engine settings stay folded away when creating (mounted but hidden, so out of the
+    // accessibility tree).
+    expect(screen.queryByRole('textbox', { name: 'Extra engine arguments' })).toBeNull();
 
     await user.click(screen.getByRole('button', { name: 'Create model' }));
     expect(screen.getByText('Enter a name.')).toBeTruthy();
     expect(screen.getByText('Enter the ModelPack reference.')).toBeTruthy();
     expect(backend.calls.some((c) => c.method === 'POST')).toBe(false);
+    // The form moves focus to the first invalid field a frame after the submit; typing before
+    // that would be cut off when it lands.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('Name')));
 
     await user.type(screen.getByLabelText('Name'), 'llama');
     await user.type(screen.getByLabelText('ModelPack reference'), 'reg/llama:1');
@@ -218,7 +239,7 @@ describe('ModelsPage', () => {
   };
 
   it('fills in a new model from its artifact and checks it against the nodes', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
@@ -229,7 +250,7 @@ describe('ModelsPage', () => {
       'POST /v1/models/inspect': () => inspection,
       'POST /v1/models': () => created(model),
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
@@ -240,8 +261,8 @@ describe('ModelsPage', () => {
     expect(within(details).getByText('29 GB weights')).toBeTruthy();
     expect(within(details).getByText('256k context')).toBeTruthy();
     expect(within(details).getByText('Thinking')).toBeTruthy();
-    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('qwen3-27b');
-    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('38');
+    expect(screen.getByLabelText<HTMLInputElement>('Name').value).toBe('qwen3-27b');
+    expect(screen.getByLabelText<HTMLInputElement>('Memory').value).toBe('38');
     expect(await screen.findByText(/Fits on spark\./)).toBeTruthy();
     // Applied already, so there is nothing to offer.
     expect(screen.queryByRole('button', { name: 'Use recommended' })).toBeNull();
@@ -263,7 +284,7 @@ describe('ModelsPage', () => {
   });
 
   it('keeps what the user typed and offers the recommendation instead', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
@@ -273,7 +294,7 @@ describe('ModelsPage', () => {
       }),
       'POST /v1/models/inspect': () => inspection,
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
@@ -282,19 +303,19 @@ describe('ModelsPage', () => {
     await user.type(screen.getByLabelText('ModelPack reference'), 'ghcr.io/org/qwen3-27b:v1');
 
     await screen.findByRole('status', { name: 'Model details' });
-    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('mine');
-    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('64');
+    expect(screen.getByLabelText<HTMLInputElement>('Name').value).toBe('mine');
+    expect(screen.getByLabelText<HTMLInputElement>('Memory').value).toBe('64');
     const warning = screen.getByText('No node can run this model').closest('[role="alert"]');
     expect(warning?.textContent).toMatch(/small has room for 14 GB\./);
     expect(warning?.textContent).toMatch(/cpu has no GPU\./);
 
     await user.click(screen.getByRole('button', { name: 'Use recommended' }));
-    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('38');
+    expect(screen.getByLabelText<HTMLInputElement>('Memory').value).toBe('38');
     expect(screen.queryByRole('button', { name: 'Use recommended' })).toBeNull();
   });
 
   it('says why a model cannot be read and leaves the form alone', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
@@ -305,22 +326,22 @@ describe('ModelsPage', () => {
           { status: 422, headers: { 'Content-Type': 'application/json' } },
         ),
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
     await user.type(screen.getByLabelText('ModelPack reference'), 'ghcr.io/org/x:v1');
     expect(await screen.findByText(/Could not read the model: .*does not exist or is private/)).toBeTruthy();
-    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('Memory').value).toBe('');
   });
 
   it('refuses the reserved name auto before calling the backend', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
@@ -334,20 +355,20 @@ describe('ModelsPage', () => {
 
   it('edits from the row menu, opening the engine section for a model with engine args', async () => {
     const tuned: Model = { ...model, engine_args: ['--max-model-len', '8192'] };
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [tuned] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
       'PATCH /v1/models/m1': () => tuned,
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Actions for qwen-7b' }));
     await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
 
-    const args = (await screen.findByLabelText('Extra engine arguments')) as HTMLTextAreaElement;
+    const args = (await screen.findByLabelText<HTMLTextAreaElement>('Extra engine arguments'));
     expect(args.value).toBe('--max-model-len\n8192');
-    const memory = screen.getByLabelText('Memory') as HTMLInputElement;
+    const memory = screen.getByLabelText<HTMLInputElement>('Memory');
     expect(memory.value).toBe('16');
 
     // Switching the unit converts the amount instead of reinterpreting it.
@@ -365,14 +386,14 @@ describe('ModelsPage', () => {
   });
 
   it('serves decisions with prefix caching and warns about an old engine image', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [{ ...model, capabilities: ['chat', 'decisions'] }] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
       'POST /v1/models': () => created(model),
     });
-    render(<ModelsPage />, backend.addonFetch);
-    const row = (await screen.findByText('qwen-7b')).closest('tr')!;
+    render(<ModelsPage />, backend);
+    const row = await screen.findByTestId('model-qwen-7b');
     expect(within(row).getByText('Chat')).toBeTruthy();
     expect(within(row).getByText('Decisions')).toBeTruthy();
 
@@ -389,7 +410,7 @@ describe('ModelsPage', () => {
     expect(screen.getByText(/--logprobs-mode=raw_logprobs/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: /Engine/ }));
     // vLLM already caches prefixes for generative models, and d3 cannot, so nothing is added.
-    expect((screen.getByLabelText('Extra engine arguments') as HTMLTextAreaElement).value).toBe('');
+    expect(screen.getByLabelText<HTMLTextAreaElement>('Extra engine arguments').value).toBe('');
     await user.type(screen.getByLabelText('Engine image'), 'docker.io/vllm/vllm-openai:v0.31.0');
     expect(screen.getByText('This engine image is too old for decisions')).toBeTruthy();
 
@@ -405,12 +426,12 @@ describe('ModelsPage', () => {
   });
 
   it('requires a capability and locks them while the model is deployed', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [deployment] }),
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
@@ -419,7 +440,7 @@ describe('ModelsPage', () => {
     expect(screen.getByText('Pick at least one.')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
 
-    await waitFor(() => expect(screen.getByRole('cell', { name: '1' })).toBeTruthy());
+    await waitFor(() => expect(within(screen.getByTestId('model-qwen-7b')).getByText('1 deployment')).toBeTruthy());
     await user.click(screen.getByRole('button', { name: 'Actions for qwen-7b' }));
     await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
     expect((await screen.findByRole('checkbox', { name: 'Decisions' })).hasAttribute('disabled')).toBe(true);
@@ -427,7 +448,7 @@ describe('ModelsPage', () => {
   });
 
   it('shows a failed save inside the dialog and keeps it open', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
@@ -437,7 +458,7 @@ describe('ModelsPage', () => {
           { status: 409, headers: { 'Content-Type': 'application/json' } },
         ),
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
@@ -451,7 +472,7 @@ describe('ModelsPage', () => {
     expect(dialog.getByRole('button', { name: 'Create model' })).toBeTruthy();
   });
 
-  const dialogRoutes = (inspect: () => Response, extra: Record<string, () => unknown> = {}) => ({
+  const dialogRoutes = (inspect: () => unknown, extra: Record<string, () => unknown> = {}) => ({
     'GET /v1/me': () => adminMe,
     'GET /v1/models': () => ({ models: [] }),
     'GET /v1/deployments': () => ({ deployments: [] }),
@@ -461,12 +482,12 @@ describe('ModelsPage', () => {
   });
 
   it('shows a missing reference as a field error and disables Save', async () => {
-    const backend = createBackend(
+    const backend = fakeBackend(
       dialogRoutes(() =>
         errorResponse(422, 'unprocessable', 'reg/x:1 does not exist', { reason: 'not_found' }),
       ),
     );
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
@@ -474,21 +495,26 @@ describe('ModelsPage', () => {
     await user.type(input, 'reg/x:1');
     expect(await screen.findByText('reg/x:1 does not exist')).toBeTruthy();
     expect(input.getAttribute('aria-invalid')).toBe('true');
-    expect((screen.getByRole('button', { name: 'Create model' }) as HTMLButtonElement).disabled).toBe(true);
+    // FormDialog has no way to disable its submit button, so the refusal blocks the save instead.
+    await user.type(screen.getByLabelText('Name'), 'x');
+    await user.type(screen.getByLabelText('Memory'), '8');
+    await user.click(screen.getByRole('button', { name: 'Create model' }));
+    expect(await screen.findByText('reg/x:1 does not exist')).toBeTruthy();
+    expect(backend.calls.some((c) => c.method === 'POST' && c.path === '/v1/models')).toBe(false);
 
     // Editing the reference lifts the block until the next inspection answers.
     await user.type(input, '2');
-    expect((screen.getByRole('button', { name: 'Create model' }) as HTMLButtonElement).disabled).toBe(false);
+    await waitFor(() => expect(input.getAttribute('aria-invalid')).not.toBe('true'));
   });
 
   it('only warns about a private registry and still saves', async () => {
-    const backend = createBackend(
+    const backend = fakeBackend(
       dialogRoutes(
         () => errorResponse(422, 'unprocessable', 'registry asked for credentials', { reason: 'private' }),
         { 'POST /v1/models': () => created(model) },
       ),
     );
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
@@ -498,34 +524,57 @@ describe('ModelsPage', () => {
     expect(
       await screen.findByText('Could not verify this reference: registry asked for credentials. It will be saved as is.'),
     ).toBeTruthy();
-    expect(screen.getByLabelText('ModelPack reference').getAttribute('aria-invalid')).toBe('false');
+    expect(screen.getByLabelText('ModelPack reference').getAttribute('aria-invalid')).not.toBe('true');
     await user.click(screen.getByRole('button', { name: 'Create model' }));
     await waitFor(() => expect(backend.calls.some((c) => c.method === 'POST' && c.path === '/v1/models')).toBe(true));
   });
 
+  it('puts a field error from the backend on its field and keeps the dialog open', async () => {
+    const backend = fakeBackend(
+      // The inspection never answers, so only the save's own verdict lands on the form.
+      dialogRoutes(() => deferred<Response>().promise, {
+        'POST /v1/models': () =>
+          errorResponse(422, 'invalid', 'invalid model', { memory_mb: 'must be at most 1048576' }),
+      }),
+    );
+    render(<ModelsPage />, backend);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /add model/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add your own' }));
+    await user.type(screen.getByLabelText('Name'), 'llama');
+    await user.type(screen.getByLabelText('ModelPack reference'), 'reg/llama:1');
+    await user.type(screen.getByLabelText('Memory'), '9999');
+    await user.click(screen.getByRole('button', { name: 'Create model' }));
+
+    expect(await screen.findByText('must be at most 1048576')).toBeTruthy();
+    expect(screen.getByLabelText('Memory').getAttribute('aria-invalid')).toBe('true');
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(backend.calls.filter((c) => c.method === 'POST' && c.path === '/v1/models')).toHaveLength(1);
+  });
+
   it('does not wait for the inspection before saving', async () => {
-    const backend = createBackend(
+    const backend = fakeBackend(
       dialogRoutes(() => errorResponse(503, 'unavailable', 'slow', { reason: 'unreachable' }), {
         'POST /v1/models': () => created(model),
       }),
     );
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
     await user.type(screen.getByLabelText('ModelPack reference'), 'reg/llama:1');
     // Straight after typing the debounced inspection has not even started.
-    expect((screen.getByRole('button', { name: 'Create model' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Create model' }).disabled).toBe(false);
   });
 
   it('puts the server verdict on the reference field after a save', async () => {
-    const backend = createBackend(
+    const backend = fakeBackend(
       dialogRoutes(() => errorResponse(404, 'not_found', 'no mock'), {
         'POST /v1/models': () =>
           errorResponse(422, 'unprocessable', 'invalid model', { reference: 'reg/llama:1 is not a ModelPack' }),
       }),
     );
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
@@ -538,16 +587,16 @@ describe('ModelsPage', () => {
   });
 
   it('tells the user to wait when every deployment is already being removed', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({
         deployments: [{ ...deployment, state: 'deleting', phase: 'stopping', phase_since: 1 }],
       }),
     });
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
-    await waitFor(() => expect(screen.getByRole('cell', { name: '1' })).toBeTruthy());
+    await waitFor(() => expect(within(screen.getByTestId('model-qwen-7b')).getByText('1 deployment')).toBeTruthy());
     await user.click(await screen.findByRole('button', { name: `Actions for ${model.name}` }));
     await user.click(await screen.findByRole('menuitem', { name: /delete/i }));
     expect(await screen.findByText(/still being removed from its nodes/)).toBeTruthy();
@@ -555,25 +604,25 @@ describe('ModelsPage', () => {
   });
 
   it('offers the add action in the empty state', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/models': () => ({ models: [] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
     });
-    render(<ModelsPage />, addonFetch);
+    render(<ModelsPage />, backend);
     expect(await screen.findByText('No models yet')).toBeTruthy();
     expect(await screen.findByRole('button', { name: /add model/i })).toBeTruthy();
   });
 
   it('hides the mutation controls for a non-admin', async () => {
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => userMe,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [] }),
     });
-    render(<ModelsPage />, addonFetch);
+    render(<ModelsPage />, backend);
     await screen.findByText('qwen-7b');
-    await waitFor(() => expect(calls.some((c) => c.path === '/v1/me')).toBe(true));
+    await waitFor(() => expect(backend.calls.some((c) => c.path === '/v1/me')).toBe(true));
     expect(screen.queryByRole('button', { name: /add model/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /actions for/i })).toBeNull();
   });
@@ -589,8 +638,8 @@ describe('model catalog', () => {
   });
 
   it('lists cards and opens the dialog prefilled from one', async () => {
-    const backend = createBackend(routes([], () => ({ models: [catalogEntry()] })));
-    render(<ModelsPage />, backend.addonFetch);
+    const backend = fakeBackend(routes([], () => ({ models: [catalogEntry()] })));
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     expect(await screen.findByText('Qwen 3.8 27B (FP8)')).toBeTruthy();
@@ -600,12 +649,12 @@ describe('model catalog', () => {
     expect(screen.getByText('Apache-2.0')).toBeTruthy();
 
     await user.click(screen.getByRole('button', { name: 'Add Qwen 3.8 27B (FP8)' }));
-    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('qwen3.8-27b');
-    expect((screen.getByLabelText('ModelPack reference') as HTMLInputElement).value).toBe(
+    expect(screen.getByLabelText<HTMLInputElement>('Name').value).toBe('qwen3.8-27b');
+    expect(screen.getByLabelText<HTMLInputElement>('ModelPack reference').value).toBe(
       'ghcr.io/robertjndw/models/qwen3.8-27b-fp8:v1',
     );
-    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('38');
-    expect((screen.getByLabelText('Extra engine arguments') as HTMLTextAreaElement).value).toBe(
+    expect(screen.getByLabelText<HTMLInputElement>('Memory').value).toBe('38');
+    expect(screen.getByLabelText<HTMLTextAreaElement>('Extra engine arguments').value).toBe(
       '--reasoning-parser=qwen3',
     );
   });
@@ -619,8 +668,8 @@ describe('model catalog', () => {
       capabilities: ['decisions'],
       engine_args: [],
     });
-    const backend = createBackend(routes([], () => ({ models: [d3] })));
-    render(<ModelsPage />, backend.addonFetch);
+    const backend = fakeBackend(routes([], () => ({ models: [d3] })));
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     expect(await screen.findByText('Decisions')).toBeTruthy();
@@ -629,16 +678,16 @@ describe('model catalog', () => {
     expect((await screen.findByRole('checkbox', { name: 'Decisions' })).getAttribute('aria-checked')).toBe('true');
     expect((await screen.findByRole('checkbox', { name: 'Chat' })).getAttribute('aria-checked')).toBe('false');
     await user.click(screen.getByRole('button', { name: /Engine/ }));
-    expect((screen.getByLabelText('Extra engine arguments') as HTMLTextAreaElement).value).toBe('');
+    expect(screen.getByLabelText<HTMLTextAreaElement>('Extra engine arguments').value).toBe('');
   });
 
   it('marks a reference that is already a model as added', async () => {
-    const backend = createBackend(
+    const backend = fakeBackend(
       routes([{ ...model, reference: ' ghcr.io/robertjndw/models/qwen3.8-27b-fp8:v1 ' }], () => ({
         models: [catalogEntry()],
       })),
     );
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     expect(await screen.findByText('Added')).toBeTruthy();
@@ -646,13 +695,13 @@ describe('model catalog', () => {
   });
 
   it('opens an empty dialog for Add your own', async () => {
-    const backend = createBackend(routes([], () => ({ models: [catalogEntry()] })));
-    render(<ModelsPage />, backend.addonFetch);
+    const backend = fakeBackend(routes([], () => ({ models: [catalogEntry()] })));
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await user.click(await screen.findByRole('button', { name: 'Add your own' }));
-    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('');
-    expect((screen.getByLabelText('ModelPack reference') as HTMLInputElement).value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('Name').value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('ModelPack reference').value).toBe('');
   });
 
   it('hides unknown facts and leaves memory empty for the inspection', async () => {
@@ -664,22 +713,22 @@ describe('model catalog', () => {
       precision: '',
       engine_args: [],
     });
-    const backend = createBackend(routes([], () => ({ models: [unknown] })));
-    render(<ModelsPage />, backend.addonFetch);
+    const backend = fakeBackend(routes([], () => ({ models: [unknown] })));
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     await screen.findByText('Qwen 3.8 27B (FP8)');
     expect(screen.queryByTitle('Memory the node needs')).toBeNull();
     expect(screen.queryByTitle('Disk space for the weights')).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Add Qwen 3.8 27B (FP8)' }));
-    expect((screen.getByLabelText('Memory') as HTMLInputElement).value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('Memory').value).toBe('');
   });
 
   it('still offers Add your own when the catalog fails', async () => {
-    const backend = createBackend(
+    const backend = fakeBackend(
       routes([], () => errorResponse(503, 'unavailable', 'github is unreachable')),
     );
-    render(<ModelsPage />, backend.addonFetch);
+    render(<ModelsPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /add model/i }));
     expect(await screen.findByText('Could not load the catalog')).toBeTruthy();
@@ -700,8 +749,8 @@ describe('PlacementPage', () => {
   });
 
   it('shows the nodes with their deployments and which nodes cannot take a model', async () => {
-    const { addonFetch } = createBackend(routes([deployment]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([deployment]));
+    render(<PlacementPage />, backend);
     expect(await screen.findByText('cluster far-away did not answer')).toBeTruthy();
 
     const first = within(await screen.findByTestId('node-worker-1'));
@@ -712,15 +761,15 @@ describe('PlacementPage', () => {
 
     // The failure reason sits behind the failed badge, reachable by keyboard as well as hover.
     const user = userEvent.setup();
-    await user.hover(first.getByRole('button', { name: 'failed' }));
+    await user.hover(first.getByRole('button', { name: 'Failed' }));
     expect((await screen.findByRole('tooltip')).textContent).toContain('image pull failed');
   });
 
   it('shows the API as the entry point with a route to every node serving a model', async () => {
-    const { addonFetch } = createBackend(routes([]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([]));
+    render(<PlacementPage />, backend);
     const gateway = within(await screen.findByTestId('gateway'));
-    expect(gateway.getByText('no routes')).toBeTruthy();
+    expect(gateway.getByText('No routes')).toBeTruthy();
     expect(screen.queryByTestId('routes')).toBeNull();
 
     const user = userEvent.setup();
@@ -729,74 +778,74 @@ describe('PlacementPage', () => {
     await user.click(await screen.findByRole('menuitem', { name: new RegExp(model.name) }));
     // A staged placement draws a planned route but is not counted as one yet.
     expect(screen.getByTestId('routes').querySelectorAll('circle')).toHaveLength(2);
-    expect(gateway.getByText('no routes')).toBeTruthy();
+    expect(gateway.getByText('No routes')).toBeTruthy();
   });
 
   it('places a model from the node menu without dragging', async () => {
-    const { addonFetch } = createBackend(routes([]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([]));
+    render(<PlacementPage />, backend);
     const user = userEvent.setup();
     const good = within(await screen.findByTestId('node-worker-1'));
     await user.click(await good.findByRole('button', { name: 'Add a model to worker-1' }));
     await user.click(await screen.findByRole('menuitem', { name: new RegExp(model.name) }));
-    expect(good.getByText('new')).toBeTruthy();
+    expect(good.getByText('New')).toBeTruthy();
     expect(good.getByText('16 GB free')).toBeTruthy();
     expect(screen.getByRole('status').textContent).toBe('1 to deploy');
   });
 
   it('stages a dropped model, updates the free capacity and deploys on apply', async () => {
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       ...routes([]),
       'POST /v1/deployments': () => created(deployment),
     });
-    render(<PlacementPage />, addonFetch);
-    const posts = () => calls.filter((c) => c.method === 'POST').map((c) => c.body);
+    render(<PlacementPage />, backend);
+    const posts = () => backend.calls.filter((c) => c.method === 'POST').map((c) => c.body);
 
     const card = await screen.findByTestId(`model-${model.name}`);
     await waitFor(() => expect(card.getAttribute('draggable')).toBe('true'));
     const good = await screen.findByTestId('node-worker-1');
     const bad = screen.getByTestId('node-worker-2');
     expect(within(good).getByText('32 GB free')).toBeTruthy();
-    expect(within(good).getByText('1 of 1 free')).toBeTruthy();
+    expect(within(good).getByText('1 GPU, shared')).toBeTruthy();
 
     fireEvent.dragStart(card);
     expect(within(bad).getByText(/No ModelPack CSI driver/)).toBeTruthy();
     fireEvent.drop(bad);
     fireEvent.drop(good);
 
-    expect(within(good).getByText('new')).toBeTruthy();
+    expect(within(good).getByText('New')).toBeTruthy();
     expect(within(good).getByText('16 GB free')).toBeTruthy();
-    expect(within(good).getByText('0 of 1 free')).toBeTruthy();
-    expect(within(bad).queryByText('new')).toBeNull();
+    expect(within(good).getByText('1 GPU, shared')).toBeTruthy();
+    expect(within(bad).queryByText('New')).toBeNull();
     expect(posts()).toEqual([]);
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: 'Apply' }));
+    await user.click(screen.getByRole('button', { name: 'Apply changes' }));
     await waitFor(() =>
       expect(posts()).toEqual([{ model_id: model.id, cluster: 'edge', node: 'worker-1' }]),
     );
   });
 
   it('removes a deployment only once the plan is applied', async () => {
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       ...routes([deployment]),
       'DELETE /v1/deployments/d1': () => new Response(null, { status: 202 }),
     });
-    render(<PlacementPage />, addonFetch);
-    const deletes = () => calls.filter((c) => c.method === 'DELETE');
+    render(<PlacementPage />, backend);
+    const deletes = () => backend.calls.filter((c) => c.method === 'DELETE');
 
     const user = userEvent.setup();
     const first = within(await screen.findByTestId('node-worker-1'));
     await user.click(await first.findByRole('button', { name: `Take ${model.name} off this node` }));
-    expect(first.getByText('to remove')).toBeTruthy();
-    expect(first.getByText('1 of 1 free')).toBeTruthy();
+    expect(first.getByText('To remove')).toBeTruthy();
+    expect(first.getByText('1 GPU, shared')).toBeTruthy();
     expect(deletes()).toEqual([]);
 
     await user.click(first.getByRole('button', { name: 'Keep' }));
-    expect(first.queryByText('to remove')).toBeNull();
+    expect(first.queryByText('To remove')).toBeNull();
 
     await user.click(first.getByRole('button', { name: `Take ${model.name} off this node` }));
-    await user.click(screen.getByRole('button', { name: 'Apply' }));
+    await user.click(screen.getByRole('button', { name: 'Apply changes' }));
     await waitFor(() => expect(deletes()).toHaveLength(1));
   });
   const downloading: Deployment = {
@@ -808,8 +857,8 @@ describe('PlacementPage', () => {
   };
 
   it('shows the phase in one word with its elapsed time, and the full phase on hover', async () => {
-    const { addonFetch } = createBackend(routes([downloading]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([downloading]));
+    render(<PlacementPage />, backend);
     const first = within(await screen.findByTestId('node-worker-1'));
     const badge = await first.findByRole('button', { name: /^Downloading · 12 min$/ });
     expect(first.queryByText('scheduling')).toBeNull();
@@ -821,8 +870,8 @@ describe('PlacementPage', () => {
   });
 
   it('shows the download percentage in the badge and the bytes and layers on hover', async () => {
-    const { addonFetch } = createBackend(routes([{ ...downloading, pull: pull() }]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([{ ...downloading, pull: pull() }]));
+    render(<PlacementPage />, backend);
     const first = within(await screen.findByTestId('node-worker-1'));
     const badge = await first.findByRole('button', { name: /^Downloading · 42%$/ });
     await userEvent.setup().hover(badge);
@@ -833,8 +882,8 @@ describe('PlacementPage', () => {
 
   it('shows only layer counts while the total size is unknown', async () => {
     const unknown = pull({ downloaded_bytes: 0, total_bytes: 0 });
-    const { addonFetch } = createBackend(routes([{ ...downloading, pull: unknown }]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([{ ...downloading, pull: unknown }]));
+    render(<PlacementPage />, backend);
     const first = within(await screen.findByTestId('node-worker-1'));
     const badge = await first.findByRole('button', { name: /^Downloading · 12 min$/ });
     await userEvent.setup().hover(badge);
@@ -843,10 +892,10 @@ describe('PlacementPage', () => {
 
   it('keeps the plain failed badge when the node is still downloading in the background', async () => {
     const failed: Deployment = { ...deployment, pull: pull() };
-    const { addonFetch } = createBackend(routes([failed]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([failed]));
+    render(<PlacementPage />, backend);
     const first = within(await screen.findByTestId('node-worker-1'));
-    const badge = await first.findByRole('button', { name: /^failed · 42%$/ });
+    const badge = await first.findByRole('button', { name: /^Failed · 42%$/ });
     expect(first.getByRole('button', { name: `Retry ${model.name}` })).toBeTruthy();
     await userEvent.setup().hover(badge);
     expect((await screen.findByRole('tooltip')).textContent).toContain(
@@ -856,10 +905,10 @@ describe('PlacementPage', () => {
 
   it('tells the user to retry once a failed deployment finished downloading', async () => {
     const done: Deployment = { ...deployment, pull: pull({ state: 'done', downloaded_bytes: 10 * 1024 ** 3, layers_done: 7 }) };
-    const { addonFetch } = createBackend(routes([done]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([done]));
+    render(<PlacementPage />, backend);
     const first = within(await screen.findByTestId('node-worker-1'));
-    const badge = await first.findByRole('button', { name: /^failed$/ });
+    const badge = await first.findByRole('button', { name: /^Failed$/ });
     await userEvent.setup().hover(badge);
     expect((await screen.findByRole('tooltip')).textContent).toContain('Model downloaded, press Retry to start it');
   });
@@ -881,12 +930,12 @@ describe('PlacementPage', () => {
 
   it('adds the percentage to the badge only when one is given', () => {
     renderBare(<DeploymentStateBadge state="failed" percent={7} />);
-    expect(screen.getByText('failed · 7%')).toBeTruthy();
+    expect(screen.getByText('Failed · 7%')).toBeTruthy();
   });
 
   it('shows a transient problem behind the phase badge', async () => {
-    const { addonFetch } = createBackend(routes([{ ...downloading, error: 'node unreachable, retrying' }]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([{ ...downloading, error: 'node unreachable, retrying' }]));
+    render(<PlacementPage />, backend);
     const first = within(await screen.findByTestId('node-worker-1'));
     const user = userEvent.setup();
     await user.hover(await first.findByRole('button', { name: /^Downloading/ }));
@@ -897,8 +946,8 @@ describe('PlacementPage', () => {
 
   it('gives a stopping deployment no remove or move controls', async () => {
     const stopping: Deployment = { ...downloading, state: 'deleting', phase: 'stopping' };
-    const { addonFetch } = createBackend(routes([stopping]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([stopping]));
+    render(<PlacementPage />, backend);
     const first = within(await screen.findByTestId('node-worker-1'));
     expect(await first.findByText(/Stopping/)).toBeTruthy();
     expect(first.queryByRole('button', { name: `Take ${model.name} off this node` })).toBeNull();
@@ -906,8 +955,8 @@ describe('PlacementPage', () => {
   });
 
   it('warns before removing a model that is still downloading', async () => {
-    const { addonFetch } = createBackend(routes([downloading]));
-    render(<PlacementPage />, addonFetch);
+    const backend = fakeBackend(routes([downloading]));
+    render(<PlacementPage />, backend);
     const user = userEvent.setup();
     const first = within(await screen.findByTestId('node-worker-1'));
     await user.click(await first.findByRole('button', { name: `Take ${model.name} off this node` }));
@@ -916,7 +965,7 @@ describe('PlacementPage', () => {
 
   it('notes a drain on the node and refuses its reference there', async () => {
     const until = Date.now() + 20 * 60_000;
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       ...routes([]),
       'GET /v1/nodes': () => ({
         nodes: [node()],
@@ -924,7 +973,7 @@ describe('PlacementPage', () => {
         drains: [{ cluster: 'edge', node: 'worker-1', reference: model.reference, model_name: 'old-qwen', until }],
       }),
     });
-    render(<PlacementPage />, addonFetch);
+    render(<PlacementPage />, backend);
     const user = userEvent.setup();
     const first = within(await screen.findByTestId('node-worker-1'));
     expect(await first.findByText(/Still stopping old-qwen here until/)).toBeTruthy();
@@ -952,19 +1001,18 @@ describe('placement plan', () => {
     expect(routeOf(slots([], assign(EMPTY_PLAN, model, worker, [])))).toBe('planned');
   });
 
-  it('counts planned models against free memory and GPUs', () => {
+  it('counts planned models against free memory', () => {
     const plan = assign(EMPTY_PLAN, model, worker, []);
     const left = capacity(worker, slotsOn(worker, [], [model], plan));
-    expect(left).toMatchObject({ memoryFree: 32768 - 16384, gpusFree: 0 });
+    expect(left).toEqual({ memoryFree: 32768 - 16384, memoryMax: 32768 });
   });
 
   it('gives back what a planned removal frees', () => {
     const slots = slotsOn(worker, [ready], [model], { added: [], removed: [ready.id] });
-    expect(capacity(worker, slots)).toMatchObject({ memoryFree: 32768 + 16384, gpusFree: 1 });
-    // Only the GPU of the model that stays is taken; memory already reflects it.
+    expect(capacity(worker, slots)).toMatchObject({ memoryFree: 32768 + 16384 });
+    // Free memory already reflects the model that stays.
     expect(capacity(worker, slotsOn(worker, [ready], [model], EMPTY_PLAN))).toMatchObject({
       memoryFree: 32768,
-      gpusFree: 0,
     });
   });
 
@@ -972,7 +1020,12 @@ describe('placement plan', () => {
     expect(dropBlocker(worker, big, [])).toMatch(/Needs 39 GB/);
     const taken = slotsOn(worker, [ready], [model], EMPTY_PLAN);
     expect(dropBlocker(worker, model, taken)).toMatch(/already on this node/);
-    expect(dropBlocker(worker, { ...big, memory_mb: 1, vgpus: 1 }, taken)).toMatch(/Needs 1 GPU, 0 free/);
+    // Models share a node's GPU; only a node with too few GPUs refuses one.
+    expect(dropBlocker(worker, { ...big, memory_mb: 1, vgpus: 1 }, taken)).toBeNull();
+    expect(dropBlocker(worker, { ...big, memory_mb: 1, vgpus: 2 }, taken)).toMatch(/Needs 2 GPUs, this node has 1/);
+    expect(dropBlocker(node({ vgpus: 0 }), { ...big, memory_mb: 1, vgpus: 1 }, [])).toMatch(
+      /Needs 1 GPU, this node has none/,
+    );
   });
 
   it('refuses a reference that a node is still draining, until the drain ends', () => {
@@ -1003,12 +1056,12 @@ describe('placement plan', () => {
     expect(formatElapsed(125 * 60_000)).toBe('2 h 5 min');
   });
 
-  it('keeps counting the elapsed time while the polled data stays the same', () => {
+  it('keeps counting the elapsed time while the polled data stays the same', async () => {
     vi.useFakeTimers();
     try {
       renderBare(<DeploymentStateBadge state="scheduling" phase="downloading" phaseSince={Date.now() - 5_000} />);
       expect(screen.getByText('Downloading image and model · 5 s')).toBeTruthy();
-      act(() => vi.advanceTimersByTime(3_000));
+      await act(() => vi.advanceTimersByTime(3_000));
       expect(screen.getByText('Downloading image and model · 8 s')).toBeTruthy();
     } finally {
       vi.useRealTimers();
@@ -1029,7 +1082,7 @@ describe('placement plan', () => {
 describe('KeysPage', () => {
   it('shows the secret once after creating a key', async () => {
     let keys = [key];
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/keys': () => ({ keys }),
       'POST /v1/keys': () => {
@@ -1037,7 +1090,7 @@ describe('KeysPage', () => {
         return created({ key: keys[1], secret: 'sk-secret-value' });
       },
     });
-    render(<KeysPage />, addonFetch);
+    render(<KeysPage />, backend);
     expect(await screen.findByText('editor')).toBeTruthy();
 
     const user = userEvent.setup();
@@ -1045,7 +1098,7 @@ describe('KeysPage', () => {
     await user.type(screen.getByLabelText('Name'), 'ci');
     await user.click(screen.getByRole('button', { name: 'Create key' }));
 
-    expect((await screen.findByTestId('key-secret')).textContent).toBe('sk-secret-value');
+    expect(within(await screen.findByTestId('key-secret')).getByText('sk-secret-value')).toBeTruthy();
     expect(screen.getByText(/will not be shown again/)).toBeTruthy();
 
     await user.click(screen.getByRole('button', { name: 'Done' }));
@@ -1057,7 +1110,7 @@ describe('KeysPage', () => {
 describe('KeysPage revoke', () => {
   it('revokes a key from the row menu after confirming', async () => {
     let revoked = false;
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/keys': () => ({ keys: revoked ? [] : [key] }),
       'DELETE /v1/keys/k1': () => {
@@ -1065,33 +1118,33 @@ describe('KeysPage revoke', () => {
         return new Response(null, { status: 204 });
       },
     });
-    render(<KeysPage />, addonFetch);
+    render(<KeysPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Actions for editor' }));
     await user.click(await screen.findByRole('menuitem', { name: /revoke/i }));
-    await user.click(await screen.findByRole('button', { name: 'Revoke' }));
+    await user.click(await screen.findByRole('button', { name: 'Revoke key' }));
     expect(await screen.findByText('No API keys yet')).toBeTruthy();
   });
 });
 
 describe('access', () => {
   it('shows an empty state instead of the keys page without access', async () => {
-    const { addonFetch, calls } = createBackend({ 'GET /v1/me': () => userMe });
-    render(<KeysPage />, addonFetch);
+    const backend = fakeBackend({ 'GET /v1/me': () => userMe });
+    render(<KeysPage />, backend);
     expect(await screen.findByText(/You do not have access to this feature/)).toBeTruthy();
-    expect(calls.some((c) => c.path === '/v1/keys')).toBe(false);
+    expect(backend.calls.some((c) => c.path === '/v1/keys')).toBe(false);
   });
 
   it('shows an empty state instead of the playground without access', async () => {
-    const { addonFetch } = createBackend({ 'GET /v1/me': () => userMe });
-    render(<PlaygroundPage />, addonFetch);
+    const backend = fakeBackend({ 'GET /v1/me': () => userMe });
+    render(<PlaygroundPage />, backend);
     expect(await screen.findByText(/You do not have access to this feature/)).toBeTruthy();
     expect(screen.queryByRole('textbox', { name: 'Message' })).toBeNull();
   });
 
   it('lets a member create a key and shows their quota', async () => {
     let keys = [{ ...key, owner: 'viewer' }];
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => memberMe,
       'GET /v1/keys': () => ({ keys }),
       'POST /v1/keys': () => {
@@ -1099,32 +1152,55 @@ describe('access', () => {
         return created({ key: keys[1], secret: 'sk-secret-value' });
       },
     });
-    render(<KeysPage />, addonFetch);
+    render(<KeysPage />, backend);
     expect(await screen.findByText('editor')).toBeTruthy();
     expect((await screen.findByTestId('quota-summary')).textContent).toContain('250 of 1K');
-    expect(screen.queryByRole('columnheader', { name: 'Owner' })).toBeNull();
+    expect(screen.queryByText(/Owner:/)).toBeNull();
 
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: /create key/i }));
     await user.type(screen.getByLabelText('Name'), 'ci');
     await user.click(screen.getByRole('button', { name: 'Create key' }));
-    expect((await screen.findByTestId('key-secret')).textContent).toBe('sk-secret-value');
-    expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/keys')).toBe(true);
+    expect(within(await screen.findByTestId('key-secret')).getByText('sk-secret-value')).toBeTruthy();
+    expect(backend.calls.some((c) => c.method === 'POST' && c.path === '/v1/keys')).toBe(true);
   });
 
-  it('shows the owner column to admins', async () => {
-    const { addonFetch } = createBackend({
+  it('asks for a key name and shows a refused create in the dialog', async () => {
+    const backend = fakeBackend({
+      'GET /v1/me': () => adminMe,
+      'GET /v1/keys': () => ({ keys: [key] }),
+      'POST /v1/keys': () => errorResponse(409, 'conflict', 'a key named ci exists'),
+    });
+    render(<KeysPage />, backend);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /create key/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Name'), '   ');
+    await user.click(within(dialog).getByRole('button', { name: 'Create key' }));
+    expect(await within(dialog).findByText('Enter a name.')).toBeTruthy();
+    expect(backend.calls.some((c) => c.method === 'POST')).toBe(false);
+
+    await user.type(within(dialog).getByLabelText('Name'), 'ci');
+    await user.click(within(dialog).getByRole('button', { name: 'Create key' }));
+    expect(await within(dialog).findByText('a key named ci exists')).toBeTruthy();
+    expect(within(dialog).getByText('Could not create the key')).toBeTruthy();
+    expect(backend.calls.find((c) => c.method === 'POST')?.body).toEqual({ name: 'ci' });
+    expect(screen.queryByTestId('key-secret')).toBeNull();
+  });
+
+  it('shows the owner to admins', async () => {
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/keys': () => ({ keys: [key, { ...key, id: 'k2', name: 'ci', owner: 'alice' }] }),
     });
-    render(<KeysPage />, addonFetch);
-    expect(await screen.findByRole('columnheader', { name: 'Owner' })).toBeTruthy();
-    expect(screen.getByText('admin-managed')).toBeTruthy();
-    expect(screen.getByText('alice')).toBeTruthy();
+    render(<KeysPage />, backend);
+    expect(within(await screen.findByTestId('key-k1')).getByText('admin-managed')).toBeTruthy();
+    expect(within(screen.getByTestId('key-k2')).getByText('alice')).toBeTruthy();
+    expect(screen.getAllByText(/Owner:/)).toHaveLength(2);
   });
 
   it('explains an exhausted quota in the playground', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => memberMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
@@ -1141,7 +1217,7 @@ describe('access', () => {
           { status: 429 },
         ),
     });
-    render(<PlaygroundPage />, addonFetch);
+    render(<PlaygroundPage />, backend);
     await userEvent.setup().type(await screen.findByRole('textbox', { name: 'Message' }), 'Hi{Enter}');
     expect((await screen.findByRole('alert')).textContent).toContain('Your token quota is used up');
   });
@@ -1168,13 +1244,17 @@ const accessSettings = (overrides: Partial<AccessSettings> = {}): AccessSettings
   ...overrides,
 });
 
-/** An admin's Settings page with the given access state; `routes` adds or overrides handlers. */
+/**
+ * One of an admin's settings pages with the given access state; `routes` adds or overrides
+ * handlers.
+ */
 function renderAccess(
   access: AccessSettings,
   directory: Directory = { available: false, users: [] },
-  routes: Parameters<typeof createBackend>[0] = {},
+  routes: FakeRoutes = {},
+  page: React.ReactElement = <AccessPage />,
 ) {
-  const backend = createBackend({
+  const backend = fakeBackend({
     'GET /v1/me': () => adminMe,
     'GET /v1/settings': () => ({
       scheduler: { strategy: 'least-inflight', config: null },
@@ -1185,15 +1265,17 @@ function renderAccess(
     'PUT /v1/access': () => access,
     ...routes,
   });
-  render(<SettingsPage />, backend.addonFetch);
+  render(page, backend);
   return backend;
 }
 
-const putsTo = (backend: ReturnType<typeof createBackend>, path: string) =>
+const putsTo = (backend: FakeBackend, path: string) =>
   backend.calls.filter((c) => c.method === 'PUT' && c.path === path);
 
-describe('SettingsPage access', () => {
-  it('confirms a narrowing policy change and names who loses access', async () => {
+const saveChanges = () => screen.getByRole('button', { name: 'Save changes' });
+
+describe('Settings access and limits', () => {
+  it('confirms a narrowing policy change on save and names who loses access', async () => {
     const backend = renderAccess(
       accessSettings({
         policy: 'everyone',
@@ -1217,6 +1299,9 @@ describe('SettingsPage access', () => {
     // Under "everyone" the directory user without a row is listed too.
     expect(await screen.findByTestId('access-row-alice')).toBeTruthy();
     await user.click(screen.getByRole('radio', { name: 'Selected users' }));
+    // Picking a policy only edits the draft.
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await user.click(saveChanges());
 
     const dialog = await screen.findByRole('alertdialog');
     // alice and bob lose access; carol is granted and admin is an administrator.
@@ -1227,36 +1312,107 @@ describe('SettingsPage access', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Restrict access' }));
     await waitFor(() => expect(putsTo(backend, '/v1/access')).toHaveLength(1));
     expect(putsTo(backend, '/v1/access')[0]?.body).toEqual({ policy: 'granted' });
+    expect(putsTo(backend, '/v1/settings')).toHaveLength(0);
   });
 
-  it('widens the policy right away, without asking', async () => {
+  it('keeps the policy when the narrowing is declined', async () => {
+    const backend = renderAccess(
+      accessSettings({ policy: 'everyone', users: [accessUser('bob', { keys: 1 })] }),
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('radio', { name: /Administrators only$/ }));
+    await user.click(saveChanges());
+    const dialog = await screen.findByRole('alertdialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: 'All dashboard users' }).getAttribute('aria-checked')).toBe('true'),
+    );
+    expect(putsTo(backend, '/v1/access')).toHaveLength(0);
+  });
+
+  it('links the settings pages as tabs', async () => {
+    renderAccess(accessSettings());
+    const tabs = within(await screen.findByRole('navigation', { name: 'Settings sections' }));
+    expect(tabs.getByRole('link', { name: 'Access' }).getAttribute('href')).toMatch(/\/settings$/);
+    expect(tabs.getByRole('link', { name: 'Limits' }).getAttribute('href')).toMatch(/\/settings\/limits$/);
+    expect(tabs.getByRole('link', { name: 'Scheduler' }).getAttribute('href')).toMatch(/\/settings\/scheduler$/);
+  });
+
+  it('widens the policy on save, without asking', async () => {
     const backend = renderAccess(accessSettings({ policy: 'admins' }));
-    await userEvent.setup().click(await screen.findByRole('radio', { name: 'All dashboard users' }));
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('radio', { name: 'All dashboard users' }));
+    await user.click(saveChanges());
     await waitFor(() => expect(putsTo(backend, '/v1/access')).toHaveLength(1));
     expect(putsTo(backend, '/v1/access')[0]?.body).toEqual({ policy: 'everyone' });
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
   it('saves a default limit typed as shorthand', async () => {
-    const backend = renderAccess(accessSettings({ default_quota: { tokens: null, window: '30d' } }));
+    const backend = renderAccess(
+      accessSettings({ default_quota: { tokens: null, window: '30d' } }),
+      undefined,
+      {},
+      <LimitsPage />,
+    );
     const user = userEvent.setup();
-    await user.click(await screen.findByRole('radio', { name: 'Limited' }));
-    const tokens = screen.getByRole('textbox', { name: 'Tokens per user' });
-    await user.type(tokens, '1.5M');
+    expect((await screen.findByRole('radio', { name: 'Unlimited' })).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('Users without their own limit are unlimited.')).toBeTruthy();
+    await user.click(screen.getByRole('radio', { name: 'Custom' }));
+    const custom = () => screen.getByRole('textbox', { name: 'Default limit: custom value' });
+    await user.type(custom(), '1.5M');
     expect(screen.getByText('1.5M tokens, about 50K per day')).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: '1,000,000 tokens' }));
-    expect((tokens as HTMLInputElement).value).toBe('1,000,000');
-    await user.clear(tokens);
-    await user.type(tokens, '1500000');
-    expect((tokens as HTMLInputElement).value).toBe('1,500,000');
-    await user.click(screen.getByRole('button', { name: 'Save default limit' }));
+    await user.click(screen.getByRole('radio', { name: '1M' }));
+    expect(screen.queryByRole('textbox', { name: 'Default limit: custom value' })).toBeNull();
+    // Custom starts from the amount on screen.
+    await user.click(screen.getByRole('radio', { name: 'Custom' }));
+    expect((custom() as HTMLInputElement).value).toBe('1,000,000');
+    await user.clear(custom());
+    await user.type(custom(), '1500k');
+    await user.tab();
+    expect((custom() as HTMLInputElement).value).toBe('1,500,000');
+    await user.click(saveChanges());
     await waitFor(() => expect(putsTo(backend, '/v1/access')).toHaveLength(1));
     expect(putsTo(backend, '/v1/access')[0]?.body).toEqual({
       default_quota: { tokens: 1_500_000, window: '30d' },
     });
   });
 
-  it('edits a user limit in place', async () => {
+  it('refuses a limit that is not an amount before calling the backend', async () => {
+    const backend = renderAccess(
+      accessSettings({ default_quota: { tokens: null, window: '30d' } }),
+      undefined,
+      {},
+      <LimitsPage />,
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('radio', { name: 'Custom' }));
+    await user.click(saveChanges());
+    expect(await screen.findByText('Enter an amount such as 500k or 1.5M.')).toBeTruthy();
+    const custom = screen.getByRole('textbox', { name: 'Default limit: custom value' });
+    expect(custom.getAttribute('aria-invalid')).toBe('true');
+    await user.type(custom, '12 apples');
+    await user.click(saveChanges());
+    expect(screen.getByText('Enter an amount such as 500k or 1.5M.')).toBeTruthy();
+    expect(putsTo(backend, '/v1/access')).toHaveLength(0);
+  });
+
+  it('shows a refused save above the form and keeps the draft', async () => {
+    const backend = renderAccess(accessSettings({ policy: 'admins' }), undefined, {
+      'PUT /v1/access': () =>
+        errorResponse(422, 'unprocessable', 'default quota must not be negative'),
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('radio', { name: 'All dashboard users' }));
+    await user.click(saveChanges());
+    expect(await screen.findByText('Could not save the settings')).toBeTruthy();
+    expect(screen.getByText('default quota must not be negative')).toBeTruthy();
+    expect(screen.getByRole('radio', { name: 'All dashboard users' }).getAttribute('aria-checked')).toBe('true');
+    expect(putsTo(backend, '/v1/access')).toHaveLength(1);
+  });
+
+  it('edits a user limit in a dialog', async () => {
     const access = accessSettings({ users: [accessUser('bob', { granted: true, used_tokens: 900_000 })] });
     const backend = renderAccess(access, undefined, {
       'PUT /v1/access/users/bob': () => access.users[0],
@@ -1266,8 +1422,13 @@ describe('SettingsPage access', () => {
     // 90% of the default limit is past the warning mark.
     expect(screen.getByRole('progressbar', { name: 'bob used 90% of their limit' })).toBeTruthy();
     await user.click(cell);
-    await user.click(await screen.findByRole('radio', { name: 'Custom' }));
-    await user.type(screen.getByRole('textbox', { name: 'Tokens' }), '2m');
+    await user.click(await screen.findByRole('radio', { name: 'Own limit' }));
+    // An own limit starts from the default, so choosing it alone changes nothing yet.
+    expect(screen.getByRole('radio', { name: '1M' }).getAttribute('aria-checked')).toBe('true');
+    await user.click(screen.getByRole('radio', { name: 'Custom' }));
+    const custom = screen.getByRole('textbox', { name: /custom value$/ });
+    await user.clear(custom);
+    await user.type(custom, '2m');
     expect(screen.getByText('2M tokens, about 66.7K per day')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Save limit' }));
     await waitFor(() => expect(putsTo(backend, '/v1/access/users/bob')).toHaveLength(1));
@@ -1276,9 +1437,61 @@ describe('SettingsPage access', () => {
       quota_override: true,
       token_quota: 2_000_000,
     });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
-  it('switches access for a user under Selected users', async () => {
+  it('keeps an own unlimited limit apart from following the default', async () => {
+    const access = accessSettings({
+      users: [accessUser('bob', { granted: true, quota_override: true, token_quota: null })],
+    });
+    const backend = renderAccess(access, undefined, {
+      'PUT /v1/access/users/bob': () => access.users[0],
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /^Limit for bob/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('radio', { name: 'Own limit' }).getAttribute('aria-checked')).toBe('true');
+    expect(within(dialog).getByRole('radio', { name: 'Unlimited' }).getAttribute('aria-checked')).toBe('true');
+    await user.click(within(dialog).getByRole('radio', { name: 'Default' }));
+    expect(within(dialog).queryByRole('radio', { name: 'Unlimited' })).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: 'Save limit' }));
+    await waitFor(() => expect(putsTo(backend, '/v1/access/users/bob')).toHaveLength(1));
+    expect(putsTo(backend, '/v1/access/users/bob')[0]?.body).toEqual({
+      granted: true,
+      quota_override: false,
+      token_quota: null,
+    });
+  });
+
+  it('checks a custom user limit and shows a refused save in the dialog', async () => {
+    const access = accessSettings({ users: [accessUser('bob', { granted: true })] });
+    const backend = renderAccess(access, undefined, {
+      'PUT /v1/access/users/bob': () => errorResponse(500, 'internal', 'database is locked'),
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Limit for bob: Default (1M)' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('radio', { name: 'Own limit' }));
+    await user.click(within(dialog).getByRole('radio', { name: 'Custom' }));
+    const custom = within(dialog).getByRole('textbox', { name: /custom value$/ });
+    await user.clear(custom);
+    await user.type(custom, '1.5');
+    await user.click(within(dialog).getByRole('button', { name: 'Save limit' }));
+    expect(await within(dialog).findByText('Enter an amount such as 500k or 1.5M.')).toBeTruthy();
+    expect(putsTo(backend, '/v1/access/users/bob')).toHaveLength(0);
+
+    await user.type(custom, 'k');
+    await user.click(within(dialog).getByRole('button', { name: 'Save limit' }));
+    expect(await within(dialog).findByText('database is locked')).toBeTruthy();
+    expect(putsTo(backend, '/v1/access/users/bob')[0]?.body).toEqual({
+      granted: true,
+      quota_override: true,
+      token_quota: 1_500,
+    });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+  });
+
+  it('switches access for a user under Selected users at once', async () => {
     const backend = renderAccess(accessSettings({ users: [accessUser('alice')] }), undefined, {
       'PUT /v1/access/users/alice': () => accessUser('alice', { granted: true }),
     });
@@ -1305,11 +1518,7 @@ describe('SettingsPage access', () => {
       },
       {
         'PUT /v1/access/users/carol': () => accessUser('carol', { granted: true }),
-        'PUT /v1/access/users/dave': () =>
-          new Response(JSON.stringify({ error: { code: 'invalid', message: 'database is locked' } }), {
-            status: 422,
-            headers: { 'Content-Type': 'application/json' },
-          }),
+        'PUT /v1/access/users/dave': () => errorResponse(422, 'invalid', 'database is locked'),
       },
     );
     const user = userEvent.setup();
@@ -1320,8 +1529,13 @@ describe('SettingsPage access', () => {
     expect(admin.getAttribute('aria-disabled')).toBe('true');
     expect(within(dialog).getByRole('option', { name: /bob/ }).textContent).toContain('Already listed');
 
+    // Nothing picked yet: the dialog says so instead of saving.
+    await user.click(within(dialog).getByRole('button', { name: 'Add users' }));
+    expect(await within(dialog).findByText('Pick at least one user.')).toBeTruthy();
+
     await user.click(within(dialog).getByRole('option', { name: /carol/ }));
     await user.click(within(dialog).getByRole('option', { name: /dave/ }));
+    await user.click(within(dialog).getByRole('radio', { name: 'Own limit' }));
     await user.click(within(dialog).getByRole('radio', { name: 'Unlimited' }));
     await user.click(within(dialog).getByRole('button', { name: 'Add 2 users' }));
 
@@ -1348,8 +1562,11 @@ describe('SettingsPage access', () => {
     await user.click(await screen.findByRole('button', { name: 'Set user limits' }));
     const dialog = await screen.findByRole('dialog');
     await user.type(within(dialog).getByRole('textbox', { name: 'Usernames' }), 'erin, frank{Enter}erin');
+    await user.click(within(dialog).getByRole('radio', { name: 'Own limit' }));
     await user.click(within(dialog).getByRole('radio', { name: 'Custom' }));
-    await user.type(within(dialog).getByRole('textbox', { name: 'Tokens' }), '500k');
+    const custom = within(dialog).getByRole('textbox', { name: /custom value$/ });
+    await user.clear(custom);
+    await user.type(custom, '500k');
     await user.click(within(dialog).getByRole('button', { name: 'Set limit for 2 users' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(putsTo(backend, '/v1/access/users/erin')[0]?.body).toEqual({
@@ -1373,8 +1590,7 @@ describe('SettingsPage access', () => {
     const remove = within(screen.getByTestId('access-row-ghost')).getByRole('button', {
       name: 'Remove ghost',
     });
-    expect(remove.getAttribute('aria-disabled')).toBe('true');
-    fireEvent.focus(remove);
+    expect((remove as HTMLButtonElement).disabled).toBe(true);
     expect((await screen.findAllByText(/They are listed because they own API keys/)).length).toBeGreaterThan(0);
   });
 
@@ -1389,27 +1605,45 @@ describe('SettingsPage access', () => {
       }),
     );
     await screen.findByTestId('access-row-amy');
-    await userEvent.setup().click(screen.getByRole('button', { name: /Used \(30 days\)/ }));
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('combobox', { name: 'Sort Users' }));
+    await user.click(await screen.findByRole('option', { name: 'Most used' }));
     const order = screen.getAllByTestId(/^access-row-/).map((r) => r.dataset.testid);
     expect(order).toEqual(['access-row-ben', 'access-row-cat', 'access-row-amy']);
   });
 });
 
-describe('SettingsPage', () => {
+describe('SchedulerPage', () => {
   it('shows the current strategy and keeps Save disabled until it changes', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
+      'GET /v1/me': () => adminMe,
       'GET /v1/settings': () => ({
-        scheduler: { strategy: 'round-robin', config: null },
+        scheduler: { strategy: 'round-robin', config: { k: 1 } },
+        strategies: ['round-robin', 'least-loaded'],
+      }),
+      'GET /v1/access': () => accessSettings(),
+      'GET /v1/access/directory': () => ({ available: false, users: [] }),
+      'PUT /v1/settings': () => ({
+        scheduler: { strategy: 'least-loaded', config: { k: 1 } },
         strategies: ['round-robin', 'least-loaded'],
       }),
     });
-    render(<SettingsPage />, addonFetch);
-    const current = await screen.findByRole('radio', { name: 'round-robin' });
+    render(<SchedulerPage />, backend);
+    const user = userEvent.setup();
+    // The first option also carries the group's label (ChoiceField gives it the field id).
+    const current = await screen.findByRole('radio', { name: /round-robin$/ });
     expect(current.getAttribute('aria-checked')).toBe('true');
-    const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+    const save = saveChanges() as HTMLButtonElement;
     expect(save.disabled).toBe(true);
-    await userEvent.setup().click(screen.getByRole('radio', { name: 'least-loaded' }));
+    await user.click(screen.getByRole('radio', { name: 'least-loaded' }));
     expect(save.disabled).toBe(false);
+    await user.click(save);
+    await waitFor(() => expect(putsTo(backend, '/v1/settings')).toHaveLength(1));
+    // The strategy's own config goes back as the backend returned it; access is untouched.
+    expect(putsTo(backend, '/v1/settings')[0]?.body).toEqual({
+      scheduler: { strategy: 'least-loaded', config: { k: 1 } },
+    });
+    expect(putsTo(backend, '/v1/access')).toHaveLength(0);
   });
 });
 
@@ -1432,7 +1666,7 @@ describe('PlaygroundPage', () => {
   const ready: Deployment = { ...deployment, state: 'ready', error: '' };
 
   it('streams the reply and sends the whole conversation', async () => {
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
@@ -1444,7 +1678,7 @@ describe('PlaygroundPage', () => {
           { choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } },
         ]),
     });
-    render(<PlaygroundPage />, addonFetch);
+    render(<PlaygroundPage />, backend);
     const user = userEvent.setup();
     const input = await screen.findByRole('textbox', { name: 'Message' });
     await user.type(input, 'Hi{Enter}');
@@ -1455,7 +1689,7 @@ describe('PlaygroundPage', () => {
 
     await user.type(input, 'Again{Enter}');
     await waitFor(() => expect(screen.getAllByTestId('assistant-message')).toHaveLength(2));
-    const sent = calls.filter((c) => c.path === '/v1/playground/chat/completions').map((c) => c.body);
+    const sent = backend.calls.filter((c) => c.path === '/v1/playground/chat/completions').map((c) => c.body);
     // "auto" is the default because the ready model is eligible for it.
     expect(sent[1]).toMatchObject({
       model: 'auto',
@@ -1469,7 +1703,7 @@ describe('PlaygroundPage', () => {
   });
 
   it('shows a gateway error next to the message', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
@@ -1479,13 +1713,13 @@ describe('PlaygroundPage', () => {
           status: 503,
         }),
     });
-    render(<PlaygroundPage />, addonFetch);
+    render(<PlaygroundPage />, backend);
     await userEvent.setup().type(await screen.findByRole('textbox', { name: 'Message' }), 'Hi{Enter}');
     expect((await screen.findByRole('alert')).textContent).toContain('no deployment is ready');
   });
 
   it('folds the thinking away once the answer starts and keeps it out of the history', async () => {
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
@@ -1497,7 +1731,7 @@ describe('PlaygroundPage', () => {
           { choices: [{ delta: { content: 'Hello!' } }] },
         ]),
     });
-    render(<PlaygroundPage />, addonFetch);
+    render(<PlaygroundPage />, backend);
     const user = userEvent.setup();
     const input = await screen.findByRole('textbox', { name: 'Message' });
     await user.type(input, 'Hi{Enter}');
@@ -1510,7 +1744,7 @@ describe('PlaygroundPage', () => {
 
     await user.type(input, 'Again{Enter}');
     await waitFor(() => expect(screen.getAllByTestId('assistant-message')).toHaveLength(2));
-    const sent = calls.filter((c) => c.path === '/v1/playground/chat/completions').map((c) => c.body);
+    const sent = backend.calls.filter((c) => c.path === '/v1/playground/chat/completions').map((c) => c.body);
     expect(sent[1]).toMatchObject({
       messages: [
         { role: 'user', content: 'Hi' },
@@ -1521,7 +1755,7 @@ describe('PlaygroundPage', () => {
   });
 
   it('separates <think> text from an engine without a reasoning parser and can turn thinking off', async () => {
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
@@ -1532,7 +1766,7 @@ describe('PlaygroundPage', () => {
           { choices: [{ delta: { content: 'ink>\n\nHello there!' } }] },
         ]),
     });
-    render(<PlaygroundPage />, addonFetch);
+    render(<PlaygroundPage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /Parameters/ }));
     await user.click(screen.getByRole('switch', { name: 'Think before answering' }));
@@ -1544,7 +1778,7 @@ describe('PlaygroundPage', () => {
     );
     await user.click(screen.getByRole('button', { name: /Thought/ }));
     expect(screen.getByTestId('assistant-reasoning').textContent).toBe('Count the words.');
-    const sent = calls.find((c) => c.path === '/v1/playground/chat/completions')?.body;
+    const sent = backend.calls.find((c) => c.path === '/v1/playground/chat/completions')?.body;
     expect(sent).toMatchObject({ chat_template_kwargs: { enable_thinking: false } });
   });
 
@@ -1581,7 +1815,7 @@ describe('PlaygroundPage', () => {
   };
 
   it('switches to decisions in the URL and keeps the chat transcript', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model, both] }),
@@ -1594,7 +1828,7 @@ describe('PlaygroundPage', () => {
         <PlaygroundPage />
         <LocationProbe />
       </>,
-      addonFetch,
+      backend,
     );
     const user = userEvent.setup();
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Hi{Enter}');
@@ -1617,7 +1851,7 @@ describe('PlaygroundPage', () => {
   });
 
   it('runs a decision preset and shows the answers with sorted probabilities', async () => {
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [both] }),
@@ -1626,12 +1860,12 @@ describe('PlaygroundPage', () => {
     });
     renderInHost(<PlaygroundPage />, {
       addon: { addonId: ADDON_ID },
-      addonFetch,
+      backend,
       route: `/addons/${ADDON_ID}/playground?mode=decision`,
     });
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Triage a support ticket' }));
-    expect((screen.getByLabelText('State') as HTMLTextAreaElement).value).toContain('Cannot sign in');
+    expect(screen.getByLabelText<HTMLTextAreaElement>('State').value).toContain('Cannot sign in');
     await user.click(screen.getByRole('button', { name: 'Run' }));
 
     const cards = await screen.findAllByTestId('decision-answer-card');
@@ -1661,7 +1895,7 @@ describe('PlaygroundPage', () => {
     expect(screen.getByText('label_mass')).toBeTruthy();
     expect(screen.getByTestId('decision-stats').textContent).toMatch(/120 input tokens · 4 output tokens/);
 
-    const sent = calls.find((c) => c.path === '/v1/playground/systemone')?.body;
+    const sent = backend.calls.find((c) => c.path === '/v1/playground/systemone')?.body;
     expect(sent).toEqual({
       model: 'auto',
       state: {
@@ -1695,7 +1929,7 @@ describe('PlaygroundPage', () => {
   });
 
   it('checks the decision form before sending it', async () => {
-    const { addonFetch, calls } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [both] }),
@@ -1703,7 +1937,7 @@ describe('PlaygroundPage', () => {
     });
     renderInHost(<PlaygroundPage />, {
       addon: { addonId: ADDON_ID },
-      addonFetch,
+      backend,
       route: `/addons/${ADDON_ID}/playground?mode=decision`,
     });
     const user = userEvent.setup();
@@ -1713,11 +1947,11 @@ describe('PlaygroundPage', () => {
     expect(screen.getByText(/Not valid JSON/)).toBeTruthy();
     expect(screen.getByText('Enter the question.')).toBeTruthy();
     expect(document.activeElement).toBe(state);
-    expect(calls.some((c) => c.path === '/v1/playground/systemone')).toBe(false);
+    expect(backend.calls.some((c) => c.path === '/v1/playground/systemone')).toBe(false);
 
     await user.click(screen.getByRole('button', { name: 'Add question' }));
     expect(screen.getAllByRole('textbox', { name: 'Question' })).toHaveLength(2);
-    const ids = screen.getAllByRole('textbox', { name: 'Id' }) as HTMLInputElement[];
+    const ids = screen.getAllByRole<HTMLInputElement>('textbox', { name: 'ID' });
     expect(ids.map((input) => input.value)).toEqual(['q1', 'q2']);
     await user.clear(ids[1]!);
     await user.type(ids[1]!, 'q1');
@@ -1734,7 +1968,7 @@ describe('PlaygroundPage', () => {
   });
 
   it('shows why a model cannot answer a decision', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [both] }),
@@ -1753,7 +1987,7 @@ describe('PlaygroundPage', () => {
     });
     renderInHost(<PlaygroundPage />, {
       addon: { addonId: ADDON_ID },
-      addonFetch,
+      backend,
       route: `/addons/${ADDON_ID}/playground?mode=decision`,
     });
     const user = userEvent.setup();
@@ -1763,7 +1997,7 @@ describe('PlaygroundPage', () => {
   });
 
   it('explains that no decision model is ready when only chat models are', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
@@ -1771,23 +2005,23 @@ describe('PlaygroundPage', () => {
     });
     renderInHost(<PlaygroundPage />, {
       addon: { addonId: ADDON_ID },
-      addonFetch,
+      backend,
       route: `/addons/${ADDON_ID}/playground?mode=decision`,
     });
     expect(await screen.findByText('No decision model is ready')).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Go to models' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Go to Models' })).toBeTruthy();
   });
 
   it('points to placement while no model is ready', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/me': () => adminMe,
       'GET /v1/overview': () => overviewBody,
       'GET /v1/models': () => ({ models: [model] }),
       'GET /v1/deployments': () => ({ deployments: [deployment] }),
     });
-    render(<PlaygroundPage />, addonFetch);
+    render(<PlaygroundPage />, backend);
     expect(await screen.findByText('No model is ready')).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Go to placement' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Go to Placement' })).toBeTruthy();
   });
 });
 
@@ -1834,11 +2068,11 @@ describe('splitThinking', () => {
 
 describe('UsagePage', () => {
   it('shows totals, the chart and the groups, and regroups on request', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/keys': () => ({ keys: [key] }),
-      'GET /v1/usage': (call) => usageReport({ group_by: call.query.get('group_by') as 'api_key' }),
+      'GET /v1/usage': ({ query }) => usageReport({ group_by: query.get('group_by') as 'api_key' }),
     });
-    render(<UsagePage />, backend.addonFetch);
+    render(<UsagePage />, backend);
 
     expect(await screen.findByText('12K')).toBeTruthy();
     expect(screen.getByText('8.6K in / 3.4K out')).toBeTruthy();
@@ -1846,7 +2080,7 @@ describe('UsagePage', () => {
     expect(screen.getByText('600 ms')).toBeTruthy();
     expect(screen.getByText('32.5 tok/s')).toBeTruthy();
     expect(screen.getByRole('img', { name: /Tokens per interval over the last 24h/ })).toBeTruthy();
-    const table = screen.getByRole('table', { name: 'Usage by source' });
+    const table = screen.getByRole('list', { name: 'Usage by source' });
     expect(within(table).getByText('editor')).toBeTruthy();
     expect(within(table).getByText('1.25 s')).toBeTruthy();
     expect(within(table).getByText('21.7 tok/s')).toBeTruthy();
@@ -1854,39 +2088,40 @@ describe('UsagePage', () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole('radio', { name: 'Last 7d' }));
     await waitFor(() =>
-      expect(backend.calls.some((c) => c.path === '/v1/usage' && c.query.get('range') === '7d')).toBe(true),
+      expect(backend.calls.some((c) => pathOf(c) === '/v1/usage' && queryOf(c).get('range') === '7d')).toBe(true),
     );
-    await user.click(screen.getByRole('radio', { name: 'Requests' }));
+    await user.click(screen.getByRole('tab', { name: 'Requests' }));
     expect(await screen.findByText('Requests over time')).toBeTruthy();
   });
 
   it('groups by type: chat or decisions', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/keys': () => ({ keys: [key] }),
-      'GET /v1/usage': (call) => usageReport({ group_by: call.query.get('group_by') as 'type' }),
+      'GET /v1/usage': ({ query }) => usageReport({ group_by: query.get('group_by') as 'type' }),
     });
     renderInHost(<UsagePage />, {
       addon: { addonId: ADDON_ID },
-      addonFetch: backend.addonFetch,
+      backend,
       route: `/addons/${ADDON_ID}/usage?group_by=type`,
     });
-    expect(await screen.findByRole('table', { name: 'Usage by type' })).toBeTruthy();
-    expect(backend.calls.find((c) => c.path === '/v1/usage')?.query.get('group_by')).toBe('type');
+    expect(await screen.findByRole('list', { name: 'Usage by type' })).toBeTruthy();
+    const usage = backend.calls.find((c) => pathOf(c) === '/v1/usage');
+    expect(usage && queryOf(usage).get('group_by')).toBe('type');
   });
 
   it('narrows to one key from the table', async () => {
-    const backend = createBackend({
+    const backend = fakeBackend({
       'GET /v1/keys': () => ({ keys: [key] }),
       'GET /v1/usage': () => usageReport(),
     });
-    render(<UsagePage />, backend.addonFetch);
+    render(<UsagePage />, backend);
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'editor' }));
 
     await waitFor(() => {
-      const last = backend.calls.filter((c) => c.path === '/v1/usage').at(-1)!;
-      expect(last.query.get('api_key_id')).toBe('k1');
-      expect(last.query.get('group_by')).toBe('model');
+      const last = backend.calls.filter((c) => pathOf(c) === '/v1/usage').at(-1)!;
+      expect(queryOf(last).get('api_key_id')).toBe('k1');
+      expect(queryOf(last).get('group_by')).toBe('model');
     });
     expect(await screen.findByText('API key: editor')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Show every API key' }));
@@ -1894,7 +2129,7 @@ describe('UsagePage', () => {
   });
 
   it('explains an empty window', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/keys': () => ({ keys: [] }),
       'GET /v1/usage': () =>
         usageReport({
@@ -1903,14 +2138,14 @@ describe('UsagePage', () => {
           total: { requests: 0, prompt_tokens: 0, completion_tokens: 0, errors: 0, avg_ttft_ms: 0, output_tps: 0 },
         }),
     });
-    render(<UsagePage />, addonFetch);
+    render(<UsagePage />, backend);
     expect(await screen.findByText('No requests yet')).toBeTruthy();
   });
 });
 
 describe('OverviewPage traffic', () => {
   it('summarizes the last 24 hours and links to Usage', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/overview': () => ({
         public_url: 'https://llm.example.com/',
         version: '1.2.3',
@@ -1922,14 +2157,14 @@ describe('OverviewPage traffic', () => {
       }),
       'GET /v1/usage': () => usageReport({ group_by: 'source' }),
     });
-    render(<OverviewPage />, addonFetch);
+    render(<OverviewPage />, backend);
     expect(await screen.findByText('40 requests and 12K tokens in the last 24 hours.')).toBeTruthy();
     expect(screen.getByRole('link', { name: /View usage/ }).getAttribute('href')).toMatch(/\/usage$/);
     expect(await screen.findByRole('img', { name: /Requests per interval/ })).toBeTruthy();
   });
 
   it('uses the singular for one request', async () => {
-    const { addonFetch } = createBackend({
+    const backend = fakeBackend({
       'GET /v1/overview': () => ({
         public_url: '',
         version: '1.2.3',
@@ -1945,7 +2180,7 @@ describe('OverviewPage traffic', () => {
           total: { requests: 1, prompt_tokens: 1, completion_tokens: 0, errors: 0, avg_ttft_ms: 3, output_tps: 0 },
         }),
     });
-    render(<OverviewPage />, addonFetch);
+    render(<OverviewPage />, backend);
     expect(await screen.findByText('1 request and 1 token in the last 24 hours.')).toBeTruthy();
   });
 });

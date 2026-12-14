@@ -65,6 +65,6 @@ sends are not recorded as usage.
 gateway use `least-inflight`, and a call is cut off after 2 seconds. `Rank` must not modify its
 input.
 
-Select it by name on the **Settings** page, or set `OOA_SCHEDULER=tiered` before the first start
+Select it by name under **Settings > Scheduler**, or set `OOA_SCHEDULER=tiered` before the first start
 (afterwards the stored setting wins). The strategy's JSON config is handed to the factory as `cfg`.
 Add a test next to the file; strategies are plain functions over `Request` and `Candidate`.

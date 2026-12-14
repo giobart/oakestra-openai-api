@@ -175,7 +175,7 @@ export function Canvas({
         <div
           role="toolbar"
           aria-label="Zoom"
-          className="oai:pointer-events-auto oai:absolute oai:bottom-4 oai:left-4 oai:flex oai:items-center oai:gap-0.5 oai:rounded-xl oai:border oai:bg-card oai:p-1 oai:shadow-lg"
+          className="oai:pointer-events-auto oai:absolute oai:bottom-4 oai:left-4 oai:flex oai:items-center oai:gap-0.5 oai:rounded-lg oai:border oai:bg-card oai:p-1 oai:shadow-xs"
         >
           <Hint label="Zoom out">
             <Button

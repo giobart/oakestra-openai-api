@@ -4,7 +4,8 @@
 # every deployment.
 #
 # 1. In a dashboard-v2 checkout:   docker compose -f compose.dev.yml up -d --build
-# 2. Here:                         docker compose up -d --build
+# 2. Here:                         NODE_AUTH_TOKEN=$(gh auth token) docker compose up -d --build
+#    (the UI build installs @oakestra/* from GitHub Packages, which needs a read:packages token)
 # 3. Open http://localhost:8080, log in as Admin / Admin, open "OpenAI API". Or run deploy/smoke.sh.
 #
 # Every service joins the dashboard's network, so service names double as DNS names there; they
@@ -91,8 +92,8 @@ services:
   addonui-openai-api:
     build:
       context: ./frontend/addon
-      additional_contexts:
-        dashboard: ${DASHBOARD_DIR:-../dashboard-v2}
+      secrets:
+        - NODE_AUTH_TOKEN
       args:
         ADDON_NAME: openai-api
     image: ooa-addon-ui:dev
@@ -124,6 +125,10 @@ services:
 
 volumes:
   ooa_data:
+
+secrets:
+  NODE_AUTH_TOKEN:
+    environment: NODE_AUTH_TOKEN
 
 networks:
   default:

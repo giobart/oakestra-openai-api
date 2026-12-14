@@ -4,42 +4,33 @@ import {
   AlertTitle,
   Badge,
   Button,
-  Checkbox,
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
   Field,
-  FieldContent,
   FieldDescription,
   FieldError,
-  FieldGroup,
   FieldLabel,
-  FieldLegend,
-  FieldSeparator,
-  FieldSet,
+  FormGrid,
+  FormSection,
+  InlineCode,
   Input,
-  Switch,
-  Textarea,
+  plural,
   ToggleGroup,
   ToggleGroupItem,
-  plural,
 } from '@oakestra/ui';
 import {
-  AlertCircleIcon,
-  AlertTriangleIcon,
-  CheckIcon,
-  ChevronDownIcon,
-  LoaderCircleIcon,
-} from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+  CheckboxGroupField,
+  FormDialog,
+  SwitchField,
+  TextareaField,
+  TextField,
+  useSchemaForm,
+  type SchemaForm,
+} from '@oakestra/ui/form';
+import { AlertTriangleIcon, CheckIcon, LoaderCircleIcon } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useController, useFormContext, useWatch } from 'react-hook-form';
+import { z } from 'zod';
 
-import { BackendError, useModelInspection, useNodes, useSaveModel } from '../api';
+import { errorDetails, useModelInspection, useNodes, useSaveModel } from '../api';
 import { formatMb, splitLines } from '../lib';
 import {
   fitNodes,
@@ -55,23 +46,67 @@ import { capabilitiesOf } from './playground/decision';
 
 type MemoryUnit = 'GB' | 'MB';
 
-interface FormState {
-  name: string;
-  reference: string;
-  engineImage: string;
-  engineArgs: string;
-  command: string;
-  memory: string;
-  memoryUnit: MemoryUnit;
-  vgpus: string;
-  auto: boolean;
-  capabilities: Capability[];
-}
-
-type FieldName = 'name' | 'reference' | 'capabilities' | 'memory' | 'vgpus';
-type Errors = Partial<Record<FieldName, string>>;
-
 const MB_PER_GB = 1024;
+
+const toMb = (value: string, unit: MemoryUnit): number => {
+  const amount = Number(value);
+  return Math.round(unit === 'GB' ? amount * MB_PER_GB : amount);
+};
+
+// Mirrors validateModel in internal/deploy/models.go; the backend stays the authority and its
+// message lands on the field when it disagrees.
+const NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+const schema = z
+  .object({
+    name: z.string(),
+    reference: z.string(),
+    engineImage: z.string(),
+    engineArgs: z.string(),
+    command: z.string(),
+    memory: z.string(),
+    memoryUnit: z.enum(['GB', 'MB']),
+    vgpus: z.string(),
+    auto: z.boolean(),
+    capabilities: z.array(z.enum(['chat', 'embeddings', 'decisions'])),
+  })
+  .superRefine((form, ctx) => {
+    const issue = (path: string, message: string) =>
+      ctx.addIssue({ code: 'custom', path: [path], message });
+    const name = form.name.trim();
+    if (!name) issue('name', 'Enter a name.');
+    else if (!NAME_PATTERN.test(name)) issue('name', "Use up to 64 letters, digits, '.', '_' or '-'.");
+    else if (name.toLowerCase() === 'auto')
+      issue('name', '"auto" is reserved for automatic model selection.');
+
+    if (!form.reference.trim()) issue('reference', 'Enter the ModelPack reference.');
+    if (form.capabilities.length === 0) issue('capabilities', 'Pick at least one.');
+    else if (form.capabilities.includes('decisions') && form.capabilities.includes('embeddings'))
+      issue('capabilities', 'Decisions and Embeddings cannot be combined.');
+
+    const memory = Number(form.memory);
+    if (!form.memory.trim()) issue('memory', 'Enter how much memory the engine needs.');
+    else if (!Number.isFinite(memory) || toMb(form.memory, form.memoryUnit) <= 0)
+      issue('memory', 'Must be more than 0.');
+    else if (form.memoryUnit === 'MB' && !Number.isInteger(memory))
+      issue('memory', 'Use whole megabytes.');
+
+    const vgpus = Number(form.vgpus);
+    if (form.vgpus.trim() && (!Number.isInteger(vgpus) || vgpus < 0))
+      issue('vgpus', 'Use a whole number, 0 or more.');
+  });
+
+type FormState = z.infer<typeof schema>;
+
+/** Validation details of the backend, by its field names, onto the form's. */
+const SERVER_FIELDS: Record<string, keyof FormState> = {
+  name: 'name',
+  reference: 'reference',
+  memory_mb: 'memory',
+  vgpus: 'vgpus',
+  command: 'command',
+  capabilities: 'capabilities',
+};
 
 // Shown in GB unless that would need a fraction, so an odd value like 5000 MB is not turned into
 // 4.8828125 GB.
@@ -81,11 +116,6 @@ function memoryFields(mb: number | undefined): Pick<FormState, 'memory' | 'memor
     ? { memory: String(mb / MB_PER_GB), memoryUnit: 'GB' }
     : { memory: String(mb), memoryUnit: 'MB' };
 }
-
-const toMb = (value: string, unit: MemoryUnit): number => {
-  const amount = Number(value);
-  return Math.round(unit === 'GB' ? amount * MB_PER_GB : amount);
-};
 
 const fromModel = (model?: Model): FormState => ({
   name: model?.name ?? '',
@@ -101,11 +131,7 @@ const fromModel = (model?: Model): FormState => ({
 });
 
 const CAPABILITIES: { value: Capability; label: string; description: string }[] = [
-  {
-    value: 'chat',
-    label: 'Chat',
-    description: 'Chat completions and text completions.',
-  },
+  { value: 'chat', label: 'Chat', description: 'Chat completions and text completions.' },
   {
     value: 'embeddings',
     label: 'Embeddings',
@@ -131,6 +157,12 @@ const fromCatalog = (entry: CatalogModel): FormState => ({
   ...(entry.memory_mb > 0 ? { vgpus: String(entry.vgpus) } : {}),
 });
 
+/** Fields the inspection fills in until the user edits them. */
+const PREFILLED = ['name', 'memory', 'vgpus', 'engineArgs'] as const;
+type Prefilled = (typeof PREFILLED)[number];
+const isPrefilled = (field: string | undefined): field is Prefilled =>
+  (PREFILLED as readonly (string | undefined)[]).includes(field);
+
 /**
  * Catalog facts are all zero when the backend could not read the registry. Those fields stay
  * untouched so the inspection fills them in; the ones the entry did supply are kept as they are.
@@ -145,48 +177,35 @@ function catalogTouched(entry: CatalogModel): Set<Prefilled> {
   return touched;
 }
 
-/** Fields the inspection fills in until the user edits them. */
-const PREFILLED = ['name', 'memory', 'vgpus', 'engineArgs'] as const;
-type Prefilled = (typeof PREFILLED)[number];
-const isPrefilled = (field: string): field is Prefilled => (PREFILLED as readonly string[]).includes(field);
-
 /**
- * The fields the user has not edited, set from the inspection. Untouched engine arguments hold
+ * Sets the fields the user has not edited from the inspection. Untouched engine arguments hold
  * only an earlier suggestion, so they are replaced rather than merged: switching from a Qwen to a
  * Llama reference must not keep the Qwen parsers.
  */
 function prefill(
-  form: FormState,
+  form: Pick<SchemaForm<FormState>, 'setValue' | 'getValues'>,
   inspection: ModelInspection,
   reference: string,
   touched: ReadonlySet<Prefilled>,
-): FormState {
+) {
   const rec = inspection.recommended;
-  const next = { ...form };
-  if (!touched.has('name')) next.name = suggestName(reference) || form.name;
-  if (!touched.has('memory')) Object.assign(next, memoryFields(rec.memory_mb));
-  if (!touched.has('vgpus')) next.vgpus = String(rec.vgpus);
-  if (!touched.has('engineArgs')) {
-    next.engineArgs = rec.engine_args.join('\n');
+  if (!touched.has('name')) form.setValue('name', suggestName(reference) || form.getValues('name'));
+  if (!touched.has('memory')) {
+    const memory = memoryFields(rec.memory_mb);
+    form.setValue('memory', memory.memory);
+    form.setValue('memoryUnit', memory.memoryUnit);
   }
-  return next;
+  if (!touched.has('vgpus')) form.setValue('vgpus', String(rec.vgpus));
+  if (!touched.has('engineArgs')) form.setValue('engineArgs', rec.engine_args.join('\n'));
 }
-
-/** The recommendation applied on request: memory and GPUs replaced, missing flags added. */
-const applyRecommendation = (form: FormState, rec: ModelRecommendation): FormState => ({
-  ...form,
-  ...memoryFields(rec.memory_mb),
-  vgpus: String(rec.vgpus),
-  engineArgs: mergeArgs(splitLines(form.engineArgs), rec.engine_args).join('\n'),
-});
 
 /** Registry answers that say the reference cannot work; the others only mean "could not check". */
 const BLOCKING_REASONS = new Set(['not_found', 'not_modelpack', 'invalid_reference']);
 
-const reasonOf = (error: unknown): string | undefined =>
-  error instanceof BackendError && typeof error.details.reason === 'string'
-    ? error.details.reason
-    : undefined;
+const reasonOf = (error: unknown): string | undefined => {
+  const reason = errorDetails(error).reason;
+  return typeof reason === 'string' ? reason : undefined;
+};
 
 function useDebounced<T>(value: T, ms: number): T {
   const [debounced, setDebounced] = useState(value);
@@ -197,46 +216,7 @@ function useDebounced<T>(value: T, ms: number): T {
   return debounced;
 }
 
-// Mirrors validateModel in internal/deploy/models.go; the backend stays the authority and its
-// message is shown when it disagrees.
-const NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
-
-function validate(form: FormState): Errors {
-  const errors: Errors = {};
-  const name = form.name.trim();
-  if (!name) errors.name = 'Enter a name.';
-  else if (!NAME_PATTERN.test(name))
-    errors.name = "Use up to 64 letters, digits, '.', '_' or '-'.";
-  else if (name.toLowerCase() === 'auto')
-    errors.name = '"auto" is reserved for automatic model selection.';
-
-  if (!form.reference.trim()) errors.reference = 'Enter the ModelPack reference.';
-  if (form.capabilities.length === 0) errors.capabilities = 'Pick at least one.';
-  else if (form.capabilities.includes('decisions') && form.capabilities.includes('embeddings'))
-    errors.capabilities = 'Decisions and Embeddings cannot be combined.';
-
-  const memory = Number(form.memory);
-  if (!form.memory.trim()) errors.memory = 'Enter how much memory the engine needs.';
-  else if (!Number.isFinite(memory) || toMb(form.memory, form.memoryUnit) <= 0)
-    errors.memory = 'Must be more than 0.';
-  else if (form.memoryUnit === 'MB' && !Number.isInteger(memory))
-    errors.memory = 'Use whole megabytes.';
-
-  const vgpus = Number(form.vgpus);
-  if (form.vgpus.trim() && (!Number.isInteger(vgpus) || vgpus < 0))
-    errors.vgpus = 'Use a whole number, 0 or more.';
-  return errors;
-}
-
-const FIELD_IDS: Record<FieldName, string> = {
-  name: 'model-name',
-  reference: 'model-reference',
-  capabilities: 'model-serves-chat',
-  memory: 'model-memory',
-  vgpus: 'model-gpus',
-};
-
-function engineSummary(form: FormState): string {
+function engineSummary(form: Pick<FormState, 'engineImage' | 'engineArgs' | 'command'>): string {
   const args = splitLines(form.engineArgs).length;
   const parts = [form.engineImage.trim() || 'Default vLLM image'];
   if (args > 0) parts.push(plural(args, 'extra argument'));
@@ -246,8 +226,9 @@ function engineSummary(form: FormState): string {
 
 const PLACEHOLDERS = ['{model_path}', '{name}', '{port}', '{api_key}'];
 
-const chip =
-  'oai:rounded oai:bg-muted oai:px-1 oai:py-0.5 oai:font-mono oai:text-xs oai:text-foreground';
+/** A failure the form puts on one of its fields, like the client's own field errors. */
+const fieldFailure = (field: keyof FormState, message: string) =>
+  Object.assign(new Error(message), { fieldErrors: { [field]: message } });
 
 /**
  * Create dialog, or edit dialog when `model` is set. Remount it (key) to reset the form.
@@ -265,25 +246,57 @@ export function ModelDialog({
   deployed?: boolean;
   onClose: () => void;
 }) {
-  const [form, setForm] = useState(() => (catalog && !model ? fromCatalog(catalog) : fromModel(model)));
-  // No errors before the first submit; after that they update while typing.
-  const [submitted, setSubmitted] = useState(false);
-  // The stored engine_image is never empty (the backend fills in its default), so only args and
-  // a command count as "this model has custom engine settings worth showing".
-  const [engineOpen, setEngineOpen] = useState(
-    () => form.engineArgs.trim() !== '' || (model?.command?.length ?? 0) > 0,
-  );
   const save = useSaveModel();
+  const [initial] = useState(() => (catalog && !model ? fromCatalog(catalog) : fromModel(model)));
   // Catalog values are curated, so they count as already set: the inspection of the same artifact
   // must not replace them with its own guesses.
   const touched = useRef(catalog && !model ? catalogTouched(catalog) : new Set<Prefilled>());
-  const set = <K extends keyof FormState>(field: K, value: FormState[K]) => {
-    if (isPrefilled(field)) touched.current.add(field);
-    setForm((current) => ({ ...current, [field]: value }));
-  };
+  // Set below once the inspection has answered; read when saving.
+  const refusedRef = useRef<string | undefined>(undefined);
 
+  const form = useSchemaForm({
+    schema,
+    defaultValues: initial,
+    mapServerField: (path) => SERVER_FIELDS[path],
+    onSubmit: async (values) => {
+      // The registry already said this reference cannot work.
+      if (refusedRef.current) throw fieldFailure('reference', refusedRef.current);
+      const command = splitLines(values.command);
+      return save.mutateAsync({
+        id: model?.id,
+        input: {
+          name: values.name.trim(),
+          reference: values.reference.trim(),
+          engine_image: values.engineImage.trim(),
+          engine_args: splitLines(values.engineArgs),
+          command: command.length > 0 ? command : null,
+          memory_mb: toMb(values.memory, values.memoryUnit),
+          vgpus: Number(values.vgpus) || 0,
+          auto: values.auto,
+          capabilities: values.capabilities,
+        },
+      });
+    },
+    onSaved: onClose,
+  });
+
+  // useSchemaForm hands back a new object on every render, so effects depend on RHF's methods,
+  // which are stable; depending on `form` would rerun them on every render, and the setError
+  // below would then never settle.
+  const { watch, setValue, getValues, setError, clearErrors, getFieldState } = form;
+
+  useEffect(() => {
+    const subscription = watch((_, { name, type }) => {
+      // Only edits by the user count; the inspection's own setValue calls have no type.
+      if (type === 'change' && isPrefilled(name)) touched.current.add(name);
+    });
+    return () => subscription.unsubscribe();
+  }, [watch]);
+
+  const watched = useWatch({ control: form.control });
+  const typedReference = watched.reference ?? '';
   // Waits for a pause in typing, so the registry is asked once per reference and not per key.
-  const reference = useDebounced(inspectableReference(form.reference), 500);
+  const reference = useDebounced(inspectableReference(typedReference), 500);
   const inspection = useModelInspection(reference);
   const recommended = inspection.data?.recommended;
   const prefilledFrom = useRef<ModelInspection | undefined>(undefined);
@@ -293,432 +306,277 @@ export function ModelDialog({
     const data = inspection.data;
     if (model || !data || prefilledFrom.current === data) return;
     prefilledFrom.current = data;
-    setForm((current) => prefill(current, data, reference, touched.current));
-  }, [model, inspection.data, reference]);
+    prefill({ setValue, getValues }, data, reference, touched.current);
+  }, [model, inspection.data, reference, setValue, getValues]);
 
   // The inspection is for the debounced reference; while the input is ahead of it, its verdict
-  // is about the previous text and must not block Save.
-  const inspectedCurrent = !!reference && reference === inspectableReference(form.reference);
-  const inspectionReason = inspectedCurrent && inspection.isError ? reasonOf(inspection.error) : undefined;
+  // is about the previous text and must not block saving.
+  const inspectedCurrent = !!reference && reference === inspectableReference(typedReference);
+  const inspectionReason =
+    inspectedCurrent && inspection.isError ? reasonOf(inspection.error) : undefined;
   const referenceRefused =
     inspectionReason !== undefined && BLOCKING_REASONS.has(inspectionReason) && inspection.isError
       ? inspection.error.message
       : undefined;
-  // The server's verdict on the reference as last submitted; typing a new one clears it.
-  const [refused, setRefused] = useState<{ reference: string; message: string } | null>(null);
-  const serverRefused = refused && refused.reference === form.reference.trim() ? refused.message : undefined;
 
-  const errors: Errors = submitted ? validate(form) : {};
-  const referenceError = errors.reference ?? referenceRefused ?? serverRefused;
-  if (referenceError) errors.reference = referenceError;
-  const memoryMb = toMb(form.memory, form.memoryUnit);
-
-  function toggleCapability(capability: Capability, on: boolean) {
-    setForm((current) => {
-      const capabilities = CAPABILITIES.map((c) => c.value).filter((c) =>
-        c === capability ? on : current.capabilities.includes(c),
-      );
-      return { ...current, capabilities };
-    });
-  }
-
-  function changeUnit(unit: MemoryUnit) {
-    // Converting keeps the amount the same; a bare unit flip would silently change 16 GB to 16 MB.
-    setForm((current) => {
-      if (current.memoryUnit === unit) return current;
-      const amount = Number(current.memory);
-      if (!current.memory.trim() || !Number.isFinite(amount)) return { ...current, memoryUnit: unit };
-      const mb = toMb(current.memory, current.memoryUnit);
-      const next = unit === 'MB' ? mb : Math.round((mb / MB_PER_GB) * 100) / 100;
-      return { ...current, memoryUnit: unit, memory: String(next) };
-    });
-  }
-
-  function submit(event: React.FormEvent) {
-    event.preventDefault();
-    setSubmitted(true);
-    const problems = validate(form);
-    const first = (Object.keys(FIELD_IDS) as FieldName[]).find((field) => problems[field]);
-    if (first) {
-      document.getElementById(FIELD_IDS[first])?.focus();
-      return;
+  // The registry's verdict shows on the field at once, not only after a submit.
+  useEffect(() => {
+    refusedRef.current = referenceRefused;
+    if (referenceRefused) {
+      setError('reference', { type: 'inspection', message: referenceRefused });
+    } else if (getFieldState('reference').error?.type === 'inspection') {
+      clearErrors('reference');
     }
-    const command = splitLines(form.command);
-    save.mutate(
-      {
-        id: model?.id,
-        input: {
-          name: form.name.trim(),
-          reference: form.reference.trim(),
-          engine_image: form.engineImage.trim(),
-          engine_args: splitLines(form.engineArgs),
-          command: command.length > 0 ? command : null,
-          memory_mb: memoryMb,
-          vgpus: Number(form.vgpus) || 0,
-          auto: form.auto,
-          capabilities: form.capabilities,
-        },
-      },
-      {
-        onSuccess: onClose,
-        onError: (error) => {
-          const message = error instanceof BackendError ? error.details.reference : undefined;
-          if (typeof message === 'string') {
-            setRefused({ reference: form.reference.trim(), message });
-            document.getElementById(FIELD_IDS.reference)?.focus();
-          }
-        },
-      },
-    );
-  }
+  }, [referenceRefused, setError, getFieldState, clearErrors]);
+
+  const memoryMb = toMb(watched.memory ?? '', watched.memoryUnit ?? 'GB');
+  const memoryValid = memoryMb > 0 && !form.formState.errors.memory;
+  const capabilities = watched.capabilities ?? [];
+  // An empty image is the backend's default, which is new enough.
+  const oldImage =
+    capabilities.includes('decisions') &&
+    imageOlderThan(watched.engineImage ?? '', ...DECISIONS_SINCE);
 
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="oai:flex oai:max-h-[90vh] oai:flex-col oai:gap-0 oai:p-0 oai:sm:max-w-2xl">
-        <form className="oai:flex oai:min-h-0 oai:flex-1 oai:flex-col" onSubmit={submit} noValidate>
-          <DialogHeader className="oai:border-b oai:px-6 oai:pt-5 oai:pb-4">
-            <DialogTitle>{model ? `Edit ${model.name}` : 'Add model'}</DialogTitle>
-            <DialogDescription>
-              A model is a ModelPack artifact plus the engine that serves it. Place it on nodes on
-              the Placement page.
-            </DialogDescription>
-          </DialogHeader>
+    <FormDialog
+      open
+      onOpenChange={(open) => !open && onClose()}
+      form={form}
+      size="lg"
+      title={model ? `Edit ${model.name}` : 'Add model'}
+      description="A model is a ModelPack artifact plus the engine that serves it. Place it on nodes on the Placement page."
+      submitLabel={model ? 'Save changes' : 'Create model'}
+      errorTitle="Could not save the model"
+    >
+      <FormSection title="Model" variant="plain" layout="stack">
+        <TextField
+          name="name"
+          label="Name"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="qwen-7b"
+          description={
+            <>
+              What clients send as <InlineCode>model</InlineCode>. Also the name the engine serves.
+            </>
+          }
+        />
+        <div className="oai:flex oai:flex-col oai:gap-2">
+          <TextField
+            name="reference"
+            label="ModelPack reference"
+            mono
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="registry.example.com/models/qwen:7b"
+            description="OCI reference of the model artifact, mounted into the engine by the ModelPack CSI driver."
+          />
+          {reference ? (
+            <InspectionSummary inspection={inspection} refused={!!referenceRefused} />
+          ) : null}
+        </div>
+        <CheckboxGroupField
+          name="capabilities"
+          label="Serves"
+          orientation="horizontal"
+          disabled={deployed}
+          options={CAPABILITIES}
+          description={
+            deployed
+              ? 'Locked while the model has deployments. Remove them on the Placement page to change it.'
+              : capabilities.includes('decisions')
+                ? 'vLLM is started with --logprobs-mode=raw_logprobs, which decisions need.'
+                : 'A general model like Qwen3 serves chat and decisions from one engine; a dedicated decision checkpoint only serves decisions, and an embedding model only embeddings.'
+          }
+        />
+        {oldImage ? (
+          <Alert variant="warning">
+            <AlertTriangleIcon aria-hidden />
+            <AlertTitle>This engine image is too old for decisions</AlertTitle>
+            <AlertDescription>
+              vLLM serves /v1/systemone from v0.32 and /v1/decisions from v0.33. Use a newer image,
+              or leave the image empty for the default.
+            </AlertDescription>
+          </Alert>
+        ) : null}
+      </FormSection>
 
-          <div className="oai:min-h-0 oai:flex-1 oai:overflow-y-auto oai:px-6 oai:py-5">
-            <FieldGroup className="oai:gap-6">
-              {save.isError && !serverRefused ? (
-                <Alert variant="destructive">
-                  <AlertCircleIcon aria-hidden />
-                  <AlertTitle>Could not save the model</AlertTitle>
-                  <AlertDescription>{save.error.message}</AlertDescription>
-                </Alert>
-              ) : null}
+      <FormSection title="Resources" variant="plain" layout="stack">
+        <FormGrid>
+          <MemoryField memoryMb={memoryMb} />
+          <TextField
+            name="vgpus"
+            label="GPUs"
+            type="number"
+            inputMode="numeric"
+            min={0}
+            step={1}
+            description="The default vLLM image needs 1. 0 runs on CPU only."
+          />
+        </FormGrid>
+        {recommended ? (
+          <RecommendationLine
+            recommended={recommended}
+            current={{
+              memoryMb,
+              vgpus: Number(watched.vgpus),
+              engineArgs: splitLines(watched.engineArgs ?? ''),
+            }}
+            onApply={() => {
+              touched.current.add('memory').add('vgpus').add('engineArgs');
+              const memory = memoryFields(recommended.memory_mb);
+              const options = { shouldDirty: true, shouldValidate: form.formState.isSubmitted };
+              form.setValue('memory', memory.memory, options);
+              form.setValue('memoryUnit', memory.memoryUnit, options);
+              form.setValue('vgpus', String(recommended.vgpus), options);
+              form.setValue(
+                'engineArgs',
+                mergeArgs(splitLines(form.getValues('engineArgs')), recommended.engine_args).join(
+                  '\n',
+                ),
+                options,
+              );
+            }}
+          />
+        ) : null}
+        {memoryValid ? (
+          <NodeFitSummary memoryMb={memoryMb} vgpus={Number(watched.vgpus) || 0} />
+        ) : null}
+        <SwitchField
+          name="auto"
+          label="Eligible for auto"
+          description={
+            <>
+              Requests with <InlineCode>"model": "auto"</InlineCode> may be routed to this model by
+              the scheduler.
+            </>
+          }
+        />
+      </FormSection>
 
-              <FieldSet className="oai:gap-4">
-                <FieldLegend>Model</FieldLegend>
-                <Field data-invalid={!!errors.name}>
-                  <FieldLabel htmlFor="model-name">Name</FieldLabel>
-                  <Input
-                    id="model-name"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={form.name}
-                    onChange={(e) => set('name', e.target.value)}
-                    placeholder="qwen-7b"
-                    aria-invalid={!!errors.name}
-                    aria-describedby="model-name-hint"
-                  />
-                  <FieldDescription id="model-name-hint">
-                    What clients send as <code className={chip}>model</code>. Also the name the
-                    engine serves.
-                  </FieldDescription>
-                  <FieldError>{errors.name}</FieldError>
-                </Field>
-                <Field data-invalid={!!errors.reference}>
-                  <FieldLabel htmlFor="model-reference">ModelPack reference</FieldLabel>
-                  <Input
-                    id="model-reference"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="oai:font-mono oai:text-[13px]"
-                    value={form.reference}
-                    onChange={(e) => set('reference', e.target.value)}
-                    placeholder="registry.example.com/models/qwen:7b"
-                    aria-invalid={!!errors.reference}
-                    aria-describedby="model-reference-hint"
-                  />
-                  <FieldDescription id="model-reference-hint">
-                    OCI reference of the model artifact, mounted into the engine by the ModelPack
-                    CSI driver.
-                  </FieldDescription>
-                  <FieldError>{errors.reference}</FieldError>
-                  {reference ? (
-                    <InspectionSummary inspection={inspection} refused={!!referenceRefused} />
-                  ) : null}
-                </Field>
-                <ServesField
-                  value={form.capabilities}
-                  engineImage={form.engineImage}
-                  locked={deployed}
-                  error={errors.capabilities}
-                  onToggle={toggleCapability}
-                />
-              </FieldSet>
-
-              <FieldSeparator />
-
-              <FieldSet className="oai:gap-4">
-                <FieldLegend>Resources</FieldLegend>
-                <div className="oai:grid oai:gap-4 oai:sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-                  <Field data-invalid={!!errors.memory}>
-                    <FieldLabel htmlFor="model-memory">Memory</FieldLabel>
-                    <div className="oai:flex oai:gap-2">
-                      <Input
-                        id="model-memory"
-                        type="number"
-                        inputMode="decimal"
-                        min={0}
-                        step={form.memoryUnit === 'GB' ? 'any' : 1}
-                        placeholder={form.memoryUnit === 'GB' ? '16' : '16384'}
-                        value={form.memory}
-                        onChange={(e) => set('memory', e.target.value)}
-                        aria-invalid={!!errors.memory}
-                        aria-describedby="model-memory-hint"
-                      />
-                      <ToggleGroup
-                        type="single"
-                        variant="outline"
-                        aria-label="Memory unit"
-                        value={form.memoryUnit}
-                        // Radix reports '' when the active item is clicked again; keep the unit.
-                        onValueChange={(unit) => unit && changeUnit(unit as MemoryUnit)}
-                        className="oai:shrink-0"
-                      >
-                        <ToggleGroupItem value="GB" className="oai:px-3">
-                          GB
-                        </ToggleGroupItem>
-                        <ToggleGroupItem value="MB" className="oai:px-3">
-                          MB
-                        </ToggleGroupItem>
-                      </ToggleGroup>
-                    </div>
-                    <FieldDescription id="model-memory-hint">
-                      {form.memoryUnit === 'GB' && memoryMb > 0 && !errors.memory
-                        ? `Requests ${memoryMb} MB. A node needs this much free memory.`
-                        : 'A node needs this much free memory to take the model.'}
-                    </FieldDescription>
-                    <FieldError>{errors.memory}</FieldError>
-                  </Field>
-                  <Field data-invalid={!!errors.vgpus}>
-                    <FieldLabel htmlFor="model-gpus">GPUs</FieldLabel>
-                    <Input
-                      id="model-gpus"
-                      type="number"
-                      inputMode="numeric"
-                      min={0}
-                      step={1}
-                      value={form.vgpus}
-                      onChange={(e) => set('vgpus', e.target.value)}
-                      aria-invalid={!!errors.vgpus}
-                      aria-describedby="model-gpus-hint"
-                    />
-                    <FieldDescription id="model-gpus-hint">
-                      The default vLLM image needs 1. 0 runs on CPU only.
-                    </FieldDescription>
-                    <FieldError>{errors.vgpus}</FieldError>
-                  </Field>
-                </div>
-                {recommended ? (
-                  <RecommendationLine
-                    recommended={recommended}
-                    form={form}
-                    onApply={() => {
-                      touched.current.add('memory').add('vgpus').add('engineArgs');
-                      setForm((current) => applyRecommendation(current, recommended));
-                    }}
-                  />
-                ) : null}
-                {memoryMb > 0 && !errors.memory ? (
-                  <NodeFitSummary memoryMb={memoryMb} vgpus={Number(form.vgpus) || 0} />
-                ) : null}
-                <Field
-                  orientation="horizontal"
-                  className="oai:items-start oai:rounded-lg oai:border oai:p-4"
-                >
-                  <FieldContent>
-                    <FieldLabel htmlFor="model-auto">Eligible for auto</FieldLabel>
-                    <FieldDescription>
-                      Requests with <code className={chip}>"model": "auto"</code> may be routed to
-                      this model by the scheduler.
-                    </FieldDescription>
-                  </FieldContent>
-                  <Switch
-                    id="model-auto"
-                    checked={form.auto}
-                    onCheckedChange={(v) => set('auto', v)}
-                  />
-                </Field>
-              </FieldSet>
-
-              <FieldSeparator />
-
-              <Collapsible
-                open={engineOpen}
-                onOpenChange={setEngineOpen}
-                className="oai:rounded-lg oai:border"
-              >
-                <CollapsibleTrigger className="oai:group oai:flex oai:w-full oai:cursor-pointer oai:items-center oai:justify-between oai:gap-3 oai:rounded-lg oai:px-4 oai:py-3 oai:text-left oai:outline-none oai:hover:bg-muted/60 oai:focus-visible:bg-muted/60 oai:data-[state=open]:rounded-b-none oai:data-[state=open]:border-b">
-                  <span className="oai:min-w-0">
-                    <span className="oai:block oai:text-sm oai:font-medium">Engine</span>
-                    <span className="oai:block oai:truncate oai:text-xs oai:text-muted-foreground">
-                      {engineOpen
-                        ? 'Image, extra arguments and command override.'
-                        : engineSummary(form)}
-                    </span>
-                  </span>
-                  <ChevronDownIcon
-                    aria-hidden
-                    className="oai:size-4 oai:shrink-0 oai:text-muted-foreground oai:transition-transform oai:group-data-[state=open]:rotate-180"
-                  />
-                </CollapsibleTrigger>
-                <CollapsibleContent>
-                  <FieldGroup className="oai:gap-5 oai:p-4">
-                    <Field>
-                      <FieldLabel htmlFor="model-image">Engine image</FieldLabel>
-                      <Input
-                        id="model-image"
-                        autoComplete="off"
-                        spellCheck={false}
-                        className="oai:font-mono oai:text-[13px]"
-                        value={form.engineImage}
-                        onChange={(e) => set('engineImage', e.target.value)}
-                        placeholder="docker.io/vllm/vllm-openai"
-                        aria-describedby="model-image-hint"
-                      />
-                      <FieldDescription id="model-image-hint">
-                        Leave empty for the default vLLM image.
-                      </FieldDescription>
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="model-args">Extra engine arguments</FieldLabel>
-                      <Textarea
-                        id="model-args"
-                        rows={3}
-                        spellCheck={false}
-                        className="oai:font-mono oai:text-[13px]"
-                        value={form.engineArgs}
-                        onChange={(e) => set('engineArgs', e.target.value)}
-                        placeholder={'--reasoning-parser=qwen3\n--enable-auto-tool-choice\n--tool-call-parser=hermes'}
-                        aria-describedby="model-args-hint"
-                      />
-                      <FieldDescription id="model-args-hint">
-                        One argument per line, appended to the engine command. With vLLM the addon adds
-                        --max-model-len=auto, and --gpu-memory-utilization on GPUs without their own
-                        memory, unless you set them here.
-                      </FieldDescription>
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="model-command">Command override</FieldLabel>
-                      <Textarea
-                        id="model-command"
-                        rows={4}
-                        spellCheck={false}
-                        className="oai:font-mono oai:text-[13px]"
-                        value={form.command}
-                        onChange={(e) => set('command', e.target.value)}
-                        placeholder={'python\n-m\nmy.server\n--model\n{model_path}'}
-                        aria-describedby="model-command-hint"
-                      />
-                      <FieldDescription id="model-command-hint">
-                        Optional. Replaces the image entrypoint, one argument per line, starting
-                        with the executable. Placeholders:{' '}
-                        {PLACEHOLDERS.map((placeholder, index) => (
-                          <span key={placeholder}>
-                            {index > 0 ? ' ' : null}
-                            <code className={chip}>{placeholder}</code>
-                          </span>
-                        ))}
-                      </FieldDescription>
-                    </Field>
-                  </FieldGroup>
-                </CollapsibleContent>
-              </Collapsible>
-            </FieldGroup>
-          </div>
-
-          <DialogFooter className="oai:border-t oai:px-6 oai:py-4">
-            <Button type="button" variant="outline" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={save.isPending || !!referenceRefused}>
-              {save.isPending ? (
-                <>
-                  <LoaderCircleIcon aria-hidden className="oai:animate-spin" />
-                  Saving...
-                </>
-              ) : model ? (
-                'Save changes'
-              ) : (
-                'Create model'
-              )}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+      <FormSection
+        title="Engine"
+        variant="plain"
+        layout="stack"
+        collapsible
+        // The stored engine_image is never empty (the backend fills in its default), so only
+        // args and a command count as custom engine settings worth showing.
+        defaultOpen={initial.engineArgs.trim() !== '' || (model?.command?.length ?? 0) > 0}
+        summary={engineSummary({
+          engineImage: watched.engineImage ?? '',
+          engineArgs: watched.engineArgs ?? '',
+          command: watched.command ?? '',
+        })}
+      >
+        <TextField
+          name="engineImage"
+          label="Engine image"
+          mono
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="docker.io/vllm/vllm-openai"
+          description="Leave empty for the default vLLM image."
+        />
+        <TextareaField
+          name="engineArgs"
+          label="Extra engine arguments"
+          mono
+          rows={3}
+          spellCheck={false}
+          placeholder={'--reasoning-parser=qwen3\n--enable-auto-tool-choice\n--tool-call-parser=hermes'}
+          description="One argument per line, appended to the engine command. With vLLM the addon adds --max-model-len=auto, and --gpu-memory-utilization on GPUs without their own memory, unless you set them here."
+        />
+        <TextareaField
+          name="command"
+          label="Command override"
+          optional
+          mono
+          rows={4}
+          spellCheck={false}
+          placeholder={'python\n-m\nmy.server\n--model\n{model_path}'}
+          description={
+            <>
+              Replaces the image entrypoint, one argument per line, starting with the executable.
+              Placeholders:{' '}
+              {PLACEHOLDERS.map((placeholder, index) => (
+                <span key={placeholder}>
+                  {index > 0 ? ' ' : null}
+                  <InlineCode>{placeholder}</InlineCode>
+                </span>
+              ))}
+            </>
+          }
+        />
+      </FormSection>
+    </FormDialog>
   );
 }
 
-/** Which API families the model serves, as checkbox cards. */
-function ServesField({
-  value,
-  engineImage,
-  locked,
-  error,
-  onToggle,
-}: {
-  value: Capability[];
-  engineImage: string;
-  locked: boolean;
-  error: string | undefined;
-  onToggle: (capability: Capability, on: boolean) => void;
-}) {
-  const decisions = value.includes('decisions');
-  // An empty image is the backend's default, which is new enough.
-  const oldImage = decisions && imageOlderThan(engineImage, ...DECISIONS_SINCE);
+/**
+ * The amount and its unit, bound to `memory` and `memoryUnit`. Switching the unit converts the
+ * amount, which no bound field of @oakestra/ui can do, so this one is wired by hand.
+ */
+function MemoryField({ memoryMb }: { memoryMb: number }) {
+  const id = useId();
+  const { control, getValues } = useFormContext<FormState>();
+  const { field: memoryField, fieldState: memoryState } = useController({ name: 'memory', control });
+  const { field: unitField } = useController({ name: 'memoryUnit', control });
+  const error = memoryState.error?.message;
+
+  function changeUnit(next: MemoryUnit) {
+    // Converting keeps the amount the same; a bare unit flip would silently change 16 GB to 16 MB.
+    const current = getValues();
+    if (current.memoryUnit === next) return;
+    const amount = Number(current.memory);
+    if (current.memory.trim() && Number.isFinite(amount)) {
+      const mb = toMb(current.memory, current.memoryUnit);
+      memoryField.onChange(String(next === 'MB' ? mb : Math.round((mb / MB_PER_GB) * 100) / 100));
+    }
+    unitField.onChange(next);
+  }
+
   return (
-    <FieldSet className="oai:gap-0" data-invalid={!!error} aria-describedby="model-serves-hint">
-      <FieldLegend variant="label">Serves</FieldLegend>
-      <div className="oai:grid oai:gap-2 oai:sm:grid-cols-3">
-        {CAPABILITIES.map((option) => {
-          const id = `model-serves-${option.value}`;
-          return (
-            <label
-              key={option.value}
-              htmlFor={id}
-              className="oai:flex oai:cursor-pointer oai:items-start oai:gap-3 oai:rounded-lg oai:border oai:p-3 oai:transition-colors oai:hover:bg-muted/40 oai:has-[[data-state=checked]]:border-primary/50 oai:has-[[data-state=checked]]:bg-primary/5 oai:has-[:disabled]:cursor-not-allowed oai:has-[:disabled]:opacity-70"
-            >
-              <Checkbox
-                id={id}
-                className="oai:mt-0.5"
-                checked={value.includes(option.value)}
-                disabled={locked}
-                onCheckedChange={(checked) => onToggle(option.value, checked === true)}
-                aria-labelledby={`${id}-label`}
-                aria-describedby={`${id}-hint`}
-                aria-invalid={!!error}
-              />
-              <span className="oai:grid oai:gap-0.5">
-                <span id={`${id}-label`} className="oai:text-sm oai:font-medium">
-                  {option.label}
-                </span>
-                <span id={`${id}-hint`} className="oai:text-xs oai:text-muted-foreground">
-                  {option.description}
-                </span>
-              </span>
-            </label>
-          );
-        })}
+    <Field data-invalid={memoryState.invalid || undefined} className="oai:gap-1.5">
+      <FieldLabel htmlFor={`${id}-memory`}>Memory</FieldLabel>
+      <div className="oai:flex oai:gap-2">
+        <Input
+          {...memoryField}
+          id={`${id}-memory`}
+          type="number"
+          inputMode="decimal"
+          min={0}
+          step={unitField.value === 'GB' ? 'any' : 1}
+          placeholder={unitField.value === 'GB' ? '16' : '16384'}
+          aria-invalid={memoryState.invalid || undefined}
+          aria-describedby={error ? `${id}-error` : `${id}-hint`}
+        />
+        <ToggleGroup
+          type="single"
+          variant="outline"
+          aria-label="Memory unit"
+          value={unitField.value}
+          // Radix reports '' when the active item is clicked again; keep the unit.
+          onValueChange={(next) => next && changeUnit(next as MemoryUnit)}
+          className="oai:shrink-0"
+        >
+          <ToggleGroupItem value="GB" className="oai:px-3">
+            GB
+          </ToggleGroupItem>
+          <ToggleGroupItem value="MB" className="oai:px-3">
+            MB
+          </ToggleGroupItem>
+        </ToggleGroup>
       </div>
-      <FieldDescription id="model-serves-hint" className="oai:mt-2">
-        {locked
-          ? 'Locked while the model has deployments. Remove them on the Placement page to change it.'
-          : decisions
-            ? 'vLLM is started with --logprobs-mode=raw_logprobs, which decisions need.'
-            : 'A general model like Qwen3 serves chat and decisions from one engine; a dedicated decision checkpoint only serves decisions, and an embedding model only embeddings.'}
-      </FieldDescription>
-      <FieldError className="oai:mt-2">{error}</FieldError>
-      {oldImage ? (
-        <Alert variant="warning" className="oai:mt-3">
-          <AlertTriangleIcon aria-hidden />
-          <AlertTitle>This engine image is too old for decisions</AlertTitle>
-          <AlertDescription>
-            vLLM serves /v1/systemone from v0.32 and /v1/decisions from v0.33. Use a newer image, or
-            leave the image empty for the default.
-          </AlertDescription>
-        </Alert>
-      ) : null}
-    </FieldSet>
+      {error ? (
+        <FieldError id={`${id}-error`}>{error}</FieldError>
+      ) : (
+        <FieldDescription id={`${id}-hint`}>
+          {unitField.value === 'GB' && memoryMb > 0
+            ? `Requests ${memoryMb} MB. A node needs this much free memory.`
+            : 'A node needs this much free memory to take the model.'}
+        </FieldDescription>
+      )}
+    </Field>
   );
 }
 
@@ -728,15 +586,15 @@ function InspectionSummary({
   refused,
 }: {
   inspection: ReturnType<typeof useModelInspection>;
-  /** The reference field already shows this error in red. */
+  /** The reference field already shows this error. */
   refused: boolean;
 }) {
   if (inspection.isPending) {
     return (
-      <FieldDescription className="oai:flex oai:items-center oai:gap-2">
-        <LoaderCircleIcon aria-hidden className="oai:size-3.5 oai:animate-spin" />
+      <p className="oai:flex oai:items-center oai:gap-2 oai:text-sm oai:text-muted-foreground">
+        <LoaderCircleIcon aria-hidden className="oai:size-4 oai:animate-spin" />
         Reading the model from its registry...
-      </FieldDescription>
+      </p>
     );
   }
   if (inspection.isError) {
@@ -752,19 +610,15 @@ function InspectionSummary({
       );
     }
     return (
-      <FieldDescription role="status">
-        Could not read the model: {inspection.error.message}
-      </FieldDescription>
+      <p role="status" className="oai:text-sm oai:text-muted-foreground">
+        Could not read the model: {inspection.error.message}.
+      </p>
     );
   }
   const { model, recommended } = inspection.data;
   const facts = [model.family, model.param_size, model.precision].filter(Boolean).join(' · ');
   return (
-    <div
-      role="status"
-      aria-label="Model details"
-      className="oai:flex oai:flex-wrap oai:items-center oai:gap-1.5"
-    >
+    <div role="status" aria-label="Model details" className="oai:flex oai:flex-wrap oai:items-center oai:gap-1.5">
       {facts ? <Badge variant="secondary">{facts}</Badge> : null}
       {model.weights_bytes > 0 ? (
         <Badge variant="outline">{formatGb(model.weights_bytes)} weights</Badge>
@@ -786,25 +640,24 @@ function InspectionSummary({
 /** The recommendation, with a button to use it once the form differs from it. */
 function RecommendationLine({
   recommended,
-  form,
+  current,
   onApply,
 }: {
   recommended: ModelRecommendation;
-  form: FormState;
+  current: { memoryMb: number; vgpus: number; engineArgs: string[] };
   onApply: () => void;
 }) {
-  const args = splitLines(form.engineArgs);
   const applied =
-    toMb(form.memory, form.memoryUnit) === recommended.memory_mb &&
-    Number(form.vgpus) === recommended.vgpus &&
-    mergeArgs(args, recommended.engine_args).length === args.length;
-  const gpus = plural(recommended.vgpus, 'GPU');
+    current.memoryMb === recommended.memory_mb &&
+    current.vgpus === recommended.vgpus &&
+    mergeArgs(current.engineArgs, recommended.engine_args).length === current.engineArgs.length;
   return (
-    <div className="oai:flex oai:flex-wrap oai:items-center oai:justify-between oai:gap-2 oai:rounded-lg oai:bg-muted/50 oai:px-3 oai:py-2 oai:text-sm">
+    <div className="oai:flex oai:flex-wrap oai:items-center oai:justify-between oai:gap-2 oai:rounded-md oai:bg-muted oai:px-3 oai:py-2 oai:text-sm">
       <span className="oai:text-muted-foreground">
         Recommended: <span className="oai:text-foreground">{formatMb(recommended.memory_mb)}</span>{' '}
-        and <span className="oai:text-foreground">{gpus}</span>, enough for the weights and a{' '}
-        {formatTokens(recommended.context_length)} token context. More memory gives a longer one.
+        and <span className="oai:text-foreground">{plural(recommended.vgpus, 'GPU')}</span>, enough
+        for the weights and a {formatTokens(recommended.context_length)} token context. More memory
+        gives a longer one.
       </span>
       {applied ? null : (
         <Button type="button" variant="outline" size="sm" onClick={onApply}>
@@ -818,8 +671,10 @@ function RecommendationLine({
 /** Which nodes could run the model with the resources as entered. */
 function NodeFitSummary({ memoryMb, vgpus }: { memoryMb: number; vgpus: number }) {
   const nodes = useNodes();
-  if (!nodes.data) return null;
-  const fits = fitNodes(nodes.data.nodes, memoryMb, vgpus);
+  const fits = useMemo(
+    () => (nodes.data ? fitNodes(nodes.data.nodes, memoryMb, vgpus) : []),
+    [nodes.data, memoryMb, vgpus],
+  );
   // Without a node that has the CSI driver nothing can be placed anyway; the Placement page
   // explains that.
   if (fits.length === 0) return null;
@@ -844,11 +699,12 @@ function NodeFitSummary({ memoryMb, vgpus }: { memoryMb: number; vgpus: number }
     );
   }
   const names = good.map((f) => f.node.name);
-  const shown = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
+  const shown =
+    names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
   const busy = good.filter((f) => f.busy);
   return (
     <p className="oai:flex oai:items-start oai:gap-2 oai:text-sm oai:text-muted-foreground">
-      <CheckIcon aria-hidden className="oai:mt-0.5 oai:size-4 oai:shrink-0 oai:text-success" />
+      <CheckIcon aria-hidden className="oai:mt-0.5 oai:size-4 oai:shrink-0" />
       <span>
         Fits on {shown}.
         {busy.length > 0

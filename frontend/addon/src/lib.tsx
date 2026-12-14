@@ -1,11 +1,10 @@
 import {
-  formatDateTime,
+  createToneMap,
+  formatCount as formatCompact,
   formatMegabytes,
-  formatRelativeTime,
+  humanizeState,
   StatusBadge,
-  type StatusTone,
 } from '@oakestra/ui';
-
 import { useEffect, useState } from 'react';
 
 import type { Deployment, DeploymentPhase, DeploymentState, PullProgress } from './types';
@@ -15,11 +14,7 @@ export function formatMb(mb: number): string {
   return formatMegabytes(mb, mb >= 10 * 1024 ? 0 : 1);
 }
 
-export function formatTime(ms: number | null): string {
-  return ms === null ? 'never' : formatDateTime(new Date(ms));
-}
-
-const DEPLOYMENT_TONES: Record<DeploymentState, StatusTone> = {
+const deploymentTone = createToneMap<DeploymentState>({
   pending: 'info',
   scheduling: 'info',
   starting: 'info',
@@ -27,7 +22,7 @@ const DEPLOYMENT_TONES: Record<DeploymentState, StatusTone> = {
   ready: 'success',
   unhealthy: 'warning',
   failed: 'destructive',
-};
+});
 
 /** Whole percent downloaded, or null while the total is unknown. Floored so 99.9% never reads as done. */
 export function pullPercent(pull: PullProgress): number | null {
@@ -74,7 +69,7 @@ export function pullHint(deployment: Deployment): string {
 export const isBackgroundPulling = (d: Deployment): boolean => d.state === 'failed' && d.pull?.state === 'pulling';
 
 /** A state the lifecycle loop is still moving: the badge pulses and the list polls faster. */
-export const isTransient = (state: DeploymentState): boolean => DEPLOYMENT_TONES[state] === 'info';
+export const isTransient = (state: DeploymentState): boolean => deploymentTone(state) === 'info';
 
 export const PHASE_LABELS: Record<Exclude<DeploymentPhase, ''>, string> = {
   creating: 'Creating service',
@@ -114,9 +109,14 @@ function useTicker(active: boolean): number {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!active) return;
-    setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
+    const tick = () => setNow(Date.now());
+    // `now` is stale from the last time the badge was active, so catch up before the first second.
+    const first = setTimeout(tick, 0);
+    const id = setInterval(tick, 1000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(id);
+    };
   }, [active]);
   return now;
 }
@@ -143,14 +143,14 @@ export function DeploymentStateBadge({
   percent?: number | null;
 }) {
   const transient = isTransient(state);
-  const label = phase ? (short ? SHORT_PHASE_LABELS : PHASE_LABELS)[phase] : state;
+  const label = phase ? (short ? SHORT_PHASE_LABELS : PHASE_LABELS)[phase] : humanizeState(state);
   const timed = transient && !!phase && phaseSince > 0;
   const clock = useTicker(timed && now === undefined);
   // A canvas slot has no room for both numbers, and the percentage says more than the clock.
   const detail =
     percent !== null ? `${percent}%` : timed ? formatElapsed((now ?? clock) - phaseSince) : '';
   return (
-    <StatusBadge tone={DEPLOYMENT_TONES[state]} pulse={transient}>
+    <StatusBadge tone={deploymentTone(state)} pulse={transient}>
       {detail ? `${label} · ${detail}` : label}
     </StatusBadge>
   );
@@ -185,16 +185,9 @@ export const splitLines = (text: string): string[] =>
     .map((line) => line.trim())
     .filter(Boolean);
 
-/** Compact "5 minutes ago" for tables; pair it with `formatTime` in a title for the exact moment. */
-export function formatRelative(ms: number | null): string {
-  return ms === null ? 'never' : formatRelativeTime(ms);
-}
-
-const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
-
-/** Counts as people read them: 950, 12.3K, 4.1M. */
+/** Counts as people read them: 950, 12.3K, 4.1M. Whole below a thousand, so 71.4 reads 71. */
 export function formatCount(n: number): string {
-  return n < 1000 ? String(Math.round(n)) : compact.format(n);
+  return formatCompact(Math.round(n));
 }
 
 /** Tokens per second: "-" when nothing was measured, one decimal below 100. */

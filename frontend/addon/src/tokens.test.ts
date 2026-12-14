@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { formatTokensInput, limitHint, parseTokens } from './tokens';
+import { limitHint, parseTokens } from './tokens';
 
 describe('parseTokens', () => {
   it.each([
@@ -25,16 +25,6 @@ describe('parseTokens', () => {
       expect(parseTokens(text)).toBeNull();
     },
   );
-});
-
-describe('formatTokensInput', () => {
-  it('groups plain digits and leaves shorthand alone', () => {
-    expect(formatTokensInput('1000000')).toBe('1,000,000');
-    expect(formatTokensInput('1,0000')).toBe('10,000');
-    expect(formatTokensInput('1.5')).toBe('1.5');
-    expect(formatTokensInput('500k')).toBe('500k');
-    expect(formatTokensInput('')).toBe('');
-  });
 });
 
 describe('limitHint', () => {

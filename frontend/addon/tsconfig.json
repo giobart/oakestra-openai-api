@@ -21,18 +21,13 @@
     "resolveJsonModule": true,
     "skipLibCheck": true,
     "noEmit": true,
-    // The linked SDK is TypeScript source with explicit `.ts` imports.
     "allowImportingTsExtensions": true,
-    "types": ["vite/client", "node", "@oakestra/dashboard-sdk/vite/client"],
-    "paths": {
-      // Two React installs meet here: ours and the dashboard checkout's (seen by the linked SDK
-      // and @oakestra/ui sources). Pinning the types to ours keeps ReactNode, ComponentType and
-      // friends identical, otherwise every prop crossing the boundary mismatches.
-      "react": ["./node_modules/@types/react"],
-      "react/*": ["./node_modules/@types/react/*"],
-      "react-dom": ["./node_modules/@types/react-dom"],
-      "react-dom/*": ["./node_modules/@types/react-dom/*"]
-    }
+    "types": [
+      "vite/client",
+      "node",
+      "@oakestra/dashboard-sdk/vite/client",
+      "@testing-library/jest-dom/vitest"
+    ]
   },
-  "include": ["src", "test", "vite.config.ts", "vitest.config.ts"]
+  "include": ["src", "test", "vite.config.ts", "eslint.config.js"]
 }

@@ -9,13 +9,21 @@ export function UsageMeter({
   used,
   limit,
   username,
+  span,
 }: {
   used: number;
   limit: number | null;
   username: string;
+  /** The quota window, "30 days": usage counts within it. */
+  span: string;
 }) {
   if (limit === null) {
-    return <span className="oai:tabular-nums">{formatCount(used)}</span>;
+    return (
+      <span className="oai:text-sm oai:tabular-nums">
+        {formatCount(used)}
+        <span className="oai:text-muted-foreground"> used in {span}</span>
+      </span>
+    );
   }
   // A limit of 0 is reached by any use at all, and also before it.
   const percent = limit === 0 ? 100 : (used / limit) * 100;
@@ -24,11 +32,11 @@ export function UsageMeter({
   const whole = Math.floor(percent);
   const shown = percent > 0 && whole === 0 ? '<1' : String(whole);
   return (
-    <div className="oai:ml-auto oai:flex oai:w-36 oai:flex-col oai:gap-1.5">
+    <div className="oai:flex oai:flex-col oai:gap-1.5" title={`Used in the last ${span}`}>
       <div className="oai:flex oai:items-baseline oai:justify-between oai:gap-2 oai:text-sm oai:tabular-nums">
         <span>
           {formatCount(used)}
-          <span className="oai:text-muted-foreground"> / {formatCount(limit)}</span>
+          <span className="oai:text-muted-foreground">/{formatCount(limit)}</span>
         </span>
         <span
           className={cn(

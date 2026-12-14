@@ -1,31 +1,23 @@
 # syntax=docker/dockerfile:1
 #
-# Build contexts:
-#   - the default context is this frontend/addon/ folder
-#   - the named context "dashboard" is a checkout of the dashboard (dashboard-v2); the addon links
-#     its SDK and UI packages from source
+# @oakestra/* comes from GitHub Packages and needs a token. Pass it as a build secret so it stays
+# out of the image:
 #
-#   docker buildx build --build-context dashboard=../../../dashboard-v2 \
+#   NODE_AUTH_TOKEN=$(gh auth token) docker buildx build --secret id=NODE_AUTH_TOKEN \
 #     --build-arg ADDON_NAME=openai-api -t openai-api-addon-ui .
-#
-# The checkouts are laid out as /work/dashboard-v2 and /work/oakestra-openai-api/frontend/addon
-# because package.json links the dashboard packages by the relative path
-# ../../../dashboard-v2/packages/*.
 
 # The output is static files, so build once on the host's platform rather than under emulation.
 FROM --platform=$BUILDPLATFORM node:24-slim AS build
 RUN npm install --global pnpm@12.16.1
+# pnpm only expands ${VAR} in credentials from the user config. This holds the placeholder; the
+# secret mount below provides the value.
+RUN printf '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n' > /root/.npmrc
 WORKDIR /work
 
-# Host node_modules and dist would be wrong for this platform (and huge), so keep them out.
-COPY --from=dashboard --exclude=**/node_modules --exclude=**/dist . dashboard-v2/
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
-    cd dashboard-v2 && pnpm install --frozen-lockfile \
-      --filter "@oakestra/dashboard-sdk..." --filter "@oakestra/ui..."
-
-WORKDIR /work/oakestra-openai-api/frontend/addon
-COPY package.json pnpm-lock.yaml ./
-RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile
+    --mount=type=secret,id=NODE_AUTH_TOKEN,env=NODE_AUTH_TOKEN,required=true \
+    pnpm install --frozen-lockfile
 
 # The name is baked into the Module Federation container, so it is a build argument.
 ARG ADDON_NAME=openai-api
@@ -41,5 +33,5 @@ ENV API_UPSTREAM=http://root_ooa:8081 \
     NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1 \
     NGINX_ENVSUBST_FILTER="API_UPSTREAM|NGINX_LOCAL_RESOLVERS"
 COPY docker/default.conf.template /etc/nginx/templates/default.conf.template
-COPY --from=build /work/oakestra-openai-api/frontend/addon/dist /usr/share/nginx/html
+COPY --from=build /work/dist /usr/share/nginx/html
 EXPOSE 80

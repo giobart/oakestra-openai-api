@@ -1,3 +1,5 @@
+import { plural } from '@oakestra/ui';
+
 import { formatMb } from './lib';
 import type { Deployment, Drain, Model, Node } from './types';
 
@@ -54,30 +56,28 @@ interface Capacity {
   memoryFree: number;
   /** The most memory the plan could free up: what is free now plus what planned removals release. */
   memoryMax: number;
-  gpusFree: number;
 }
 
 /**
  * What a node has left under the plan. Oakestra reports free memory, which already accounts for
- * the engines running there, so only planned changes move it. GPUs are reported as a total, so
- * the models staying on the node are subtracted as well.
+ * the engines running there, so only planned changes move it. GPUs aren't used up per model:
+ * Oakestra reports the same vgpus no matter what runs on a node and will put several models on
+ * one GPU. Memory is the real limit (on a GB10 the GPU shares it with the host), along with
+ * --gpu-memory-utilization.
  */
 export function capacity(node: Node, slots: readonly Slot[]): Capacity {
   let memoryFree = node.memory_mb;
   let memoryMax = node.memory_mb;
-  let gpusFree = node.vgpus;
   for (const slot of slots) {
     const memory = slot.model?.memory_mb ?? 0;
-    const gpus = slot.model?.vgpus ?? 0;
     if (slot.kind === 'removing') {
       memoryFree += memory;
       memoryMax += memory;
-    } else {
-      gpusFree -= gpus;
-      if (slot.kind === 'added') memoryFree -= memory;
+    } else if (slot.kind === 'added') {
+      memoryFree -= memory;
     }
   }
-  return { memoryFree, memoryMax, gpusFree: Math.max(gpusFree, 0) };
+  return { memoryFree, memoryMax };
 }
 
 /** Why a node cannot take any model, or null when it can. */
@@ -116,10 +116,10 @@ export function dropBlocker(
   if (slots.some((slot) => slot.kind !== 'removing' && slot.model?.id === model.id)) {
     return `${model.name} is already on this node.`;
   }
-  const left = capacity(node, slots);
-  if (model.vgpus > left.gpusFree) {
-    return `Needs ${model.vgpus} GPU, ${left.gpusFree} free.`;
+  if (model.vgpus > node.vgpus) {
+    return `Needs ${plural(model.vgpus, 'GPU')}, this node has ${node.vgpus === 0 ? 'none' : node.vgpus}.`;
   }
+  const left = capacity(node, slots);
   if (model.memory_mb > left.memoryFree) {
     return `Needs ${formatMb(model.memory_mb)}, ${formatMb(left.memoryFree)} free.`;
   }

@@ -1,4 +1,4 @@
-import * as React from 'react';
+import type * as React from 'react';
 import { Button, Input, Textarea, cn } from '@oakestra/ui';
 import { cva, type VariantProps } from 'class-variance-authority';
 
@@ -14,7 +14,7 @@ function InputGroup({ className, ...props }: React.ComponentProps<'div'>) {
         'oai:has-[>[data-align=inline-end]]:[&>input]:pr-2',
         'oai:has-[>[data-align=block-start]]:h-auto oai:has-[>[data-align=block-start]]:flex-col oai:has-[>[data-align=block-start]]:[&>input]:pb-3',
         'oai:has-[>[data-align=block-end]]:h-auto oai:has-[>[data-align=block-end]]:flex-col oai:has-[>[data-align=block-end]]:[&>input]:pt-3',
-        'oai:has-[[data-slot=input-group-control]:focus-visible]:border-ring oai:has-[[data-slot=input-group-control]:focus-visible]:ring-[3px] oai:has-[[data-slot=input-group-control]:focus-visible]:ring-ring/50',
+        'oai:has-[[data-slot=input-group-control]:focus-visible]:border-ring oai:has-[[data-slot=input-group-control]:focus-visible]:ring-2 oai:has-[[data-slot=input-group-control]:focus-visible]:ring-ring/30',
         'oai:has-[[data-slot][aria-invalid=true]]:border-destructive oai:has-[[data-slot][aria-invalid=true]]:ring-destructive/20 oai:dark:has-[[data-slot][aria-invalid=true]]:ring-destructive/40',
         className,
       )}
@@ -50,6 +50,9 @@ function InputGroupAddon({
   ...props
 }: React.ComponentProps<'div'> & VariantProps<typeof inputGroupAddonVariants>) {
   return (
+    // A pointer convenience from the shadcn source: clicking beside the controls focuses the
+    // input, which keyboard users reach with Tab anyway.
+    // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-noninteractive-element-interactions
     <div
       role="group"
       data-slot="input-group-addon"

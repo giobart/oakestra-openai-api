@@ -72,7 +72,7 @@ vuln: ## govulncheck
 	$(GOTOOL) govulncheck ./...
 
 .PHONY: up
-up: ## Build and start the demo stack (needs the dashboard dev stack, see compose.yaml)
+up: ## Build and start the demo stack (needs the dashboard dev stack and NODE_AUTH_TOKEN, see compose.yaml)
 	VERSION=$(VERSION) docker compose up -d --build
 
 .PHONY: down
