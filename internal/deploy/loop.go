@@ -80,8 +80,8 @@ func (m *Manager) tick(ctx context.Context) {
 
 // reviveLate moves a deployment that failed on ScheduleTimeout to starting
 // once Oakestra reports its engine running. The timeout leaves the service
-// in place, so a slow image or model pull can still end well, and a retry
-// would delete the service and start that pull over.
+// in place, so a slow image or model pull can still finish; a Retry would
+// delete the service and start the pull over.
 func (m *Manager) reviveLate(ctx context.Context) {
 	rows, err := m.queryRows(ctx, `WHERE d.state = ? AND d.service_id != '' AND d.error LIKE ?`,
 		StateFailed, scheduleTimeoutText+"%")
@@ -317,7 +317,7 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 		// service up by its deterministic name so it is not left behind.
 		found, err := m.orphanedServices(ctx, r.serviceName)
 		if err != nil {
-			m.note(ctx, r, err.Error())
+			m.noteDeleting(ctx, r, err)
 			return
 		}
 		ids = found
@@ -326,20 +326,20 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 		err := m.oak.DeleteService(ctx, id)
 		if refused(err) {
 			if strings.HasPrefix(r.Error, refusedDeleteText) {
-				// Turned down once already, and the user asked again: the
-				// service is not ours to remove, so the record goes rather
-				// than the deployment living on as undeletable.
+				// Second refusal: drop the row so the deployment does not
+				// become impossible to delete.
 				m.forget(ctx, r, id, err)
 				return
 			}
-			// A deployment that says it is going away for good tells the user
-			// nothing. The row keeps its service id, so a second Delete asks
-			// Oakestra once more, in case the refusal was dealt with.
+			// Retrying on every tick would leave the row stuck in deleting
+			// with no visible reason. Fail it instead; it keeps its service
+			// id, so the next Delete asks Oakestra again in case the refusal
+			// has been sorted out.
 			m.transition(ctx, r, StateFailed, fmt.Sprintf("%s %s: %v", refusedDeleteText, id, err))
 			return
 		}
 		if err != nil {
-			m.note(ctx, r, err.Error())
+			m.noteDeleting(ctx, r, err)
 			return
 		}
 	}
@@ -351,10 +351,21 @@ func (m *Manager) stepDeleting(ctx context.Context, r row) {
 	m.log.Info("deploy: deployment removed", "deployment", r.ID, "model", r.ModelName)
 }
 
-// forget removes a deployment whose service Oakestra will not take away. The
-// service may well still be running, so it is named in full: it has to be
-// removed where it is, and until it is, the host port it holds is counted as
-// free and can be handed to another engine on that address.
+// noteDeleting records a transient error, unless the row already holds a
+// refusal: that text is the only sign that this is the second Delete, and
+// losing it would send the row back to failed on the next refusal.
+func (m *Manager) noteDeleting(ctx context.Context, r row, err error) {
+	if strings.HasPrefix(r.Error, refusedDeleteText) {
+		m.log.Debug("deploy: step did not complete", "deployment", r.ID, "state", r.State, "error", err)
+		return
+	}
+	m.note(ctx, r, err.Error())
+}
+
+// forget removes a deployment whose service Oakestra will not remove. The
+// service may still be running, so the log names everything needed to remove
+// it by hand. Until someone does, its host port counts as free and can be
+// given to another engine on the same address.
 func (m *Manager) forget(ctx context.Context, r row, serviceID string, cause error) {
 	res, err := m.db.ExecContext(ctx, `DELETE FROM deployments WHERE id = ? AND state = ?`, r.ID, StateDeleting)
 	if err != nil {
@@ -369,9 +380,9 @@ func (m *Manager) forget(ctx context.Context, r row, serviceID string, cause err
 		"node", r.Node, "address", r.nodeIP, "port", r.hostPort, "err", cause)
 }
 
-// refused reports whether Oakestra turned the request down for what it is
-// rather than for the state it was in, which no repetition fixes. A missing
-// service is not one of those: the clients count it as deleted.
+// refused reports whether Oakestra rejected the request outright, so asking
+// again will not help. A missing service does not count: the clients treat it
+// as deleted.
 func refused(err error) bool {
 	return errors.Is(err, oakestra.ErrForbidden) || errors.Is(err, oakestra.ErrInvalid)
 }

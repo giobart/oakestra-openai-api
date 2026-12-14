@@ -408,9 +408,8 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 			}
 			drain = &d
 		}
-		// A refusal is kept: it is what tells stepDeleting that this Delete
-		// is the second one, after which the record goes even if Oakestra
-		// refuses again (see refusedDeleteText).
+		// Keep an earlier refusal: stepDeleting reads it to know this is the
+		// second Delete and drops the row even if Oakestra refuses again.
 		kept := ""
 		if strings.HasPrefix(errText, refusedDeleteText) {
 			kept = errText

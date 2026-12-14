@@ -78,23 +78,21 @@
 // automatically. A transient Oakestra error leaves the row in its state with
 // the error text recorded; the next tick tries again.
 //
-// A deployment that ran out of OOA_SCHEDULE_TIMEOUT is the one failure the
-// loop keeps reading: its service and instance are left alone, so the status
-// still arrives, and the row moves to starting if the engine comes up late
-// (reviveLate). Nothing is created or deployed by that, which is why it is
-// not a Retry: Retry deletes the service, and a model pull that was merely
-// slow would begin again.
+// A schedule timeout is the one failure the loop keeps watching. The service
+// and instance stay, so their status still comes in, and the row moves to
+// starting if the engine comes up late (reviveLate). This creates and
+// deploys nothing, so it is not a Retry: Retry deletes the service, and a
+// model pull that was only slow would start over.
 //
-// A removal Oakestra refuses for what it is, rather than for the state it is
-// in, ends in failed with that reason instead of being asked again on every
-// tick: in a p2p network a node turns down a service it does not count as
-// this addon's, and no repetition changes its mind. The row keeps its service
-// id, so another Delete asks once more; refused a second time, the row goes
-// anyway, with the service it could not remove named in the log, since a
-// deployment nobody can delete would be worse than a service left behind. A
-// service Oakestra no longer has is not a refusal at all: the clients count a
-// missing service as deleted, so a service removed behind the addon's back
-// lets the row go on the first Delete.
+// When Oakestra rejects a removal outright (forbidden or invalid), the row
+// goes to failed with that reason instead of being retried on every tick. In
+// a p2p network, for example, a node rejects a service it does not consider
+// this addon's, and asking again does not change that. The row keeps its
+// service id, so the next Delete asks once more; if that is refused too, the
+// row is dropped and the log names the service left behind. A leftover
+// service is easier to deal with than a deployment nobody can delete. A
+// service Oakestra no longer has is not a refusal: the clients treat it as
+// deleted, so the row goes on the first Delete.
 //
 // The SLA depends on the node in one place: a GPU model served by vLLM on a
 // unified-memory node (GPUs but no VRAM reported, e.g. a GB10) gets a

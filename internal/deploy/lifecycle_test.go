@@ -323,8 +323,8 @@ func TestDeleteServiceAlreadyGone(t *testing.T) {
 	}
 }
 
-// A removal Oakestra refuses outright, as a p2p node does for a service it does
-// not count as the addon's, must not leave the deployment deleting for ever.
+// A p2p node rejects deleting a service it does not consider the addon's. That
+// must not leave the deployment stuck in deleting.
 func TestDeleteRefusedByOakestra(t *testing.T) {
 	h := newHarness(t, nil)
 	d := h.deploy(h.model("qwen"), "c1", "n1")
@@ -347,9 +347,8 @@ func TestDeleteRefusedByOakestra(t *testing.T) {
 		t.Errorf("services = %d, want 1: the service is not ours to remove", n)
 	}
 
-	// Asking again tries Oakestra once more, and this time the record goes
-	// even though the answer has not changed: a deployment nobody can remove
-	// would be worse than one whose service is left behind.
+	// The second Delete asks Oakestra again and drops the row even though it
+	// is refused again.
 	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -363,8 +362,8 @@ func TestDeleteRefusedByOakestra(t *testing.T) {
 	}
 }
 
-// A refusal that was dealt with between the two Deletes removes the service
-// as usual: the second Delete asks Oakestra before it gives up on it.
+// If the refusal is sorted out before the second Delete, the service is
+// removed as usual.
 func TestDeleteRefusedThenAllowed(t *testing.T) {
 	h := newHarness(t, nil)
 	d := h.deploy(h.model("qwen"), "c1", "n1")
@@ -386,6 +385,35 @@ func TestDeleteRefusedThenAllowed(t *testing.T) {
 	}
 	if n := len(h.fake.Services()); n != 0 {
 		t.Errorf("services = %d, want 0", n)
+	}
+}
+
+// A transient error during the second Delete must not erase the earlier
+// refusal, or the next refusal would count as the first again.
+func TestDeleteRefusedTwiceAcrossTransientError(t *testing.T) {
+	h := newHarness(t, nil)
+	d := h.deploy(h.model("qwen"), "c1", "n1")
+	h.toReady(d.ID)
+	refuse := oakestratest.Failure{Method: http.MethodDelete, Path: "/api/service/", Status: http.StatusForbidden}
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Fail(refuse)
+	h.tick()
+	h.wantState(d.ID, StateFailed)
+
+	h.fake.ClearFailures()
+	h.fake.Fail(oakestratest.Failure{Method: http.MethodDelete, Path: "/api/service/", Status: http.StatusBadGateway, Times: 1})
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	h.wantState(d.ID, StateDeleting)
+
+	h.fake.Fail(refuse)
+	h.tick()
+	if !h.gone(d.ID) {
+		t.Fatalf("row survived a second refusal: %+v", h.row(d.ID))
 	}
 }
 
