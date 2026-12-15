@@ -1,7 +1,33 @@
 # Models
 
-How the addon turns a model definition into an engine command, and how the model dialog sizes a
-model. The field list is in the [README](../README.md#models-page).
+How a model is defined on the Models page, how the addon turns that definition into an engine
+command, and how the model dialog sizes a model.
+
+## Models page
+
+"Add model" first shows the catalog: the chat and decision models of
+[oakestra-modelpack-models](https://github.com/robertjndw/oakestra-modelpack-models) (set by
+`OOA_CATALOG_REPO`), each with its use cases, download size, the memory and GPU a node needs, its
+context length and license. A decision model is added with Serves set to Decisions. The list is read from GitHub and the model registry and cached for an
+hour; a model whose build has not been published yet is left out. "Add" opens the dialog filled in
+for that model, and "Add your own" opens it empty.
+
+| Field | Meaning |
+|---|---|
+| Name | The value clients pass as `model`. Unique; `auto` is reserved. Also the name the engine serves. |
+| ModelPack reference | OCI reference of the model, passed to the CSI driver. Saving checks the registry: a reference that does not exist or is not a ModelPack model is refused. A private repository or an unreachable registry only logs a warning, since the node may hold credentials the addon lacks. |
+| Engine image | Container image of the engine. Empty means `OOA_DEFAULT_ENGINE_IMAGE` (vLLM). A short Docker Hub name such as `vllm/vllm-openai` is sent to Oakestra as `docker.io/vllm/vllm-openai`, because the node engine's containerd does not add the registry itself. |
+| Extra engine arguments | One per line, appended to the engine command. |
+| Command override | Optional argv, one element per line, for engines other than vLLM. |
+| Memory, GPUs | Resources requested in the SLA. Memory is entered in GB or MB. A new model asks for 1 GPU, which the default vLLM image needs. |
+| Serves | What the model answers: Chat (chat, completions), Embeddings (`/v1/embeddings`) and/or Decisions (`/v1/systemone`, `/v1/decisions`). Defaults to Chat. Locked while the model has deployments. |
+| Eligible for auto | Whether `auto` may route to this model. |
+
+The dialog reads the model's size, context length and chat template from its registry and suggests
+memory, GPUs and engine arguments; [Sizing from the artifact](#sizing-from-the-artifact) explains how.
+
+While a model has deployments only "eligible for auto" and labels can be edited. A model can be
+deleted once its deployments are removed.
 
 ## Engine command
 

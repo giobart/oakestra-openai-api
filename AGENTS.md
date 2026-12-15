@@ -3,8 +3,8 @@
 Oakestra OpenAI API addon: define LLM models, place them on nodes by hand, serve them behind one
 OpenAI-compatible endpoint. Go 1.26 module `github.com/robertjndw/oakestra-openai-api`,
 `CGO_ENABLED=0`, env prefix `OOA_`, addon name `openai-api`, Tailwind prefix `oai`.
-README.md is the user documentation; keep its configuration table in sync with
-`internal/config/config.go`.
+README.md is the landing page and `docs/` the user documentation; keep `docs/configuration.md`
+in sync with `internal/config/config.go`.
 
 ## Commands
 
