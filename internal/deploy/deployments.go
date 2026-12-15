@@ -380,9 +380,9 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 			d       Drain
 		)
 		err := tx.QueryRowContext(ctx,
-			`SELECT d.state, d.phase, d.error, d.cluster_name, d.node_name, m.reference, m.name
+			`SELECT d.state, d.phase, d.error, d.cluster_name, d.node_name, d.node_ip, m.reference, m.name
 			 FROM deployments d JOIN models m ON m.id = d.model_id WHERE d.id = ?`, id).
-			Scan(&state, &phase, &errText, &d.Cluster, &d.Node, &d.Reference, &d.ModelName)
+			Scan(&state, &phase, &errText, &d.Cluster, &d.Node, &d.nodeIP, &d.Reference, &d.ModelName)
 		if errors.Is(err, sql.ErrNoRows) {
 			return httpx.NotFound("deployment %q not found", id)
 		}
@@ -395,14 +395,17 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 		// A failed row whose node keeps downloading in the background counts
 		// too: the node engine never unpublishes a volume whose publish
 		// failed, so removing the service does not stop that download
-		// either, unless the loop already saw it end.
-		if phase == PhaseSending || phase == PhaseDownloading ||
-			(state == StateFailed && backgroundPull(errText) && !m.pullEnded(id)) {
+		// either. Whatever brought the row here, a download the loop last
+		// saw finish leaves nothing for a second copy to collide with.
+		working := phase == PhaseSending || phase == PhaseDownloading ||
+			(state == StateFailed && backgroundPull(errText))
+		if working && m.pullRunning(id) {
 			// The node engine cannot cancel a CSI mount in progress: the
 			// undeploy waits behind it and the weights keep coming until the
 			// mount ends. ScheduleTimeout is already how long a download may
 			// take, so past it the node is assumed done.
 			d.Until = store.Millis(now.Add(m.cfg.ScheduleTimeout))
+			d.volumeID = id
 			if err := putDrain(ctx, tx, d, id); err != nil {
 				return err
 			}

@@ -99,8 +99,9 @@ const scheduleTimeoutNote = " The node may still be downloading the model (" + m
 // downloading phase, and failed rows whose node keeps downloading in the
 // background (backgroundPull). A failed row is asked until the driver says
 // the download ended or the volume is gone; that answer is remembered, so
-// it is not asked forever. Every node is asked once per tick, however many
-// rows it has.
+// it is not asked forever. The drains of removed deployments are asked
+// about too, and one the driver no longer reports as pulling ends. Every
+// node is asked once per tick, however many rows and drains it has.
 func (m *Manager) pollPulls(ctx context.Context) {
 	if m.pulls == nil || m.cfg.ModelCSIStatusPort == 0 {
 		return
@@ -133,7 +134,18 @@ func (m *Manager) pollPulls(ctx context.Context) {
 		}
 	}
 	m.pullMu.Unlock()
-	if len(byHost) == 0 {
+
+	// Drains outlive their deployment, so their node is asked here too:
+	// one call per node answers for the rows and the drains on it.
+	drains := m.drainsToCheck(ctx)
+	hosts := make(map[string]bool, len(byHost)+len(drains))
+	for host := range byHost {
+		hosts[host] = true
+	}
+	for _, d := range drains {
+		hosts[d.nodeIP] = true
+	}
+	if len(hosts) == 0 {
 		clear(m.pullHostsDown)
 		return
 	}
@@ -142,7 +154,7 @@ func (m *Manager) pollPulls(ctx context.Context) {
 		vols map[string]modelcsi.Pull
 		err  error
 	}
-	answers := make(map[string]answer, len(byHost))
+	answers := make(map[string]answer, len(hosts))
 	var (
 		mu sync.Mutex
 		wg sync.WaitGroup
@@ -150,7 +162,7 @@ func (m *Manager) pollPulls(ctx context.Context) {
 	pctx, cancel := context.WithTimeout(ctx, m.pullTimeout)
 	defer cancel()
 	sem := make(chan struct{}, pullConcurrency)
-	for host := range byHost {
+	for host := range hosts {
 		wg.Go(func() {
 			var a answer
 			select {
@@ -167,7 +179,21 @@ func (m *Manager) pollPulls(ctx context.Context) {
 	}
 	wg.Wait()
 
-	down := make(map[string]bool, len(byHost))
+	for _, d := range drains {
+		a := answers[d.nodeIP]
+		if a.err != nil {
+			continue
+		}
+		if v, ok := a.vols[d.volumeID]; ok && v.State != modelcsi.StatePulling {
+			// The node has the model and is not fetching it, so a second
+			// copy placed here now has nothing to collide with. A volume
+			// the driver does not list is left to the timer: a publish on
+			// its way has no directory yet either.
+			m.endDrain(ctx, d)
+		}
+	}
+
+	down := make(map[string]bool, len(hosts))
 	m.pullMu.Lock()
 	defer m.pullMu.Unlock()
 	for host, rs := range byHost {
@@ -239,13 +265,20 @@ func (m *Manager) forgetPull(id string) {
 	delete(m.pullSettled, id)
 }
 
-// pullEnded reports whether the loop saw the background download of the
-// failed deployment id end. After a restart nothing is known, which counts
-// as not ended.
-func (m *Manager) pullEnded(id string) bool {
+// pullRunning reports whether the model download of deployment id may
+// still be under way, as the loop last saw it: a download seen to end, or
+// one the driver reported done, is over. Anything else counts as running,
+// including a download nothing is known about, since the addon cannot read
+// progress on every node and a drain that is not recorded cannot be
+// recovered.
+func (m *Manager) pullRunning(id string) bool {
 	m.pullMu.Lock()
 	defer m.pullMu.Unlock()
-	return m.pullSettled[id]
+	if m.pullSettled[id] {
+		return false
+	}
+	p, ok := m.pullOf[id]
+	return !ok || p.State != PullDone
 }
 
 var _ PullStatus = (*modelcsi.Client)(nil)

@@ -23,6 +23,7 @@ import type {
   DecisionResponse,
   Deployment,
   Directory,
+  Drain,
   ErrorBody,
   Key,
   Me,
@@ -122,6 +123,12 @@ export function createClient(client: AddonClient) {
       client.delete<void>(`/v1/deployments/${id(deploymentId)}`),
     retryDeployment: (deploymentId: string) =>
       client.post<void>(`/v1/deployments/${id(deploymentId)}/retry`),
+    clearDrain: (drain: { cluster: string; node: string; reference: string }) =>
+      client.delete<void>(
+        `/v1/drains?cluster=${encodeURIComponent(drain.cluster)}&node=${encodeURIComponent(
+          drain.node,
+        )}&reference=${encodeURIComponent(drain.reference)}`,
+      ),
     keys: (signal?: AbortSignal) =>
       client.get<{ keys: Key[] }>('/v1/keys', { signal }).then((r) => r.keys),
     createKey: (name: string) => client.post<CreatedKey>('/v1/keys', { body: { name } }),
@@ -357,6 +364,21 @@ export const useDeleteDeployment = () => {
     errorMessage: 'Could not remove the deployment',
     invalidate: keys('deployments', 'overview'),
     success: (_, d) => `Removing ${d.model_name} from ${d.node}`,
+  });
+};
+
+/**
+ * Ends a drain the operator knows is over. The addon cannot see a download on a node whose CSI
+ * driver it cannot read, so it keeps the node reserved until the drain times out; this says the
+ * node is free, and the model can go back on it at once.
+ */
+export const useClearDrain = () => {
+  const client = useClient();
+  return useAddonMutation({
+    mutationFn: (drain: Drain) => client.clearDrain(drain),
+    errorMessage: 'Could not clear the download',
+    invalidate: keys('nodes'),
+    success: (_, drain) => `${drain.node} is free for ${drain.model_name} again`,
   });
 };
 

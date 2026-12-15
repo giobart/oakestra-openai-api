@@ -132,6 +132,9 @@ func (a *API) Handler() http.Handler {
 	write("DELETE "+Prefix+"/models/{id}", a.deleteModel)
 
 	mux.HandleFunc("GET "+Prefix+"/nodes", a.nodes)
+	// Admin only: it lifts the guard against two copies of one model
+	// downloading on a node at once.
+	write("DELETE "+Prefix+"/drains", a.clearDrain)
 
 	mux.HandleFunc("GET "+Prefix+"/deployments", a.listDeployments)
 	write("POST "+Prefix+"/deployments", a.createDeployment)
@@ -338,6 +341,22 @@ func (a *API) nodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, nl)
+}
+
+// clearDrain ends a drain the caller knows is over. The drain is named by
+// query, not by path, because a model reference carries slashes.
+func (a *API) clearDrain(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	cluster, node, reference := q.Get("cluster"), q.Get("node"), q.Get("reference")
+	if cluster == "" || node == "" || reference == "" {
+		httpx.WriteError(w, r, httpx.BadRequest("cluster, node and reference are required"))
+		return
+	}
+	if err := a.opts.Deploy.ClearDrain(r.Context(), cluster, node, reference); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	httpx.NoContent(w)
 }
 
 func (a *API) listDeployments(w http.ResponseWriter, r *http.Request) {

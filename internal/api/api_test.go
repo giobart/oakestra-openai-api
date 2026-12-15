@@ -378,6 +378,16 @@ func TestCreateDeploymentRefusedWhileNodeDrains(t *testing.T) {
 			t.Errorf("drain %s = %v, want %v", k, obj(drains[0])[k], v)
 		}
 	}
+
+	// An operator who knows the node is done ends the drain, and the model
+	// goes back on that node.
+	e.want(e.do(http.MethodDelete, "/drains?cluster=c1&node=good", ""), http.StatusBadRequest)
+	e.want(e.do(http.MethodDelete, "/drains?cluster=c1&node=good&reference=r%2Fother%3A1", ""), http.StatusNotFound)
+	e.want(e.do(http.MethodDelete, "/drains?cluster=c1&node=good&reference=r%2Fm%3A1", ""), http.StatusNoContent)
+	if nodes := e.want(e.do(http.MethodGet, "/nodes", ""), http.StatusOK); len(arr(nodes["drains"])) != 0 {
+		t.Fatalf("drains after clearing = %v", nodes["drains"])
+	}
+	e.want(e.do(http.MethodPost, "/deployments", `{"model_id":"`+model+`","cluster":"c1","node":"good"}`), http.StatusCreated)
 }
 
 func TestKeys(t *testing.T) {
@@ -480,6 +490,7 @@ func TestAdminGate(t *testing.T) {
 		{http.MethodPost, "/deployments", `{"model_id":"m","cluster":"c1","node":"good"}`},
 		{http.MethodDelete, "/deployments/d_1", ""},
 		{http.MethodPost, "/deployments/d_1/retry", ""},
+		{http.MethodDelete, "/drains?cluster=c1&node=good&reference=r%2Fm%3A1", ""},
 		{http.MethodPost, "/keys", `{"name":"k"}`},
 		{http.MethodPut, "/settings", `{"scheduler":{"strategy":"least-inflight","config":null}}`},
 		{http.MethodPost, "/playground/chat/completions", `{"model":"auto","messages":[]}`},

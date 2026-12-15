@@ -976,11 +976,47 @@ describe('PlacementPage', () => {
     render(<PlacementPage />, backend);
     const user = userEvent.setup();
     const first = within(await screen.findByTestId('node-worker-1'));
-    expect(await first.findByText(/Still stopping old-qwen here until/)).toBeTruthy();
+    expect(await first.findByText(/old-qwen may still be downloading here until/)).toBeTruthy();
     await user.click(first.getByRole('button', { name: 'Add a model to worker-1' }));
     const item = await screen.findByRole('menuitem', { name: new RegExp(model.name) });
     expect(item.getAttribute('aria-disabled')).toBe('true');
-    expect(item.textContent).toContain('Still stopping old-qwen here until');
+    expect(item.textContent).toContain('old-qwen may still be downloading here until');
+  });
+
+  it('clears a drain the node is done with', async () => {
+    const until = Date.now() + 20 * 60_000;
+    let drained = true;
+    const backend = fakeBackend({
+      ...routes([]),
+      'GET /v1/nodes': () => ({
+        nodes: [node()],
+        warnings: [],
+        drains: drained
+          ? [{ cluster: 'edge', node: 'worker-1', reference: model.reference, model_name: 'old-qwen', until }]
+          : [],
+      }),
+      'DELETE /v1/drains': () => {
+        drained = false;
+        return new Response(null, { status: 204 });
+      },
+    });
+    render(<PlacementPage />, backend);
+    const user = userEvent.setup();
+    const first = within(await screen.findByTestId('node-worker-1'));
+    await user.click(
+      await first.findByRole('button', { name: 'Clear the old-qwen download on this node' }),
+    );
+    await waitFor(() =>
+      expect(first.queryByText(/old-qwen may still be downloading here/)).toBeNull(),
+    );
+    const cleared = backend.calls.find((c) => c.path.startsWith('/v1/drains'));
+    expect(cleared?.method).toBe('DELETE');
+    const sent = new URLSearchParams(cleared?.path.split('?')[1] ?? '');
+    expect(Object.fromEntries(sent)).toEqual({
+      cluster: 'edge',
+      node: 'worker-1',
+      reference: model.reference,
+    });
   });
 });
 
@@ -1031,7 +1067,7 @@ describe('placement plan', () => {
   it('refuses a reference that a node is still draining, until the drain ends', () => {
     const w = node();
     const drain = { cluster: w.cluster, node: w.name, reference: model.reference, model_name: 'old', until: 5000 };
-    expect(dropBlocker(w, model, [], [drain])).toMatch(/Still stopping old here until/);
+    expect(dropBlocker(w, model, [], [drain])).toMatch(/old may still be downloading here until/);
     expect(dropBlocker(w, { ...model, reference: 'other/ref:1' }, [], [drain])).toBeNull();
   });
 

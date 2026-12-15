@@ -111,7 +111,7 @@ export function dropBlocker(
   if (blocked) return blocked;
   const draining = drains.find((d) => d.reference === model.reference);
   if (draining) {
-    return `Still stopping ${draining.model_name} here until ${formatClock(draining.until)}.`;
+    return `${draining.model_name} may still be downloading here until ${formatClock(draining.until)}.`;
   }
   if (slots.some((slot) => slot.kind !== 'removing' && slot.model?.id === model.id)) {
     return `${model.name} is already on this node.`;

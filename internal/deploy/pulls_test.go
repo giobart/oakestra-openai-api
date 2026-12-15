@@ -258,7 +258,7 @@ func TestFailedWithBackgroundPull(t *testing.T) {
 	if p := h.pullOf(d.ID); p != nil {
 		t.Errorf("pull after Retry = %+v", p)
 	}
-	if h.m.pullEnded(d.ID) {
+	if !h.m.pullRunning(d.ID) {
 		t.Error("Retry kept the settled answer")
 	}
 }
@@ -359,7 +359,7 @@ func TestDeleteFailedAfterBackgroundPullEndedLeavesNoDrain(t *testing.T) {
 	d := h.downloading(mod)
 	h.pulls.set("127.0.0.1", d.ID, modelcsi.Pull{State: modelcsi.StateDone, RawState: "PULL_SUCCEEDED"})
 	h.failWith(d.ID, publishDeadline(d.ID))
-	if !h.m.pullEnded(d.ID) {
+	if h.m.pullRunning(d.ID) {
 		t.Fatal("the loop did not learn that the download ended")
 	}
 	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {

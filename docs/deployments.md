@@ -43,8 +43,21 @@ and waits for you.
 Removing a deployment while it is `sending` or `downloading` does not stop the download: the
 Oakestra node engine cannot cancel a model mount in progress, so the node keeps downloading until
 the mount finishes or fails. To avoid a second copy downloading alongside it, placing the same
-model reference on that node again is refused (HTTP 409) for `OOA_SCHEDULE_TIMEOUT` after the
-removal. Other nodes and other models are not affected, and deleting and re-creating the model does
-not lift the block. The placement page shows these nodes with the time the block ends. The same
-applies when you remove a failed deployment whose node is still downloading in the background,
-unless the addon already saw that download end.
+model reference on that node again is refused (HTTP 409) until that node is done with it. Other
+nodes and other models are not affected, and deleting and re-creating the model does not lift the
+block. The placement page shows these nodes with the time the block ends. The same applies when you
+remove a failed deployment whose node is still downloading in the background.
+
+A block ends as soon as the addon can see that it should:
+
+- A download the addon last saw finish leaves no block at all. The node has the model, so there is
+  nothing for a second copy to collide with.
+- While a block lasts, the node's CSI driver is asked on every tick whether it is still fetching
+  that volume. Any answer but "pulling" ends the block early.
+- Otherwise the block lasts `OOA_SCHEDULE_TIMEOUT` from the removal, which is as long as a download
+  may take anyway.
+
+The last case is the only one left when the addon cannot read the node (`OOA_MODEL_CSI_STATUS_PORT`
+unset, the driver's `external_csi_endpoint` unreachable), and then the block is a guess: the node
+may well have had the model all along. An admin who knows the node is done presses **Clear** on the
+node in the placement page (`DELETE /admin/v1/drains`) and places the model again right away.

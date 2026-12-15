@@ -66,13 +66,25 @@
 // records a drain (Drain, table node_drains) for the node and the model
 // reference when the phase was sending or downloading, lasting
 // OOA_SCHEDULE_TIMEOUT. A failed row with a background download gets one
-// too, unless the loop saw that download end: the node engine never
-// unpublishes a volume whose publish failed, so removing the service does
-// not stop it. While it lasts CreateDeployment refuses that
-// reference on that node with a 409, so two copies do not download at
-// once. Drains are keyed by reference, so deleting and re-creating the
-// model does not lift one; the node list carries the current drains, and
-// the loop deletes the ended ones.
+// too: the node engine never unpublishes a volume whose publish failed, so
+// removing the service does not stop it. While it lasts CreateDeployment
+// refuses that reference on that node with a 409, so two copies do not
+// download at once. Drains are keyed by reference, so deleting and
+// re-creating the model does not lift one; the node list carries the
+// current drains, and the loop deletes the ended ones.
+//
+// A drain only stands in for a download the addon cannot watch, so it ends
+// as soon as there is better knowledge. A download the loop last saw
+// finish records none at all (pullRunning): the model is on the node, and
+// nothing is left to collide with. While one lasts, the node's driver is
+// asked about the volume along with the rows of that node (pollPulls), and
+// any state but pulling ends it early; an unreadable node keeps its drain,
+// since no answer is not an answer. What remains is the node nothing can be
+// read from, where the drain is a guess that may be wrong from the start:
+// a p2p node reports a container as creating long after the weights
+// arrived, so a deployment removed there drains a node that was not
+// downloading at all. ClearDrain is how an operator who knows better ends
+// one.
 //
 // A failed deployment is never retried on its own and nothing is placed
 // automatically. A transient Oakestra error leaves the row in its state with
