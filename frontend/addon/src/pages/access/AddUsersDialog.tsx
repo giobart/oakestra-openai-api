@@ -7,7 +7,7 @@ import { useController, useFormContext, useWatch } from 'react-hook-form';
 import { z } from 'zod';
 
 import { type SavedUser, useSaveAccessUsers } from '../../api';
-import type { AccessSettings, Directory } from '../../types';
+import type { AccessPolicy, AccessSettings, Directory } from '../../types';
 import { draftOf, LimitFields, limitSchema, quotaOf } from './limit';
 import { defaultLimitText } from './model';
 
@@ -68,6 +68,7 @@ export function AddUsersDialog({
   open,
   onOpenChange,
   data,
+  policy,
   directory,
   admins,
   directoryPending,
@@ -75,6 +76,8 @@ export function AddUsersDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   data: AccessSettings;
+  /** The policy on the page, which may be an unsaved draft. */
+  policy: AccessPolicy;
   directory: Directory | undefined;
   admins: Set<string>;
   directoryPending: boolean;
@@ -82,7 +85,7 @@ export function AddUsersDialog({
   const save = useSaveAccessUsers();
   const picker = directory?.available === true;
   // Under "everyone" a row grants nothing new; it only carries a limit.
-  const grants = data.policy !== 'everyone';
+  const grants = policy !== 'everyone';
   const stored = useMemo(() => new Map(data.users.map((u) => [u.username, u])), [data.users]);
   const [failedNames, setFailedNames] = useState<string[]>([]);
 
@@ -135,9 +138,9 @@ export function AddUsersDialog({
       form={form}
       title={title}
       description={
-        data.policy === 'granted'
+        policy === 'granted'
           ? 'The users you add can use the Playground and create API keys right away.'
-          : data.policy === 'admins'
+          : policy === 'admins'
             ? 'Their access takes effect once the policy is Selected users. Their limit applies now.'
             : 'Everyone already has access. Pick users to give them a limit of their own.'
       }

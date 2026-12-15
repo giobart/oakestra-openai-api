@@ -21,20 +21,26 @@ export function AccessPage() {
           const admins = adminNames(dir, me);
           const rows = buildRows(accessData, dir, admins);
           return (
-            <>
-              <PolicyForm
-                access={accessData}
-                rows={rows}
-                directoryAvailable={dir?.available === true}
-              />
-              <UsersSection
-                data={accessData}
-                rows={rows}
-                directory={dir}
-                admins={admins}
-                directoryPending={directory.isPending}
-              />
-            </>
+            <PolicyForm
+              access={accessData}
+              rows={rows}
+              directoryAvailable={dir?.available === true}
+            >
+              {(policy) =>
+                // Under "Administrators only" nobody else has access, so there is nothing to
+                // grant or limit per user.
+                policy === 'admins' ? null : (
+                  <UsersSection
+                    data={accessData}
+                    policy={policy}
+                    rows={rows}
+                    directory={dir}
+                    admins={admins}
+                    directoryPending={directory.isPending}
+                  />
+                )
+              }
+            </PolicyForm>
           );
         }}
       </QueryState>

@@ -1349,6 +1349,26 @@ describe('Settings access and limits', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
+  it('shows the users inside the form once a policy that uses them is picked', async () => {
+    const backend = renderAccess(
+      accessSettings({ policy: 'admins', users: [accessUser('bob', { granted: true })] }),
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('radio', { name: 'Selected users' }));
+
+    // The draft decides: the list appears before anything is saved, above the save bar.
+    const row = await screen.findByTestId('access-row-bob');
+    expect(row.closest('form')).toBe(saveChanges().closest('form'));
+    expect(screen.getByRole('switch', { name: 'Access for bob' })).toBeTruthy();
+
+    // Searching must not submit the policy draft.
+    await user.type(screen.getByRole('searchbox'), 'bob{Enter}');
+    expect(putsTo(backend, '/v1/access')).toHaveLength(0);
+
+    await user.click(screen.getByRole('radio', { name: /Administrators only$/ }));
+    await waitFor(() => expect(screen.queryByTestId('access-row-bob')).toBeNull());
+  });
+
   it('saves a default limit typed as shorthand', async () => {
     const backend = renderAccess(
       accessSettings({ default_quota: { tokens: null, window: '30d' } }),

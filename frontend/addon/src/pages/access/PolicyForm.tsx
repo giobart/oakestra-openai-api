@@ -1,6 +1,7 @@
 import { ConfirmDialog, FormSection } from '@oakestra/ui';
 import { ChoiceField, SettingsForm, useSchemaForm } from '@oakestra/ui/form';
-import { useMemo, useRef, useState } from 'react';
+import { type ReactNode, useMemo, useRef, useState } from 'react';
+import { useWatch } from 'react-hook-form';
 import { z } from 'zod';
 
 import { useSaveSettings } from '../../api';
@@ -26,16 +27,18 @@ const schema = z.object({ policy: z.string() });
 
 /**
  * The access policy as a draft. Narrowing it so that someone loses access asks first, from inside
- * the save.
+ * the save. `children` gets the draft policy and renders above the save bar.
  */
 export function PolicyForm({
   access,
   rows,
   directoryAvailable,
+  children,
 }: {
   access: AccessSettings;
   rows: AccessRow[];
   directoryAvailable: boolean;
+  children?: (policy: AccessPolicy) => ReactNode;
 }) {
   const save = useSaveSettings();
   const values = useMemo(() => ({ policy: access.policy }), [access.policy]);
@@ -75,6 +78,8 @@ export function PolicyForm({
     },
   });
 
+  const draftPolicy = useWatch({ control: form.control, name: 'policy' }) as AccessPolicy;
+
   return (
     <>
       <SettingsForm form={form} errorTitle="Could not save the settings">
@@ -93,6 +98,7 @@ export function PolicyForm({
             }))}
           />
         </FormSection>
+        {children?.(draftPolicy)}
       </SettingsForm>
       <ConfirmDialog
         open={confirming !== null}

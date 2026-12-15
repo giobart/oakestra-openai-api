@@ -3,12 +3,12 @@ import {
   ConfirmDialog,
   DisabledReason,
   EmptyState,
+  FormSection,
   Item,
   ItemActions,
   ItemContent,
   ItemTitle,
   MetaList,
-  PageSection,
   plural,
   StatusBadge,
   Switch,
@@ -29,10 +29,8 @@ import { type AccessRow, effectiveAccess, effectiveLimit, limitLabel, hasOwnLimi
 import { UsageMeter } from './UsageMeter';
 import { UserLimitDialog } from './UserLimitDialog';
 
-const DESCRIPTIONS: Record<AccessPolicy, string> = {
-  admins:
-    'Only administrators have access right now. Grants saved here take effect under Selected users.',
-  granted: 'Switch access on for each user who needs it. Administrators always have access.',
+const DESCRIPTIONS: Partial<Record<AccessPolicy, string>> = {
+  granted: 'Switch access on for each user who needs it. Changes in this list save right away.',
   everyone: 'Everyone who can sign in has access. Give individual users their own limit here.',
 };
 
@@ -103,7 +101,13 @@ function RemoveButton({ row, onRemove }: { row: AccessRow; onRemove: () => void 
             : `Nothing saved for ${row.username} yet.`
         }
       >
-        <Button variant="ghost" size="icon-sm" aria-label={`Remove ${row.username}`} disabled>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Remove ${row.username}`}
+          disabled
+        >
           <Trash2Icon aria-hidden />
         </Button>
       </DisabledReason>
@@ -113,6 +117,7 @@ function RemoveButton({ row, onRemove }: { row: AccessRow; onRemove: () => void 
     <Tooltip>
       <TooltipTrigger asChild>
         <Button
+          type="button"
           variant="ghost"
           size="icon-sm"
           aria-label={`Remove ${row.username}`}
@@ -127,14 +132,20 @@ function RemoveButton({ row, onRemove }: { row: AccessRow; onRemove: () => void 
   );
 }
 
+/**
+ * Lives inside the policy form, so nothing in here may submit it. Rows save on their own.
+ * `policy` is the unsaved draft, so the list updates as soon as a radio is picked.
+ */
 export function UsersSection({
   data,
+  policy,
   rows,
   directory,
   admins,
   directoryPending,
 }: {
   data: AccessSettings;
+  policy: AccessPolicy;
   rows: AccessRow[];
   directory: Directory | undefined;
   admins: Set<string>;
@@ -144,96 +155,108 @@ export function UsersSection({
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<AccessRow | null>(null);
   const [removing, setRemoving] = useState<AccessRow | null>(null);
-  const addLabel = data.policy === 'everyone' ? 'Set user limits' : 'Add users';
+  const addLabel = policy === 'everyone' ? 'Set user limits' : 'Add users';
   const defaults = data.default_quota;
   const addButton = (
-    <Button variant="outline" onClick={() => setAdding(true)}>
+    <Button type="button" variant="outline" onClick={() => setAdding(true)}>
       <PlusIcon aria-hidden /> {addLabel}
     </Button>
   );
 
   return (
     <TooltipProvider delayDuration={0}>
-      <PageSection
+      <FormSection
+        id="users"
         title="Users"
-        description={DESCRIPTIONS[data.policy]}
+        description={DESCRIPTIONS[policy]}
         actions={rows.length > 0 ? addButton : null}
+        layout="stack"
       >
-        <DataList
-          label="Users"
-          noun="user"
-          data={rows}
-          getRowId={(row) => row.username}
-          searchValue={searchValue}
-          searchPlaceholder="Search users"
-          sortOptions={SORT_OPTIONS}
-          emptyState={
-            <EmptyState
-              icon={<UsersIcon />}
-              title="No users yet"
-              description={
-                data.policy === 'everyone'
-                  ? 'Users appear here once they create a key or get their own limit.'
-                  : data.policy === 'granted'
-                    ? 'Add the users who should be able to use the Playground and create API keys.'
-                    : 'Add users now so they are ready when you switch to Selected users.'
-              }
-              actions={addButton}
-            />
-          }
-          renderItem={(row) => {
-            const extraRoles = row.roles?.filter((r) => r.toLowerCase() !== 'admin') ?? [];
-            const label = limitLabel(row, defaults.tokens);
-            const keys = row.user?.keys ?? 0;
-            return (
-              <Item data-testid={`access-row-${row.username}`} className="oai:flex-wrap">
-                <ItemContent className="oai:min-w-40">
-                  <ItemTitle>{row.username}</ItemTitle>
-                  <MetaList size="xs">
-                    {extraRoles.length > 0 ? <span>{extraRoles.join(', ')}</span> : null}
-                    <span>{plural(keys, 'API key')}</span>
-                  </MetaList>
-                </ItemContent>
-                <ItemActions className="oai:flex-wrap oai:gap-4">
-                  <AccessControl row={row} policy={data.policy} />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`Limit for ${row.username}: ${label}`}
-                    className={
-                      hasOwnLimit(row)
-                        ? 'oai:tabular-nums'
-                        : 'oai:font-normal oai:text-muted-foreground oai:tabular-nums'
-                    }
-                    onClick={() => setEditing(row)}
-                  >
-                    {label}
-                  </Button>
-                  <div className="oai:w-36">
-                    {row.user ? (
-                      <UsageMeter
-                        used={row.user.used_tokens}
-                        limit={effectiveLimit(row, defaults.tokens)}
-                        username={row.username}
-                        span={windowSpan(defaults.window)}
-                      />
-                    ) : (
-                      // The backend reports usage only for users with a row or a key.
-                      <span className="oai:text-sm oai:text-muted-foreground">No usage reported</span>
-                    )}
-                  </div>
-                  <RemoveButton row={row} onRemove={() => setRemoving(row)} />
-                </ItemActions>
-              </Item>
-            );
+        <div
+          role="presentation"
+          onKeyDown={(event) => {
+            // Otherwise Enter in the search box submits the policy form.
+            if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+              event.preventDefault();
+            }
           }}
-        />
-      </PageSection>
+        >
+          <DataList
+            label="Users"
+            noun="user"
+            data={rows}
+            getRowId={(row) => row.username}
+            searchValue={searchValue}
+            searchPlaceholder="Search users"
+            sortOptions={SORT_OPTIONS}
+            emptyState={
+              <EmptyState
+                icon={<UsersIcon />}
+                title="No users yet"
+                description={
+                  policy === 'everyone'
+                    ? 'Users appear here once they create a key or get their own limit.'
+                    : 'Add the users who should be able to use the Playground and create API keys.'
+                }
+                actions={addButton}
+              />
+            }
+            renderItem={(row) => {
+              const extraRoles = row.roles?.filter((r) => r.toLowerCase() !== 'admin') ?? [];
+              const label = limitLabel(row, defaults.tokens);
+              const keys = row.user?.keys ?? 0;
+              return (
+                <Item data-testid={`access-row-${row.username}`} className="oai:flex-wrap">
+                  <ItemContent className="oai:min-w-40">
+                    <ItemTitle>{row.username}</ItemTitle>
+                    <MetaList size="xs">
+                      {extraRoles.length > 0 ? <span>{extraRoles.join(', ')}</span> : null}
+                      <span>{plural(keys, 'API key')}</span>
+                    </MetaList>
+                  </ItemContent>
+                  <ItemActions className="oai:flex-wrap oai:gap-4">
+                    <AccessControl row={row} policy={policy} />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Limit for ${row.username}: ${label}`}
+                      className={
+                        hasOwnLimit(row)
+                          ? 'oai:tabular-nums'
+                          : 'oai:font-normal oai:text-muted-foreground oai:tabular-nums'
+                      }
+                      onClick={() => setEditing(row)}
+                    >
+                      {label}
+                    </Button>
+                    <div className="oai:w-36">
+                      {row.user ? (
+                        <UsageMeter
+                          used={row.user.used_tokens}
+                          limit={effectiveLimit(row, defaults.tokens)}
+                          username={row.username}
+                          span={windowSpan(defaults.window)}
+                        />
+                      ) : (
+                        // The backend reports usage only for users with a row or a key.
+                        <span className="oai:text-sm oai:text-muted-foreground">No usage reported</span>
+                      )}
+                    </div>
+                    <RemoveButton row={row} onRemove={() => setRemoving(row)} />
+                  </ItemActions>
+                </Item>
+              );
+            }}
+          />
+        </div>
+      </FormSection>
 
       <AddUsersDialog
         open={adding}
         onOpenChange={setAdding}
         data={data}
+        policy={policy}
         directory={directory}
         admins={admins}
         directoryPending={directoryPending}
@@ -244,7 +267,7 @@ export function UsersSection({
         onOpenChange={(open) => !open && setRemoving(null)}
         title={`Remove ${removing?.username ?? 'user'}?`}
         description={
-          data.policy === 'granted' && removing?.user?.granted
+          policy === 'granted' && removing?.user?.granted
             ? 'Their access and own limit are deleted. Their API keys stay but stop working until access is granted again.'
             : 'Their saved access and own limit are deleted. Their API keys stay, and access then follows the policy.'
         }
