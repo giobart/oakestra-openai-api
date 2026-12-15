@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/robertjndw/oakestra-openai-api/internal/httpx"
@@ -407,10 +408,16 @@ func (m *Manager) DeleteDeployment(ctx context.Context, id string) error {
 			}
 			drain = &d
 		}
+		// Keep an earlier refusal: stepDeleting reads it to know this is the
+		// second Delete and drops the row even if Oakestra refuses again.
+		kept := ""
+		if strings.HasPrefix(errText, refusedDeleteText) {
+			kept = errText
+		}
 		ms := store.Millis(now)
-		args := append([]any{StateDeleting, ms, ms}, phaseArgs(PhaseStopping, ms)...)
+		args := append([]any{StateDeleting, kept, ms, ms}, phaseArgs(PhaseStopping, ms)...)
 		_, err = tx.ExecContext(ctx,
-			`UPDATE deployments SET state = ?, error = '', state_since = ?, updated_at = ?, `+phaseSet+` WHERE id = ?`,
+			`UPDATE deployments SET state = ?, error = ?, state_since = ?, updated_at = ?, `+phaseSet+` WHERE id = ?`,
 			append(args, id)...)
 		if err != nil {
 			return fmt.Errorf("deploy: delete deployment: %w", err)

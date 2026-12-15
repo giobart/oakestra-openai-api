@@ -400,7 +400,8 @@ This path has run only against a fake node in tests, not on a real p2p network.
   engine never unpublishes a volume whose publish failed, so the driver finishes it regardless.
 - `OOA_SCHEDULE_TIMEOUT` (15 minutes) has to cover the model download as well. Raise it for large
   models or slow links. Without async mount a deployment that failed on it starts the download
-  again on Retry.
+  again on Retry. A deployment that failed on this timeout keeps its service and recovers on its
+  own if the engine starts later, without a Retry or a second download.
 - The model volume is mounted read-write.
 - The SLA has no field for shared memory size, so engines that need a large `/dev/shm` cannot set it.
 - The dashboard UI part needs the addons-v2 work in Oakestra and the dashboard (addon `ui` block

@@ -10,8 +10,10 @@
 //	starting    wait for the engine to answer /health and /v1/models
 //	ready       probe; three failures in a row make it unhealthy
 //	unhealthy   probe; the first success makes it ready again
-//	failed      untouched until Retry or Delete
-//	deleting    delete the service, then the row
+//	failed      untouched until Retry or Delete, except for a schedule
+//	            timeout, which is still watched
+//	deleting    delete the service, then the row; a refusal fails the row,
+//	            a second refusal drops it
 //
 // Each row also carries a phase for the UI (Phase), which the lifecycle
 // never reads. Every state but scheduling has one fixed phase: pending is
@@ -75,6 +77,22 @@
 // A failed deployment is never retried on its own and nothing is placed
 // automatically. A transient Oakestra error leaves the row in its state with
 // the error text recorded; the next tick tries again.
+//
+// A schedule timeout is the one failure the loop keeps watching. The service
+// and instance stay, so their status still comes in, and the row moves to
+// starting if the engine comes up late (reviveLate). This creates and
+// deploys nothing, so it is not a Retry: Retry deletes the service, and a
+// model pull that was only slow would start over.
+//
+// When Oakestra rejects a removal outright (forbidden or invalid), the row
+// goes to failed with that reason instead of being retried on every tick. In
+// a p2p network, for example, a node rejects a service it does not consider
+// this addon's, and asking again does not change that. The row keeps its
+// service id, so the next Delete asks once more; if that is refused too, the
+// row is dropped and the log names the service left behind. A leftover
+// service is easier to deal with than a deployment nobody can delete. A
+// service Oakestra no longer has is not a refusal: the clients treat it as
+// deleted, so the row goes on the first Delete.
 //
 // The SLA depends on the node in one place: a GPU model served by vLLM on a
 // unified-memory node (GPUs but no VRAM reported, e.g. a GB10) gets a

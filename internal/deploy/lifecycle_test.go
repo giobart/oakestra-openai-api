@@ -323,6 +323,100 @@ func TestDeleteServiceAlreadyGone(t *testing.T) {
 	}
 }
 
+// A p2p node rejects deleting a service it does not consider the addon's. That
+// must not leave the deployment stuck in deleting.
+func TestDeleteRefusedByOakestra(t *testing.T) {
+	h := newHarness(t, nil)
+	d := h.deploy(h.model("qwen"), "c1", "n1")
+	h.toReady(d.ID)
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Fail(oakestratest.Failure{
+		Method:  http.MethodDelete,
+		Path:    "/api/service/",
+		Status:  http.StatusForbidden,
+		Message: "service was not deployed by this addon",
+	})
+	h.tick()
+	r := h.wantState(d.ID, StateFailed)
+	if !strings.Contains(r.Error, "not deployed by this addon") {
+		t.Errorf("error = %q", r.Error)
+	}
+	if n := len(h.fake.Services()); n != 1 {
+		t.Errorf("services = %d, want 1: the service is not ours to remove", n)
+	}
+
+	// The second Delete asks Oakestra again and drops the row even though it
+	// is refused again.
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.wantState(d.ID, StateDeleting)
+	h.tick()
+	if !h.gone(d.ID) {
+		t.Fatalf("row survived a second delete: %+v", h.row(d.ID))
+	}
+	if n := len(h.fake.Services()); n != 1 {
+		t.Errorf("services = %d, want 1: the service is still not ours to remove", n)
+	}
+}
+
+// If the refusal is sorted out before the second Delete, the service is
+// removed as usual.
+func TestDeleteRefusedThenAllowed(t *testing.T) {
+	h := newHarness(t, nil)
+	d := h.deploy(h.model("qwen"), "c1", "n1")
+	h.toReady(d.ID)
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Fail(oakestratest.Failure{Method: http.MethodDelete, Path: "/api/service/", Status: http.StatusForbidden})
+	h.tick()
+	h.wantState(d.ID, StateFailed)
+
+	h.fake.ClearFailures()
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if !h.gone(d.ID) {
+		t.Fatal("row survived")
+	}
+	if n := len(h.fake.Services()); n != 0 {
+		t.Errorf("services = %d, want 0", n)
+	}
+}
+
+// A transient error during the second Delete must not erase the earlier
+// refusal, or the next refusal would count as the first again.
+func TestDeleteRefusedTwiceAcrossTransientError(t *testing.T) {
+	h := newHarness(t, nil)
+	d := h.deploy(h.model("qwen"), "c1", "n1")
+	h.toReady(d.ID)
+	refuse := oakestratest.Failure{Method: http.MethodDelete, Path: "/api/service/", Status: http.StatusForbidden}
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Fail(refuse)
+	h.tick()
+	h.wantState(d.ID, StateFailed)
+
+	h.fake.ClearFailures()
+	h.fake.Fail(oakestratest.Failure{Method: http.MethodDelete, Path: "/api/service/", Status: http.StatusBadGateway, Times: 1})
+	if err := h.m.DeleteDeployment(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	h.wantState(d.ID, StateDeleting)
+
+	h.fake.Fail(refuse)
+	h.tick()
+	if !h.gone(d.ID) {
+		t.Fatalf("row survived a second refusal: %+v", h.row(d.ID))
+	}
+}
+
 func TestPortAllocation(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.EnginePortRange = config.PortRange{Lo: 18000, Hi: 18001} })
 	h.addNode("c1", oakestratest.NodeSpec{Name: "n2"}) // shares 127.0.0.1 with n1
@@ -409,6 +503,29 @@ func TestScheduleTimeout(t *testing.T) {
 	h.tick()
 	if r := h.wantState(d.ID, StateFailed); !strings.Contains(r.Error, "within") {
 		t.Errorf("error = %q", r.Error)
+	}
+}
+
+func TestScheduleTimeoutRecoversWhenEngineRunsLate(t *testing.T) {
+	h := newHarness(t, nil)
+	d := h.deploy(h.model("qwen"), "c1", "n1")
+	h.tick()
+	h.hold(d.ID, oakestra.StatusCreating)
+	h.advance(h.cfg.ScheduleTimeout + time.Second)
+	h.tick()
+	h.wantState(d.ID, StateFailed)
+	h.tick()
+	h.wantState(d.ID, StateFailed)
+
+	h.hold(d.ID, oakestra.StatusRunning)
+	h.tick()
+	if r := h.wantState(d.ID, StateStarting); r.Error != "" {
+		t.Errorf("error kept after recovery: %q", r.Error)
+	}
+	h.tick()
+	h.wantState(d.ID, StateReady)
+	if n := len(h.fake.Services()); n != 1 {
+		t.Errorf("services = %d, want 1: recovery must keep the service", n)
 	}
 }
 
