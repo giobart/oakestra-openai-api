@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/robertjndw/oakestra-openai-api/internal/modelcsi"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra"
 	"github.com/robertjndw/oakestra-openai-api/internal/oakestra/oakestratest"
 	"github.com/robertjndw/oakestra-openai-api/internal/store"
@@ -135,7 +136,8 @@ func TestDeleteWhileDownloadingDrainsNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	until := store.Millis(deletedAt.Add(h.cfg.ScheduleTimeout))
-	want := Drain{Cluster: "c1", Node: "n1", Reference: mod.Reference, ModelName: "qwen", Until: until}
+	want := Drain{Cluster: "c1", Node: "n1", Reference: mod.Reference, ModelName: "qwen", Until: until,
+		nodeIP: "127.0.0.1", volumeID: d.ID}
 	if len(nl.Drains) != 1 || nl.Drains[0] != want {
 		t.Fatalf("drains = %+v, want %+v", nl.Drains, want)
 	}
@@ -292,4 +294,118 @@ func TestUntilText(t *testing.T) {
 			t.Errorf("untilText(+%s) = %q, want %q", d, got, want)
 		}
 	}
+}
+
+// A drain only stands in for a download nobody can see. Once the node's
+// driver says it is not fetching the model, the node is free again,
+// without waiting out ScheduleTimeout.
+func TestDrainEndsWhenTheNodeIsDoneDownloading(t *testing.T) {
+	h := newHarness(t, withStatusPort)
+	ctx := t.Context()
+	mod := h.model("qwen")
+	d := h.downloading(mod)
+	h.pulls.set("127.0.0.1", d.ID, pulling(250, 1000))
+	h.tick()
+
+	if err := h.m.DeleteDeployment(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if nl, err := h.m.Nodes(ctx); err != nil || len(nl.Drains) != 1 {
+		t.Fatalf("drains while the node downloads = %+v, %v", nl.Drains, err)
+	}
+	_, err := h.m.CreateDeployment(ctx, mod.ID, "c1", "n1")
+	assertStatus(t, err, http.StatusConflict)
+
+	h.pulls.set("127.0.0.1", d.ID, modelcsi.Pull{State: modelcsi.StateDone, RawState: "PULL_SUCCEEDED"})
+	h.tick()
+	if nl, err := h.m.Nodes(ctx); err != nil || len(nl.Drains) != 0 {
+		t.Fatalf("drains after the download ended = %+v, %v", nl.Drains, err)
+	}
+	h.deploy(mod, "c1", "n1")
+}
+
+// A volume the driver has unmounted is not being fetched either.
+func TestDrainEndsOnAnyStateButPulling(t *testing.T) {
+	h := newHarness(t, withStatusPort)
+	ctx := t.Context()
+	mod := h.model("qwen")
+	d := h.downloading(mod)
+	h.pulls.set("127.0.0.1", d.ID, pulling(250, 1000))
+	h.tick()
+	if err := h.m.DeleteDeployment(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	h.pulls.set("127.0.0.1", d.ID, modelcsi.Pull{State: modelcsi.StateOther, RawState: "UMOUNTED"})
+	h.tick()
+	if nl, err := h.m.Nodes(ctx); err != nil || len(nl.Drains) != 0 {
+		t.Fatalf("drains = %+v, %v", nl.Drains, err)
+	}
+}
+
+// A node the addon cannot read keeps its drain: an unreachable driver is
+// not evidence that the download is over.
+func TestDrainSurvivesAnUnreadableNode(t *testing.T) {
+	h := newHarness(t, withStatusPort)
+	ctx := t.Context()
+	mod := h.model("qwen")
+	d := h.downloading(mod)
+	h.pulls.set("127.0.0.1", d.ID, pulling(250, 1000))
+	h.tick()
+	if err := h.m.DeleteDeployment(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	h.pulls.block["127.0.0.1"] = true
+	h.tick()
+	if nl, err := h.m.Nodes(ctx); err != nil || len(nl.Drains) != 1 {
+		t.Fatalf("drains = %+v, %v", nl.Drains, err)
+	}
+}
+
+// Removing a deployment whose download the loop saw finish drains nothing:
+// the model is on the node, so a second copy has nothing to collide with.
+func TestDeleteAfterDownloadFinishedLeavesNoDrain(t *testing.T) {
+	h := newHarness(t, withStatusPort)
+	ctx := t.Context()
+	mod := h.model("qwen")
+	d := h.downloading(mod)
+	h.pulls.set("127.0.0.1", d.ID, modelcsi.Pull{State: modelcsi.StateDone, RawState: "PULL_SUCCEEDED"})
+	h.tick()
+
+	if err := h.m.DeleteDeployment(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if nl, err := h.m.Nodes(ctx); err != nil || len(nl.Drains) != 0 {
+		t.Fatalf("drains = %+v, %v", nl.Drains, err)
+	}
+	h.deploy(mod, "c1", "n1")
+}
+
+// Without a readable driver the addon cannot tell, so the drain stands and
+// the operator is the one who can end it.
+func TestClearDrain(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	mod := h.model("qwen")
+	d := h.downloading(mod)
+	if err := h.m.DeleteDeployment(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	_, err := h.m.CreateDeployment(ctx, mod.ID, "c1", "n1")
+	assertStatus(t, err, http.StatusConflict)
+
+	if err := h.m.ClearDrain(ctx, "c1", "n1", mod.Reference); err != nil {
+		t.Fatal(err)
+	}
+	if nl, err := h.m.Nodes(ctx); err != nil || len(nl.Drains) != 0 {
+		t.Fatalf("drains after clearing = %+v, %v", nl.Drains, err)
+	}
+	h.deploy(mod, "c1", "n1")
+
+	assertStatus(t, h.m.ClearDrain(ctx, "c1", "n1", mod.Reference), http.StatusNotFound)
+	assertStatus(t, h.m.ClearDrain(ctx, "c1", "nope", mod.Reference), http.StatusNotFound)
 }

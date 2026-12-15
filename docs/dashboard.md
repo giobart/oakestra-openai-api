@@ -7,7 +7,10 @@ snippets to try it, and says what to do next until something is set up.
 
 On **Placement**, drag a model onto a node (or use + on the node) and press **Apply**. A node that
 cannot take the model says why. Lines from the gateway at the top show which nodes serve traffic:
-solid once a deployment is ready, dashed while it starts.
+solid once a deployment is ready, dashed while it starts. A node may also say that a model removed
+from it may still be downloading, which keeps that model off it for a while
+(see [deployments.md](deployments.md)); **Clear** on that line says the node is done and lets the
+model go back at once.
 
 Only admins create and edit models, change the placement and open Settings. Playground and API keys
 are open to the users the access policy allows (see [access.md](access.md)).
